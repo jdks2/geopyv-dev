@@ -2,348 +2,287 @@
 
 use std::sync::Arc;
 
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2, PyArray3};
 use pyo3::prelude::*;
+use pyo3_stub_gen::derive::*;
+use numpy::PyArrayMethods;
 
-use geopyv_dev::field::{self, ContourReduction, Field, FieldDistribution, FieldQuantity, FieldSolution};
+use geopyv_dev::field::{self, ContourReduction, Field, FieldDistribution};
 use ndarray::Array2;
 
 use geopyv_dev::sequence::SequenceSolution;
 
-use crate::{py_calibration::PyCalibrationParams, py_mesh::PyMesh, py_particle::{PyParticle, strain_method_from_py}, py_sequence::PySequence, Error};
-
-// ---------------------------------------------------------------------------
-// FieldSolution class
-// ---------------------------------------------------------------------------
-
-/// Read-only result from :meth:`Field.solve`.
-#[pyclass(name = "FieldSolution")]
-pub struct PyFieldSolution {
-    pub(crate) inner: FieldSolution,
-}
-
-#[pymethods]
-impl PyFieldSolution {
-    /// Every particle's strain-path solution, each reconstructed as a live
-    /// ``Particle`` (see [`PyField::particles`] for why — this mirrors the
-    /// same reconstruction Subset/Mesh/Sequence already use).
-    #[getter]
-    fn particles(&self) -> PyResult<Vec<PyParticle>> {
-        self.inner.particles.iter()
-            .map(|p| PyParticle::from_solution((**p).clone()))
-            .collect()
-    }
-
-    /// Load a single particle's strain-path solution by index without
-    /// materialising the rest — cheaper than ``particles[idx]`` for a large field.
-    fn particle_at(&self, idx: usize) -> PyResult<PyParticle> {
-        let p = self.inner.particles.get(idx).ok_or_else(|| {
-            pyo3::exceptions::PyIndexError::new_err(format!("particle index {idx} out of range"))
-        })?;
-        PyParticle::from_solution((**p).clone())
-    }
-
-    #[getter]
-    fn vol_totals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        self.inner.vol_totals.clone().into_pyarray_bound(py)
-    }
-
-    #[getter]
-    fn reference_update_register(&self) -> Vec<i64> {
-        self.inner.reference_update_register.iter().map(|&x| x as i64).collect()
-    }
-
-    /// Initial coordinates of all particles ``(N, 2)``.
-    #[getter]
-    fn coordinates<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        self.inner.initial_coordinates.clone().into_pyarray_bound(py)
-    }
-
-    #[getter]
-    fn image_0_path(&self) -> Option<String> {
-        self.inner.image_0_path.as_ref().map(|p| p.to_string_lossy().into_owned())
-    }
-
-    #[getter]
-    fn calibrated(&self) -> bool {
-        self.inner.calibrated
-    }
-
-    /// Time of each row (image) in seconds ``(inc_no,)``, or ``None``.
-    #[getter]
-    fn time<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
-        self.inner.time.clone().map(|t| PyArray1::from_vec_bound(py, t))
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "FieldSolution(particles={}, inc_no={})",
-            self.inner.particles.len(),
-            self.inner.vol_totals.len(),
-        )
-    }
-}
+use crate::{
+    py_calibration::{camera_model_arg, PyCameraModel},
+    py_mesh::PyMesh,
+    py_particle::{description_name, parse_description, parse_frame, parse_measure, parse_quantity, parse_strain_method, reference_image_indices, strain_method_name, PyParticle},
+    py_sequence::PySequence,
+    Error,
+};
 
 // ---------------------------------------------------------------------------
 // Field class
 // ---------------------------------------------------------------------------
 
-/// Distributed particle field for strain-path tracking.
+/// Particles spread over a solved Sequence (or Mesh), each followed through
+/// every image.
 ///
 /// Parameters
 /// ----------
-/// sequence_solution : Sequence or Mesh
-///     Solved sequence or single solved mesh providing the DIC increment data.
-///     A ``Mesh`` is wrapped internally as a one-increment sequence.
-/// track : bool, optional
-///     ``True`` for Lagrangian (coordinates move). Default ``True``.
+/// sequence : Sequence or Mesh
+///     A solved Sequence, or a solved Mesh (one pair).
+/// description : {"lagrangian", "eulerian"}, optional
+///     ``"lagrangian"`` (default): particles move with the material;
+///     ``"eulerian"``: they stay where they were placed.
 /// depth : float, optional
-///     Depth multiplier; must be > 0. Default 1.0.
-/// coordinates : numpy.ndarray (N, 2), optional
-///     Explicit initial particle positions.
+///     Out-of-plane depth giving each particle its volume (area × depth).
+///     Default 1.
+/// initial_positions : numpy.ndarray (N, 2), optional
+///     Where to place the particles in the first image. Default: one at the
+///     centroid of every element of the first mesh.
 /// volumes : numpy.ndarray (N,), optional
-///     Explicit initial particle volumes (required with ``coordinates``).
+///     Their volumes; give both or neither.
+#[gen_stub_pyclass]
 #[pyclass(name = "Field")]
 pub struct PyField {
     pub(crate) inner: Field,
 }
 
+#[gen_stub_pymethods]
+
 #[pymethods]
 impl PyField {
     #[new]
-    #[pyo3(signature = (sequence_solution, track=true, depth=1.0,
-                         coordinates=None, volumes=None))]
+    #[pyo3(signature = (sequence, *, description="lagrangian", depth=1.0, initial_positions=None, volumes=None))]
     fn new(
-        sequence_solution: &Bound<'_, PyAny>,
-        track: bool,
+        sequence: &Bound<'_, PyAny>,
+        description: &str,
         depth: f64,
-        coordinates: Option<PyReadonlyArray2<f64>>,
-        volumes: Option<PyReadonlyArray1<f64>>,
+        initial_positions: Option<Bound<'_, numpy::PyArray2<f64>>>,
+        volumes: Option<Bound<'_, numpy::PyArray1<f64>>>,
     ) -> PyResult<Self> {
+        let initial_positions = initial_positions.map(|a| a.try_readonly()).transpose()?;
+        let volumes = volumes.map(|a| a.try_readonly()).transpose()?;
+        let track = parse_description(description)?;
         let source: Arc<SequenceSolution> =
-            if let Ok(seq) = sequence_solution.extract::<PyRef<PySequence>>() {
+            if let Ok(seq) = sequence.extract::<PyRef<PySequence>>() {
                 let sol = seq.inner.solution().ok_or_else(|| {
                     pyo3::exceptions::PyRuntimeError::new_err("Sequence has not been solved")
                 })?;
                 Arc::new(sol.clone())
-            } else if let Ok(mesh) = sequence_solution.extract::<PyRef<PyMesh>>() {
+            } else if let Ok(mesh) = sequence.extract::<PyRef<PyMesh>>() {
                 let mesh_sol = mesh.inner.solution().ok_or_else(|| {
                     pyo3::exceptions::PyRuntimeError::new_err("Mesh has not been solved")
                 })?;
                 Arc::new(SequenceSolution::from_mesh_solution(mesh_sol.clone()))
             } else {
                 return Err(pyo3::exceptions::PyTypeError::new_err(
-                    "sequence_solution must be a solved Sequence or a solved Mesh",
+                    "sequence must be a solved Sequence or a solved Mesh",
                 ));
             };
-        let distribution = match (coordinates, volumes) {
+        let distribution = match (initial_positions, volumes) {
             (Some(c), Some(v)) => FieldDistribution::Explicit {
                 coordinates: c.as_array().to_owned(),
                 volumes: v.as_array().to_owned(),
             },
             (None, None) => FieldDistribution::FromSequence,
             _ => return Err(pyo3::exceptions::PyValueError::new_err(
-                "coordinates and volumes must both be supplied or both omitted",
+                "initial_positions and volumes must both be given or both left out",
             )),
         };
         let f = Field::new(source, distribution, track, depth).map_err(Error::from)?;
         Ok(PyField { inner: f })
     }
 
-    /// Solve strain paths for all particles.
-    ///
-    /// Parameters
-    /// ----------
-    /// factor : float, optional
-    ///     Volumetric correction factor. Default 0.0.
-    /// true_incs : bool, optional
-    ///     Logarithmic strain increments. Default ``True``.
-    /// strain_method : MeshlessParams, str or False, optional
-    ///     ``None`` (default): the subset average -- each particle takes the
-    ///     weighted average of the warps of every subset whose template holds
-    ///     it and whose cuts (adaptive masking) keep it, each evaluated at the
-    ///     particle. ``"element_warps"``: the warps of the particle's own mesh
-    ///     element's subsets, each evaluated at the particle and blended with
-    ///     the element weights, leaving out subsets that are cut away or whose
-    ///     template does not reach it (lowest displacement error; see
-    ///     ``geopyv_dev_pub/docs/particle_interp_report.pdf``). A
-    ///     ``MeshlessParams`` instance: the meshless (IRLS-robust MLS) fit to
-    ///     node displacements with those parameters. ``False``: mesh-element
-    ///     (shape-function) interpolation of node displacements. The last two
-    ///     are retained for comparison.
-    #[pyo3(signature = (factor=0.0, true_incs=true, calibration=None, strain_method=None))]
+    /// Follow every particle through every image. Mutates the field; returns
+    /// ``None``. Arguments as for :meth:`Particle.solve`.
+    #[pyo3(signature = (*, strain_method="overlapping_subsets", calibration=None))]
     fn solve(
         &mut self,
-        factor: f64,
-        true_incs: bool,
-        calibration: Option<Bound<'_, PyCalibrationParams>>,
-        strain_method: Option<Bound<'_, PyAny>>,
+        strain_method: &str,
+        calibration: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let borrowed = calibration.as_ref().map(|b| b.borrow());
-        let cal = borrowed.as_ref().map(|b| &b.inner);
-        let sm = strain_method_from_py(strain_method.as_ref())?;
-        Ok(self.inner.solve(factor, true_incs, cal, sm).map_err(Error::from)?)
+        let cal = camera_model_arg(calibration)?;
+        let cal = cal.as_ref();
+        let sm = parse_strain_method(strain_method)?;
+        Ok(self.inner.solve(0.0, true, cal, sm).map_err(Error::from)?)
     }
 
+    /// Save the solved field to a ``.pyv`` file.
+    fn save(&self, path: &str) -> PyResult<()> {
+        let sol = self.require_solved()?;
+        geopyv_dev::io::save(path, &geopyv_dev::io::GeopyvObject::Field(sol.clone())).map_err(Error::from)?;
+        Ok(())
+    }
+
+    /// Particle ``i``'s solved :class:`Particle`.
+    fn particle_at(&self, i: usize) -> PyResult<PyParticle> {
+        let sol = self.require_solved()?;
+        let p = sol.particles.get(i).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("particle index {i} out of range (n_particles = {})", sol.particles.len()))
+        })?;
+        PyParticle::from_solution((**p).clone())
+    }
+
+    /// Particle positions in the first image, ``(n_particles, 2)``.
     #[getter]
-    fn coordinates<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+    fn initial_positions<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         self.inner.coordinates.clone().into_pyarray_bound(py)
     }
 
+    /// Particle volumes in the first image, ``(n_particles,)``.
     #[getter]
     fn volumes<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         self.inner.volumes.clone().into_pyarray_bound(py)
     }
 
+    /// Number of particles.
     #[getter]
     fn n_particles(&self) -> usize { self.inner.n_particles() }
 
+    /// Number of images.
     #[getter]
-    fn track(&self) -> bool { self.inner.track }
+    fn n_images(&self) -> usize { self.inner.inc_no() }
 
+    /// ``"lagrangian"`` or ``"eulerian"``.
+    #[getter]
+    fn description(&self) -> &'static str { description_name(self.inner.track) }
+
+    /// The ``depth`` given at construction: the out-of-plane thickness used for the particles' volumes.
     #[getter]
     fn depth(&self) -> f64 { self.inner.depth }
 
-    #[getter]
-    fn inc_no(&self) -> usize { self.inner.inc_no() }
-
+    /// Whether :meth:`solve` has run (or a solved object was loaded).
     #[getter]
     fn solved(&self) -> bool { self.inner.solved() }
 
+    /// The strain method the solve used.
     #[getter]
-    fn image_0_path(&self) -> Option<String> {
-        let s = self.inner.image_0_path()?.to_string_lossy().into_owned();
-        if s.is_empty() { None } else { Some(s) }
+    fn strain_method(&self) -> PyResult<Option<&'static str>> {
+        Ok(self.require_solved()?.particles.first()
+            .and_then(|p| p.config.as_ref())
+            .map(|c| strain_method_name(&c.strain_method)))
     }
 
-    /// Every particle's strain-path solution, each reconstructed as a live
-    /// ``Particle`` — matches the Subset/Mesh/Sequence precedent of always
-    /// handing back the same live class (with a genuine ``solved`` getter)
-    /// rather than a separate read-only result type. Prefer ``particle_at(idx)``
-    /// when only one particle is needed on a large field.
+    /// The camera model the solve used, or ``None`` when solved in pixels.
     #[getter]
-    fn particles(&self) -> PyResult<Vec<PyParticle>> {
-        self.require_solved()?.particles.iter()
-            .map(|p| PyParticle::from_solution((**p).clone()))
-            .collect()
+    fn calibration(&self) -> PyResult<Option<PyCameraModel>> {
+        Ok(self.require_solved()?.calibration.clone().map(|inner| PyCameraModel { inner }))
     }
 
-    /// Load a single particle's strain-path solution by index without
-    /// materialising the rest — cheaper than ``particles[idx]`` for a large field.
-    fn particle_at(&self, idx: usize) -> PyResult<PyParticle> {
-        let sol = self.require_solved()?;
-        let p = sol.particles.get(idx).ok_or_else(|| {
-            pyo3::exceptions::PyIndexError::new_err(format!("particle index {idx} out of range"))
-        })?;
-        PyParticle::from_solution((**p).clone())
-    }
-
-    #[getter]
-    fn vol_totals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        Ok(self.require_solved()?.vol_totals.clone().into_pyarray_bound(py))
-    }
-
-    #[getter]
-    fn reference_update_register(&self) -> PyResult<Vec<i64>> {
-        Ok(self.require_solved()?.reference_update_register.iter().map(|&x| x as i64).collect())
-    }
-
-    #[getter]
-    fn calibrated(&self) -> PyResult<bool> {
-        Ok(self.require_solved()?.calibrated)
-    }
-
-    /// The region the particles were placed in, as ``(boundary,
-    /// [exclusion, ...])`` ``(N, 2)`` arrays, or ``None`` for a field saved
-    /// before regions were stored (re-solve to populate).
-    #[getter]
-    fn region<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Option<(Bound<'py, PyArray2<f64>>, Vec<Bound<'py, PyArray2<f64>>>)>> {
-        Ok(self.require_solved()?.region.as_ref().map(|r| {
-            (
-                r.boundary.clone().into_pyarray_bound(py),
-                r.exclusions.iter().map(|e| e.clone().into_pyarray_bound(py)).collect(),
-            )
-        }))
-    }
-
-    /// Time of each row (image) in seconds ``(inc_no,)``, or ``None``.
+    /// Time of each image in seconds, ``(n_images,)``, or ``None``.
     #[getter]
     fn time<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
         Ok(self.require_solved()?.time.clone().map(|t| PyArray1::from_vec_bound(py, t)))
     }
 
-    /// One reduced value of ``quantity`` per particle ``(N,)``.
-    ///
-    /// Rows: ``window``, a half-open range ``(start, stop)`` (``None``: all),
-    /// or ``increment=k``, the change *into* row ``k`` — from row ``k - 1``
-    /// (``mode="sequential"``) or from that row's reference image
-    /// (``mode="leapfrog"``). Over several rows the value is last-minus-first,
-    /// or the sum of |row-to-row changes| if ``absolute``; one row gives its
-    /// own value. ``rate`` divides by the elapsed time (stored ``time``);
-    /// under a rate ``R`` is the speed and the principal quantities are those
-    /// of the strain-rate tensor. ``gamma_max_grad`` reduces each gradient
-    /// component and returns the magnitude.
-    #[pyo3(signature = (quantity, window=None, increment=None, mode="leapfrog", rate=false, absolute=false))]
-    #[allow(clippy::too_many_arguments)]
-    fn contour_values<'py>(
-        &self,
-        py: Python<'py>,
-        quantity: &str,
-        window: Option<(usize, usize)>,
-        increment: Option<usize>,
-        mode: &str,
-        rate: bool,
-        absolute: bool,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let q: FieldQuantity = quantity.parse().map_err(value_error)?;
-        let mode = crate::utils::parse_mode(mode)?;
-        let red = ContourReduction { window, increment, mode, rate, absolute };
-        let v = self.require_solved()?.contour_values(q, &red).map_err(value_error)?;
+    /// For every image, the image it was measured against (image 0: itself).
+    #[getter]
+    fn reference_image_indices(&self) -> PyResult<Vec<usize>> {
+        let sol = self.require_solved()?;
+        Ok(reference_image_indices(&sol.reference_update_register, sol.inc_no()))
+    }
+
+    /// Total particle volume in every image, ``(n_images,)``.
+    #[getter]
+    fn vol_totals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        Ok(self.require_solved()?.vol_totals.clone().into_pyarray_bound(py))
+    }
+
+    /// Every particle's displacement since the first image,
+    /// ``(n_particles, n_images, 2)``.
+    #[getter]
+    fn displacements<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        Ok(self.require_solved()?.displacements().into_pyarray_bound(py))
+    }
+
+    /// The boundary's vertices in every image, ``(n_images, N, 2)``, in the
+    /// field's units (object units when calibrated), or ``None`` without a
+    /// stored boundary.
+    #[getter]
+    fn boundary_positions<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray3<f64>>>> {
+        Ok(self.require_solved()?.boundary_positions.clone().map(|a| a.into_pyarray_bound(py)))
+    }
+
+    /// Each exclusion's vertices in every image, ``(n_images, K, 2)``, in the
+    /// field's units.
+    #[getter]
+    fn exclusion_positions<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyArray3<f64>>>> {
+        Ok(self.require_solved()?.exclusion_positions.iter().map(|a| a.clone().into_pyarray_bound(py)).collect())
+    }
+
+    /// Every particle's strain in ``measure`` and ``frame``,
+    /// ``(n_particles, n_images, k)`` -- see :meth:`Particle.strain`.
+    #[pyo3(signature = (measure="true", frame="cartesian"))]
+    fn strain<'py>(&self, py: Python<'py>, measure: &str, frame: &str) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let sol = self.require_solved()?;
+        Ok(sol.strain(parse_measure(measure)?, parse_frame(frame)?).into_pyarray_bound(py))
+    }
+
+    // -----------------------------------------------------------------------
+    // Private members used by the plots
+    // -----------------------------------------------------------------------
+
+    /// One value of ``quantity`` per particle over ``image_range``: the
+    /// change from its first to its last image (the sum of the step sizes if
+    /// ``_accumulated``; per second if ``_rate``); one image gives its own
+    /// value. Under a rate ``displacement_magnitude`` is the speed and the
+    /// principal quantities are those of the strain-rate tensor.
+    #[pyo3(signature = (quantity, image_range=None, measure="true"))]
+    fn _contour_values<'py>(&self, py: Python<'py>, quantity: &str, image_range: Option<(usize, usize)>, measure: &str)
+        -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let spec = parse_quantity(quantity)?;
+        let v = self.require_solved()?
+            .contour_values(spec.base, parse_measure(measure)?, &spec.reduction(image_range))
+            .map_err(value_error)?;
         Ok(v.into_pyarray_bound(py))
     }
 
-    /// The half-open ``(start, stop)`` rows ``contour_values`` reduces over
-    /// for this ``window`` / ``increment`` / ``mode``.
-    #[pyo3(signature = (window=None, increment=None, mode="leapfrog"))]
-    fn contour_range(&self, window: Option<(usize, usize)>, increment: Option<usize>, mode: &str) -> PyResult<(usize, usize)> {
-        let mode = crate::utils::parse_mode(mode)?;
-        let red = ContourReduction { window, increment, mode, ..Default::default() };
-        self.require_solved()?.contour_range(&red).map_err(value_error)
-    }
-
-    /// Particle positions ``(N, 2)`` to contour at: initial, or (``deformed``)
-    /// at the last row of ``window`` / ``increment``.
-    #[pyo3(signature = (deformed=false, window=None, increment=None, mode="leapfrog"))]
-    fn contour_coordinates<'py>(
-        &self,
-        py: Python<'py>,
-        deformed: bool,
-        window: Option<(usize, usize)>,
-        increment: Option<usize>,
-        mode: &str,
-    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let mode = crate::utils::parse_mode(mode)?;
-        let red = ContourReduction { window, increment, mode, ..Default::default() };
+    /// Particle positions to contour at: initial, or (``deformed``) at the
+    /// last image of ``image_range``.
+    #[pyo3(signature = (deformed=false, image_range=None))]
+    fn _contour_positions<'py>(&self, py: Python<'py>, deformed: bool, image_range: Option<(usize, usize)>)
+        -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let red = ContourReduction { window: image_range, ..Default::default() };
         let c = self.require_solved()?.contour_coordinates(deformed, &red).map_err(value_error)?;
         Ok(c.into_pyarray_bound(py))
     }
 
     /// Delaunay triangles ``(M, 3)`` over the initial particle positions,
-    /// restricted to the field's region (full hull if ``region`` is None).
-    fn contour_triangles<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i64>>> {
+    /// restricted to the field's region.
+    fn _contour_triangles<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i64>>> {
         let t = self.require_solved()?.contour_triangles();
         Ok(t.mapv(|i| i as i64).into_pyarray_bound(py))
     }
 
+    /// Every particle's position in every image in pixels (drawn over the
+    /// image), ``(n_particles, n_images, 2)``.
+    fn _positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        Ok(self.require_solved()?.image_positions().into_pyarray_bound(py))
+    }
+
+    /// A quantity for each step of ``image_range``, ``(n_particles, n_steps)``.
+    #[pyo3(signature = (quantity, image_range=None, measure="true"))]
+    fn _step_values<'py>(&self, py: Python<'py>, quantity: &str, image_range: Option<(usize, usize)>, measure: &str)
+        -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let v = self.require_solved()?
+            .step_values(parse_quantity(quantity)?, parse_measure(measure)?, image_range)
+            .map_err(value_error)?;
+        Ok(v.into_pyarray_bound(py))
+    }
+
+    /// The first image's file (plot backdrop), or ``None``.
+    #[getter(_first_image_path)]
+    fn first_image_path(&self) -> Option<String> {
+        self.inner.image_0_path().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty())
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "Field(n_particles={}, inc_no={}, track={}, solved={})",
+            "Field(n_particles={}, n_images={}, description='{}', solved={})",
             self.inner.n_particles(),
             self.inner.inc_no(),
-            self.inner.track,
+            description_name(self.inner.track),
             self.inner.solved(),
         )
     }
@@ -374,7 +313,7 @@ impl PyField {
 // ---------------------------------------------------------------------------
 
 #[pyfunction]
-#[pyo3(signature = (nodes, elements, depth=1.0))]
+#[pyo3(name = "distribute_particles", signature = (nodes, elements, depth=1.0))]
 fn field_distribute_particles<'py>(
     py: Python<'py>,
     nodes: PyReadonlyArray2<f64>,
@@ -391,9 +330,13 @@ fn field_distribute_particles<'py>(
 // Module registration
 // ---------------------------------------------------------------------------
 
+/// Helpers for the package's own tests, in the private ``_internal`` module.
+pub fn register_internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(field_distribute_particles, m)?)?;
+    Ok(())
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyField>()?;
-    m.add_class::<PyFieldSolution>()?;
-    m.add_function(wrap_pyfunction!(field_distribute_particles, m)?)?;
     Ok(())
 }

@@ -19,6 +19,7 @@ Run this script and close each figure to move on.
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+from matplotlib.patches import Circle
 import numpy as np
 
 import geopyv_dev as gp
@@ -42,16 +43,16 @@ print("Image 4 is the TARGET: the state we want to measure.")
 # gp.Image loads a photograph as greyscale and prepares it for sub-pixel
 # work: it fits a smooth surface through the pixels so that the brightness
 # can be read between pixel centres (a displacement of 0.37 px is normal).
-f_img = gp.Image(filepath=str(IMAGES / "shear_0.png"))
-g_img = gp.Image(filepath=str(IMAGES / "shear_4.png"))
-print(f"  size: {f_img.image_gs.shape[1]} x {f_img.image_gs.shape[0]} px")
+f_img = gp.Image(path=str(IMAGES / "shear_0.png"))
+g_img = gp.Image(path=str(IMAGES / "shear_4.png"))
+print(f"  size: {f_img.pixel_intensities.shape[1]} x {f_img.pixel_intensities.shape[0]} px")
 
 fig, axes = plt.subplots(1, 3, figsize=(13, 4.5))
-axes[0].imshow(f_img.image_gs, cmap="gist_gray")
+axes[0].imshow(f_img.pixel_intensities, cmap="gist_gray")
 axes[0].set_title("Reference (shear_0)")
-axes[1].imshow(g_img.image_gs, cmap="gist_gray")
+axes[1].imshow(g_img.pixel_intensities, cmap="gist_gray")
 axes[1].set_title("Target (shear_4)")
-diff = g_img.image_gs.astype(float) - f_img.image_gs.astype(float)
+diff = g_img.pixel_intensities.astype(float) - f_img.pixel_intensities.astype(float)
 axes[2].imshow(diff, cmap="RdBu", vmin=-80, vmax=80)
 axes[2].set_title("Target - reference")
 for ax in axes:
@@ -73,8 +74,8 @@ print("    independent detail to be unique. Here the median grain is 8 px, so")
 print("    the demos use a subset radius of 30 px.")
 
 fig, ax = plt.subplots(figsize=(5, 5))
-ax.imshow(f_img.image_gs[400:600, 400:600], cmap="gist_gray")
-ax.add_patch(plt.Circle((100, 100), 30, fill=False, color="tab:red", lw=2))
+ax.imshow(f_img.pixel_intensities[400:600, 400:600], cmap="gist_gray")
+ax.add_patch(Circle((100, 100), 30, fill=False, color="tab:red", lw=2))
 ax.set_title("A 200 x 200 px close-up; red: one subset (radius 30 px)")
 ax.set_axis_off()
 plt.show()
@@ -104,16 +105,16 @@ print("shapes where points are measured. option says how the outline follows")
 print('the material through a test: "F" flexible (moves and deforms with it),')
 print('"R" rigid (moves without deforming), "S" static (stays put).')
 boundary = gp.PathRegion(
-    nodes=np.array([[250.0, 250.0], [250.0, 750.0], [750.0, 750.0], [750.0, 250.0]]),
-    hard=True,
+    np.array([[250.0, 250.0], [250.0, 750.0], [750.0, 750.0], [750.0, 250.0]]),
+    region_mask_subsets=True,
 )
 exclusion = gp.PathRegion(
-    nodes=np.array([[560.0, 560.0], [560.0, 680.0], [680.0, 680.0], [680.0, 560.0]]),
-    hard=True,
+    np.array([[560.0, 560.0], [560.0, 680.0], [680.0, 680.0], [680.0, 560.0]]),
+    region_mask_subsets=True,
 )
-circle = gp.CircleRegion(centre=[400.0, 400.0], radius=60.0, size=15.0, option="R", hard=True)
-print(f"  boundary: {boundary.current_nodes.shape[0]} corners")
-print(f"  circle:   option {circle.option!r}, centre {circle.current_centre}")
+circle = gp.CircleRegion(centre=[400.0, 400.0], radius=60.0, vertex_spacing=15.0, tracking="rigid", region_mask_subsets=True)
+print(f"  boundary: {boundary.positions.shape[0]} corners")
+print(f"  circle:   tracking {circle.tracking!r}, centre {circle.centre}")
 
 # ---------------------------------------------------------------------------
 # 5. Global mask: which pixels are analysed
@@ -125,7 +126,7 @@ print("A Mesh or Sequence builds one for you from its boundary and exclusions;")
 print("making one by hand is useful for checking them, or for a single Subset.")
 global_mask = gp.Mask(
     mask_type="global",
-    f_img=f_img,
+    reference_image=f_img,
     boundary=boundary,
     exclusions=[exclusion, circle],
 )
@@ -133,7 +134,7 @@ active = int(global_mask.binary.sum())
 print(f"  {active} of {global_mask.binary.size} pixels are analysed")
 
 fig, ax = plt.subplots(figsize=(5, 5))
-ax.imshow(f_img.image_gs, cmap="gist_gray")
+ax.imshow(f_img.pixel_intensities, cmap="gist_gray")
 ax.imshow(np.ma.masked_where(global_mask.binary > 0, global_mask.binary), cmap="autumn", alpha=0.5)
 ax.set_title("Global mask: shaded pixels are not analysed")
 ax.set_axis_off()
@@ -147,18 +148,20 @@ print("gp.Speckle draws a texture and moves it by a known amount, so a result")
 print("can be checked against the truth (see 6_validation.py). The truth for")
 print("the demo images is stored next to them:")
 truth = gp.load(str(IMAGES / "speckle_shear.pyv"))
-print(f"  {truth}")
+print(f"  {truth}: {truth.material}")
+print(f"  moved by {truth.deformation}")
+print("  true displacement at the image centre in the last image:",
+      truth.displacement(truth.n_images - 1, np.array([[500.0, 500.0]]))[0])
 
-print("A small painted-speckle example, sheared by 1 % over 3 images:")
-(OUTPUT / "speckle").mkdir(exist_ok=True)
+print("A small sand example, a shear band 60 px wide reaching a shear strain of 5 % over 3 images:")
 speckle = gp.Speckle(
-    image_cfg={"image_dir": str(OUTPUT / "speckle"), "name": "demo", "image_size": (401, 401),
-               "file_format": ".png"},
-    speckle_cfg={"speckle_size": 6, "speckle_number": 1500},
-    progression="deformation",
-    deformation_cfg={"comp": [0.0, 0.0, 0.0, 0.01, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-    noise_cfg=(0.0, 0.0),
-    scale_cfg={"scale": "lin", "n": 3},
+    str(OUTPUT / "speckle"), "demo", 3,  # folder (made if needed), file name start, number of images
+    # What the images show: sand grains 110 grey levels bright, 20 % of them dyed dark (40).
+    # Also gp.speckle.material.Clay, and Synthetic (Gaussian blobs, for comparison only).
+    material=gp.speckle.material.Sand(110, 40, 0.2, d_p=6),
+    # How it moves, reached at the last image. Also Uniform, Rotation and CircularShear.
+    deformation=gp.speckle.deformation.ShearBand(nominal_shear_strain=0.05, width=60),
+    image_size=(401, 401),
 )
 speckle.solve(seed=42)
 print(f"  wrote {sorted(p.name for p in (OUTPUT / 'speckle').glob('demo_*'))} to output/speckle/")

@@ -29,19 +29,18 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ndarray::{Array1, Array2, ArrayView2};
+use ndarray::{Array1, Array2, Array3, ArrayView2, Axis};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    calibration::CalibrationParams,
+    calibration::CameraModel,
     geometry::utilities::point_in_polygon,
     particle::{
-        meshless_scalar_gradient_batch, principal_2x2, Particle, ParticleConfig, ParticleSource,
-        ParticleSolution, StrainMethod,
+        meshless_scalar_gradient_batch, principal_2x2, MeshlessParams, Particle, ParticleConfig,
+        ParticleSource, ParticleSolution, StrainFrame, StrainMeasure, StrainMethod,
     },
-    sequence::{reference_row, SequenceSolution},
-    timing::IncrementMode,
+    sequence::SequenceSolution,
     Error,
 };
 
@@ -197,6 +196,10 @@ pub struct FieldSolution {
     /// Whether calibration was applied during solve.
     #[serde(default)]
     pub calibrated: bool,
+    /// The camera model the solve used, when calibrated (see
+    /// [`ParticleSolution::calibration`]).
+    #[serde(default)]
+    pub calibration: Option<CameraModel>,
     /// Assumed out-of-plane depth used for volumetric strain calculations.
     #[serde(default)]
     pub depth: f64,
@@ -209,6 +212,13 @@ pub struct FieldSolution {
     /// solutions predating this field (.pyv schema < 0x08).
     #[serde(default)]
     pub region: Option<FieldRegion>,
+    /// The boundary's vertices in every image, `(inc_no, N, 2)`, in the field's
+    /// units (object units when calibrated); `None` without a stored boundary.
+    #[serde(default)]
+    pub boundary_positions: Option<Array3<f64>>,
+    /// Each exclusion's vertices in every image, as `boundary_positions`.
+    #[serde(default)]
+    pub exclusion_positions: Vec<Array3<f64>>,
     /// Time of each row (image), seconds, `(inc_no,)` — see
     /// [`crate::timing`]. `None` when the source images had no times.
     #[serde(default)]
@@ -237,14 +247,6 @@ impl FieldRegion {
         FieldRegion {
             boundary: poly(&mesh.boundary),
             exclusions: mesh.exclusions.iter().map(|e| poly(e)).collect(),
-        }
-    }
-
-    /// Map every polygon from image to object space.
-    fn i2o(&self, params: &CalibrationParams) -> Self {
-        FieldRegion {
-            boundary: params.i2o(self.boundary.view()),
-            exclusions: self.exclusions.iter().map(|e| params.i2o(e.view())).collect(),
         }
     }
 }
@@ -365,17 +367,20 @@ impl Field {
             reference_updates: Vec::new(),
             mesh_order: 1,
             first_f_img_path: sol.image_0_path.clone(),
-            boundary_region: crate::sequence::default_boundary_region(),
-            exclusion_regions: Vec::new(),
+            boundary: None,
+            exclusions: vec![],
+            boundary_positions: None,
+            exclusion_positions: vec![],
             options: None,
             border: 0,
             time: None,
             time_source: Default::default(),
+            settings: None,
         });
         let n = sol.initial_coordinates.nrows();
         let mut volumes = Array1::<f64>::zeros(n);
         for (i, p) in sol.particles.iter().enumerate().take(n) {
-            if !p.volumes.is_empty() { volumes[i] = p.volumes[0]; }
+            volumes[i] = p.volume_0;
         }
         let coordinates = sol.initial_coordinates.clone();
         let region = sol.region.clone();
@@ -389,7 +394,7 @@ impl Field {
     /// saved-by-reference sequences each mesh file is read exactly once; all
     /// particles advance their increment in parallel (rayon), then the mesh is
     /// dropped before the next file is opened.
-    pub fn solve(&mut self, factor: f64, true_incs: bool, calibration: Option<&CalibrationParams>, strain_method: StrainMethod) -> Result<(), Error> {
+    pub fn solve(&mut self, factor: f64, true_incs: bool, calibration: Option<&CameraModel>, strain_method: StrainMethod) -> Result<(), Error> {
         let n = self.n_particles();
         let n_meshes = self.source.n_meshes();
         let cfg = ParticleConfig { factor, true_incs, strain_method };
@@ -410,16 +415,6 @@ impl Field {
             })
             .collect::<Result<_, _>>()?;
 
-        // Convert initial coordinates to object space when calibration is active.
-        if let Some(params) = calibration {
-            for p in &mut particles {
-                let img = ndarray::array![[p.coordinates[[0, 0]], p.coordinates[[0, 1]]]];
-                let obj = params.i2o(img.view());
-                p.coordinates[[0, 0]] = obj[[0, 0]];
-                p.coordinates[[0, 1]] = obj[[0, 1]];
-            }
-        }
-
         // Phase 2: one mesh at a time — load, solve all particles, drop.
         let mut region = self.region.clone();
         for m in 0..n_meshes {
@@ -434,70 +429,18 @@ impl Field {
 
         // Phase 3: finalize strain paths.
         let calibrated = calibration.is_some();
-        let mut solutions: Vec<ParticleSolution> = particles.iter()
+        let solutions: Vec<ParticleSolution> = particles.iter()
             .map(|p| {
-                let mut sol = p.finalize(&cfg);
-                sol.calibrated = calibrated;
-                sol
+                p.finalize(&cfg, calibration)
             })
             .collect();
-
-        // Phase 3b: cross-particle meshless spatial gradient of gamma_max,
-        // one full pass per increment across every particle's already-
-        // finalized principal_strains history -- see ParticleSolution::
-        // gamma_max_grad's doc comment for why this only runs under
-        // StrainMethod::Meshless (no independent fallback radius). Done
-        // here, after every particle's full strain history is already
-        // finalized, rather than interleaved into Phase 2's per-increment
-        // loop above -- strain_def/principal_strains are both whole-history
-        // functions (operate on the full accumulated `warps` array in one
-        // shot), not incremental, so there is no per-increment gamma_max
-        // available until finalize() has already run for every particle.
-        let gradient_params = match &cfg.strain_method {
-            StrainMethod::Meshless(params) => Some(params.clone()),
-            StrainMethod::Subsets | StrainMethod::ElementWarps => Some(crate::particle::MeshlessParams::default()),
-            StrainMethod::Mesh => None,
-        };
-        if let Some(params) = gradient_params.as_ref() {
-            if let Some(inc_no) = solutions.first().map(|s| s.coordinates.nrows()) {
-                let n_particles = solutions.len();
-                let mut grads: Vec<Array2<f64>> = (0..n_particles)
-                    .map(|_| Array2::<f64>::from_elem((inc_no, 2), f64::NAN))
-                    .collect();
-
-                for m in 0..inc_no {
-                    let mut coords = Array2::<f64>::zeros((n_particles, 2));
-                    let mut values = Array1::<f64>::zeros(n_particles);
-                    for (i, sol) in solutions.iter().enumerate() {
-                        coords[[i, 0]] = sol.coordinates[[m, 0]];
-                        coords[[i, 1]] = sol.coordinates[[m, 1]];
-                        values[i] = sol
-                            .principal_strains
-                            .as_ref()
-                            .map(|p| p[[m, 2]])
-                            .unwrap_or(f64::NAN);
-                    }
-                    let grad = meshless_scalar_gradient_batch(
-                        coords.view(), coords.view(), values.view(), params,
-                    );
-                    for i in 0..n_particles {
-                        grads[i][[m, 0]] = grad[[i, 0]];
-                        grads[i][[m, 1]] = grad[[i, 1]];
-                    }
-                }
-
-                for (sol, g) in solutions.iter_mut().zip(grads.into_iter()) {
-                    sol.gamma_max_grad = Some(g);
-                }
-            }
-        }
 
         let particle_solutions: Vec<Arc<ParticleSolution>> =
             solutions.into_iter().map(Arc::new).collect();
 
         let mut vol_totals = Array1::<f64>::zeros(n_meshes + 1);
         for sol in &particle_solutions {
-            for (i, &v) in sol.volumes.iter().enumerate() {
+            for (i, &v) in sol.volumes().iter().enumerate() {
                 vol_totals[i] += v;
             }
         }
@@ -510,19 +453,36 @@ impl Field {
             .map(|(i, _)| i)
             .collect();
 
+        let rows = n_meshes + 1;
+        let in_field_units = |a: &Array3<f64>| -> Array3<f64> {
+            let a = a.slice(ndarray::s![..rows.min(a.len_of(Axis(0))), .., ..]).to_owned();
+            match calibration {
+                Some(params) => {
+                    let mut out = a.clone();
+                    for (k, img) in a.outer_iter().enumerate() {
+                        out.index_axis_mut(Axis(0), k).assign(&params.image_to_object(img));
+                    }
+                    out
+                }
+                None => a,
+            }
+        };
+        let boundary_positions = source.boundary_positions.as_ref().map(in_field_units);
+        let exclusion_positions = source.exclusion_positions.iter().map(in_field_units).collect();
+
         self.solution = Some(FieldSolution {
+            boundary_positions,
+            exclusion_positions,
             particles: particle_solutions,
             initial_coordinates: self.coordinates.clone(),
             vol_totals,
             reference_update_register,
             image_0_path: self.image_0_path().cloned(),
             calibrated,
+            calibration: calibration.cloned(),
             depth: self.depth,
             track: self.track,
-            region: region.map(|r| match calibration {
-                Some(params) => r.i2o(params),
-                None => r,
-            }),
+            region,
             time: source.row_times(n_meshes + 1),
         });
         Ok(())
@@ -547,30 +507,51 @@ pub enum FieldQuantity {
     Ep2,
     GammaMax,
     ThetaP,
+    /// Rigid rotation of the material, deg, anticlockwise in image axes:
+    /// the polar-decomposition angle of the deformation gradient F,
+    /// `atan2(F21 - F12, F11 + F22)` (as `Validation`'s "rotation").
+    Rotation,
     GammaMaxGrad,
 }
 
 impl FieldQuantity {
-    pub const ALL: [FieldQuantity; 12] = [
+    pub const ALL: [FieldQuantity; 13] = [
         Self::U, Self::V, Self::R, Self::EpXx, Self::EpYy, Self::EpXy, Self::EpVol,
-        Self::Ep1, Self::Ep2, Self::GammaMax, Self::ThetaP, Self::GammaMaxGrad,
+        Self::Ep1, Self::Ep2, Self::GammaMax, Self::ThetaP, Self::Rotation, Self::GammaMaxGrad,
     ];
 
-    /// The Python-facing quantity name (`"u"`, `"ep_xx"`, `"gamma_max_grad"`, ...).
+    /// The strain frame and column of [`ParticleSolution::strain`] this
+    /// quantity reads; `None` for displacements and the gradient.
+    pub fn strain_column(self) -> Option<(StrainFrame, usize)> {
+        match self {
+            Self::EpXx => Some((StrainFrame::Cartesian, 0)),
+            Self::EpYy => Some((StrainFrame::Cartesian, 1)),
+            Self::EpXy => Some((StrainFrame::Cartesian, 2)),
+            Self::EpVol => Some((StrainFrame::Cartesian, 3)),
+            Self::Ep1 => Some((StrainFrame::Principal, 0)),
+            Self::Ep2 => Some((StrainFrame::Principal, 1)),
+            Self::GammaMax => Some((StrainFrame::Principal, 2)),
+            Self::ThetaP => Some((StrainFrame::Principal, 3)),
+            Self::U | Self::V | Self::R | Self::Rotation | Self::GammaMaxGrad => None,
+        }
+    }
+
+    /// The Python-facing quantity name (`"u"`, `"eps_xx"`, `"gamma_max_gradient"`, ...).
     pub fn name(self) -> &'static str {
         match self {
             Self::U => "u",
             Self::V => "v",
-            Self::R => "R",
-            Self::EpXx => "ep_xx",
-            Self::EpYy => "ep_yy",
-            Self::EpXy => "ep_xy",
-            Self::EpVol => "ep_vol",
-            Self::Ep1 => "ep1",
-            Self::Ep2 => "ep2",
+            Self::R => "displacement_magnitude",
+            Self::EpXx => "eps_xx",
+            Self::EpYy => "eps_yy",
+            Self::EpXy => "eps_xy",
+            Self::EpVol => "eps_vol",
+            Self::Ep1 => "eps_1",
+            Self::Ep2 => "eps_2",
             Self::GammaMax => "gamma_max",
-            Self::ThetaP => "theta_p",
-            Self::GammaMaxGrad => "gamma_max_grad",
+            Self::ThetaP => "theta_principal",
+            Self::Rotation => "rotation",
+            Self::GammaMaxGrad => "gamma_max_gradient",
         }
     }
 }
@@ -585,56 +566,66 @@ impl std::str::FromStr for FieldQuantity {
     }
 }
 
-/// How a per-increment series is collapsed to one contour value.
+/// A quantity as the plots name it: a [`FieldQuantity`], optionally
+/// `_accumulated` (the sum of the size of every step instead of the net
+/// change) and/or `_rate` (per second), in that order, e.g.
+/// `"gamma_max_accumulated_rate"`. Every step is measured from the previous
+/// image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantitySpec {
+    pub base: FieldQuantity,
+    pub accumulated: bool,
+    pub rate: bool,
+}
+
+impl QuantitySpec {
+    /// The contour reduction over `image_range` (`None`: every image).
+    pub fn reduction(self, image_range: Option<(usize, usize)>) -> ContourReduction {
+        ContourReduction { window: image_range, rate: self.rate, accumulated: self.accumulated }
+    }
+}
+
+impl std::str::FromStr for QuantitySpec {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        let (rest, rate) = s.strip_suffix("_rate").map_or((s, false), |r| (r, true));
+        let (rest, accumulated) = rest.strip_suffix("_accumulated").map_or((rest, false), |r| (r, true));
+        let base: FieldQuantity = rest.parse().map_err(|_| {
+            let names: Vec<_> = FieldQuantity::ALL.iter().map(|q| q.name()).collect();
+            Error::InvalidInput(format!(
+                "quantity must be one of {names:?}, optionally followed by \"_accumulated\" \
+                 and/or \"_rate\", got {s:?}"
+            ))
+        })?;
+        Ok(QuantitySpec { base, accumulated, rate })
+    }
+}
+
+/// How a per-image series is collapsed to one contour value.
 ///
-/// The rows reduced are `window` (half-open `[start, stop)`; `None` = all),
-/// or, with `increment = Some(k)`, the change *into* row `k`: from row
-/// `k - 1` ([`IncrementMode::Sequential`]) or from the reference image of the
-/// pair that produced row `k` ([`IncrementMode::Leapfrog`]). `mode` only
-/// affects `increment`.
-///
-/// Over more than one row the value is last-minus-first (or, if `absolute`,
-/// the sum of |row-to-row changes|); a single row gives that row's value.
-/// With `rate` it is divided by the time elapsed between the first and last
-/// rows (for a single row `k`: since row 0), from the solution's stored
-/// `time`. Under `rate`, `R` is the speed `|Δ(u, v)| / Δt`, and `ep1`,
-/// `ep2`, `gamma_max`, `theta_p` are the principal values/angle of the
-/// strain-rate tensor `Δε / Δt`, not the change in the principal strains.
+/// The rows reduced are `window` (half-open `[start, stop)`; `None` = all).
+/// Over more than one row the value is last-minus-first (or, if
+/// `accumulated`, the sum of |row-to-row changes|); a single row gives that
+/// row's value. With `rate` it is divided by the time elapsed between the
+/// first and last rows (for a single row `k`: since row 0), from the
+/// solution's stored `time`. Under `rate`, `R` is the speed `|Δ(u, v)| / Δt`,
+/// and `ep1`, `ep2`, `gamma_max`, `theta_p` are the principal values/angle of
+/// the strain-rate tensor `Δε / Δt`, not the change in the principal strains.
 /// A zero time step gives NaN.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ContourReduction {
     pub window: Option<(usize, usize)>,
-    pub increment: Option<usize>,
-    pub mode: IncrementMode,
     pub rate: bool,
-    pub absolute: bool,
+    pub accumulated: bool,
 }
 
 impl ContourReduction {
-    /// The concrete `[start, stop)` rows for a solution of `inc_no` rows
-    /// whose reference image was updated at the pair indices `register`.
-    pub fn range(&self, inc_no: usize, register: &[usize]) -> Result<(usize, usize), Error> {
-        let (start, stop) = match (self.increment, self.window) {
-            (Some(_), Some(_)) => {
-                return Err(Error::InvalidInput("give window or increment, not both".to_string()))
-            }
-            (Some(k), None) => {
-                if k == 0 || k >= inc_no {
-                    return Err(Error::InvalidInput(format!(
-                        "increment must be in 1..{inc_no} (the change into that row), got {k}"
-                    )));
-                }
-                let from = match self.mode {
-                    IncrementMode::Sequential => k - 1,
-                    IncrementMode::Leapfrog => reference_row(register, k),
-                };
-                (from, k + 1)
-            }
-            (None, w) => w.unwrap_or((0, inc_no)),
-        };
+    /// The concrete `[start, stop)` rows for a solution of `inc_no` rows.
+    pub fn range(&self, inc_no: usize) -> Result<(usize, usize), Error> {
+        let (start, stop) = self.window.unwrap_or((0, inc_no));
         if start >= stop || stop > inc_no {
             return Err(Error::InvalidInput(format!(
-                "window [{start}, {stop}) is empty or exceeds the {inc_no} increments"
+                "window [{start}, {stop}) is empty or exceeds the {inc_no} images"
             )));
         }
         Ok((start, stop))
@@ -660,63 +651,72 @@ fn require_time(time: Option<&Vec<f64>>, inc_no: usize) -> Result<&[f64], Error>
     }
 }
 
-/// One per-increment series of a [`ParticleSolution`], as plotted by
-/// `history()` / `trace()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeriesQuantity {
-    /// Column of `warps`.
-    Warp(usize),
-    /// Column of `strains`.
-    Strain(usize),
-    VolStrain,
-}
-
 impl ParticleSolution {
-    /// The per-increment values of `q`, length `inc_no`.
-    pub fn series(&self, q: SeriesQuantity) -> Array1<f64> {
-        match q {
-            SeriesQuantity::Warp(c) => self.warps.column(c).to_owned(),
-            SeriesQuantity::Strain(c) => self.strains.column(c).to_owned(),
-            SeriesQuantity::VolStrain => self.vol_strains.clone(),
+    /// The image range `image_range` (`None`: every image) checked against
+    /// this solution's `inc_no` images.
+    fn image_range(&self, image_range: Option<(usize, usize)>) -> Result<(usize, usize), Error> {
+        ContourReduction { window: image_range, ..Default::default() }.range(self.inc_no())
+    }
+
+    /// `spec` for each step into images `start + 1 .. stop` of `image_range`
+    /// (each from the previous image): the change, its size if accumulated,
+    /// per second if a rate. Used to colour a particle's path segment by
+    /// segment. Principal quantities under a rate are those of the
+    /// strain-rate tensor (see [`ContourReduction`]).
+    pub fn step_values(&self, spec: QuantitySpec, measure: StrainMeasure, image_range: Option<(usize, usize)>) -> Result<Array1<f64>, Error> {
+        if spec.base == FieldQuantity::GammaMaxGrad {
+            return Err(Error::InvalidInput("gamma_max_gradient needs the neighbouring particles: contour it from the Field".into()));
         }
+        let (start, stop) = self.image_range(image_range)?;
+        let red = spec.reduction(None);
+        let time = if spec.rate { Some(require_time(self.time.as_ref(), self.inc_no())?) } else { None };
+        (start + 1..stop)
+            .map(|k| self.reduce(spec.base, measure, &red, (k - 1, k + 1), time, None))
+            .collect::<Result<Vec<f64>, Error>>()
+            .map(Array1::from)
     }
 
-    /// The change of `q` into each row `k = 1..inc_no` (length
-    /// `inc_no - 1`): from row `k - 1` (sequential) or from row `k`'s
-    /// reference image (leapfrog); with `rate`, divided by that `Δt`.
-    pub fn series_increments(&self, q: SeriesQuantity, mode: IncrementMode, rate: bool) -> Result<Array1<f64>, Error> {
-        let s = self.series(q);
-        let n = s.len();
-        let time = if rate { Some(require_time(self.time.as_ref(), n)?) } else { None };
-        Ok((1..n)
-            .map(|k| {
-                let from = match mode {
-                    IncrementMode::Sequential => k - 1,
-                    IncrementMode::Leapfrog => reference_row(&self.reference_update_register, k),
-                };
-                let d = s[k] - s[from];
-                time.map_or(d, |t| d / elapsed(t, from, k))
-            })
-            .collect())
+    /// `spec` through `image_range` for a history plot: the images it is
+    /// given at and its values there. Without a rate, every image of the
+    /// range: the change since the range's first image (the sum of the step
+    /// sizes if accumulated), 0 there. With a rate, every step (the images
+    /// it ends at): as [`Self::step_values`].
+    pub fn history_values(&self, spec: QuantitySpec, measure: StrainMeasure, image_range: Option<(usize, usize)>) -> Result<(Vec<usize>, Array1<f64>), Error> {
+        let (start, stop) = self.image_range(image_range)?;
+        if spec.rate {
+            return Ok(((start + 1..stop).collect(), self.step_values(spec, measure, Some((start, stop)))?));
+        }
+        if spec.base == FieldQuantity::GammaMaxGrad {
+            return Err(Error::InvalidInput("gamma_max_gradient needs the neighbouring particles: contour it from the Field".into()));
+        }
+        let red = spec.reduction(None);
+        let values = (start..stop)
+            .map(|k| if k == start { Ok(0.0) } else { self.reduce(spec.base, measure, &red, (start, k + 1), None, None) })
+            .collect::<Result<Vec<f64>, Error>>()?;
+        Ok(((start..stop).collect(), Array1::from(values)))
     }
 
-    /// One reduced value of `q` over rows `[start, stop)` — see
-    /// [`ContourReduction`]. `time` is required when `red.rate`.
-    fn reduce(&self, q: FieldQuantity, red: &ContourReduction, (start, stop): (usize, usize), time: Option<&[f64]>) -> Result<f64, Error> {
-        let principal = || {
-            self.principal_strains.as_ref().ok_or_else(|| Error::InvalidInput(
-                "principal_strains is not available on this solution (it predates \
-                 this field -- re-solve to populate it)".to_string(),
-            ))
-        };
+    /// One reduced value of `q` in `measure` over rows `[start, stop)` — see
+    /// [`ContourReduction`]. `time` is required when `red.rate`; `grad` is
+    /// this particle's `gamma_max` gradient `(inc_no, 2)` (needed only for
+    /// [`FieldQuantity::GammaMaxGrad`]).
+    fn reduce(
+        &self,
+        q: FieldQuantity,
+        measure: StrainMeasure,
+        red: &ContourReduction,
+        (start, stop): (usize, usize),
+        time: Option<&[f64]>,
+        grad: Option<&Array2<f64>>,
+    ) -> Result<f64, Error> {
         // Rows reduced and the time they span: a single row `k` under a rate
         // is its change since row 0.
         let (a, b) = if red.rate && stop - start == 1 { (0, start) } else { (start, stop - 1) };
         let reduce_scalar = |v: &dyn Fn(usize) -> f64| -> f64 {
             if a == b {
-                return if red.rate { f64::NAN } else if red.absolute { 0.0 } else { v(b) };
+                return if red.rate { f64::NAN } else if red.accumulated { 0.0 } else { v(b) };
             }
-            if red.absolute {
+            if red.accumulated {
                 (a + 1..=b).map(|i| (v(i) - v(i - 1)).abs()).sum()
             } else {
                 v(b) - v(a)
@@ -730,99 +730,194 @@ impl ParticleSolution {
         let scalar = |v: &dyn Fn(usize) -> f64| -> f64 {
             if !red.rate && stop - start == 1 {
                 // A single row's own (cumulative) value, or 0 if absolute.
-                return if red.absolute { 0.0 } else { v(start) };
+                return if red.accumulated { 0.0 } else { v(start) };
             }
             per_second(reduce_scalar(v))
         };
 
         Ok(match q {
-            FieldQuantity::U => scalar(&|m| self.warps[[m, 0]]),
-            FieldQuantity::V => scalar(&|m| self.warps[[m, 1]]),
-            FieldQuantity::EpXx => scalar(&|m| self.strains[[m, 0]]),
-            FieldQuantity::EpYy => scalar(&|m| self.strains[[m, 1]]),
-            FieldQuantity::EpXy => scalar(&|m| self.strains[[m, 5]]),
-            FieldQuantity::EpVol => scalar(&|m| self.vol_strains[m]),
-            FieldQuantity::R if !red.rate => scalar(&|m| self.warps[[m, 0]].hypot(self.warps[[m, 1]])),
-            FieldQuantity::R => {
-                // Speed: magnitude of the displacement change.
-                let du = |i: usize, j: usize| {
-                    (self.warps[[j, 0]] - self.warps[[i, 0]]).hypot(self.warps[[j, 1]] - self.warps[[i, 1]])
-                };
-                if a == b {
-                    f64::NAN
-                } else if red.absolute {
-                    per_second((a + 1..=b).map(|i| du(i - 1, i)).sum())
-                } else {
-                    per_second(du(a, b))
-                }
+            FieldQuantity::U | FieldQuantity::V => {
+                let d = self.displacements();
+                let c = if q == FieldQuantity::U { 0 } else { 1 };
+                scalar(&|m| d[[m, c]])
             }
-            FieldQuantity::Ep1 | FieldQuantity::Ep2 | FieldQuantity::GammaMax | FieldQuantity::ThetaP => {
-                let c = match q {
-                    FieldQuantity::Ep1 => 0,
-                    FieldQuantity::Ep2 => 1,
-                    FieldQuantity::GammaMax => 2,
-                    _ => 3,
-                };
+            FieldQuantity::R => {
+                let d = self.displacements();
                 if !red.rate {
-                    let ps = principal()?;
-                    scalar(&|m| ps[[m, c]])
+                    scalar(&|m| d[[m, 0]].hypot(d[[m, 1]]))
                 } else {
-                    // Principal value/angle of the strain-rate tensor.
-                    let of_delta = |i: usize, j: usize| {
-                        let d = |col: usize| self.strains[[j, col]] - self.strains[[i, col]];
-                        let (ep1, ep2, theta) = principal_2x2(d(0), d(1), d(5));
-                        [ep1, ep2, ep1 - ep2, theta][c]
-                    };
-                    if c == 3 {
-                        if red.absolute {
-                            return Err(Error::InvalidInput(
-                                "theta_p is an angle: absolute=True has no meaning for its rate".to_string(),
-                            ));
-                        }
-                        if a == b { f64::NAN } else { of_delta(a, b) }
-                    } else if a == b {
+                    // Speed: magnitude of the displacement change.
+                    let du = |i: usize, j: usize| (d[[j, 0]] - d[[i, 0]]).hypot(d[[j, 1]] - d[[i, 1]]);
+                    if a == b {
                         f64::NAN
-                    } else if red.absolute {
-                        per_second((a + 1..=b).map(|i| of_delta(i - 1, i).abs()).sum())
+                    } else if red.accumulated {
+                        per_second((a + 1..=b).map(|i| du(i - 1, i)).sum())
                     } else {
-                        per_second(of_delta(a, b))
+                        per_second(du(a, b))
                     }
                 }
             }
+            FieldQuantity::Ep1 | FieldQuantity::Ep2 | FieldQuantity::GammaMax | FieldQuantity::ThetaP
+                if red.rate =>
+            {
+                // Principal value/angle of the strain-rate tensor.
+                let c = q.strain_column().map_or(0, |(_, c)| c);
+                let e = self.strain(measure, StrainFrame::Cartesian);
+                let of_delta = |i: usize, j: usize| {
+                    let d = |col: usize| e[[j, col]] - e[[i, col]];
+                    let (ep1, ep2, theta) = principal_2x2(d(0), d(1), d(2));
+                    [ep1, ep2, ep1 - ep2, theta][c]
+                };
+                if c == 3 {
+                    if red.accumulated {
+                        return Err(Error::InvalidInput(
+                            "theta_p is an angle: absolute=True has no meaning for its rate".to_string(),
+                        ));
+                    }
+                    if a == b { f64::NAN } else { of_delta(a, b) }
+                } else if a == b {
+                    f64::NAN
+                } else if red.accumulated {
+                    per_second((a + 1..=b).map(|i| of_delta(i - 1, i).abs()).sum())
+                } else {
+                    per_second(of_delta(a, b))
+                }
+            }
+            FieldQuantity::Rotation => {
+                let f = self.deformation_gradients();
+                scalar(&|m| (f[[m, 2]] - f[[m, 1]]).atan2(f[[m, 0]] + f[[m, 3]]).to_degrees())
+            }
             FieldQuantity::GammaMaxGrad => {
-                let g = self.gamma_max_grad.as_ref().ok_or_else(|| Error::InvalidInput(
-                    "gamma_max_grad is not available -- it requires solving via \
-                     Field.solve() with strain_method left as the default or a MeshlessParams"
-                        .to_string(),
+                let g = grad.ok_or_else(|| Error::InvalidInput(
+                    "gamma_max_gradient needs the neighbouring particles: use Field.contour()".to_string(),
                 ))?;
                 // Each component reduced separately, then the magnitude.
                 scalar(&|m| g[[m, 0]]).hypot(scalar(&|m| g[[m, 1]]))
+            }
+            _ => {
+                let (frame, c) = q.strain_column().expect("every other quantity is a strain column");
+                let e = self.strain(measure, frame);
+                scalar(&|m| e[[m, c]])
             }
         })
     }
 }
 
+/// The rows [`ParticleSolution::reduce`] reads for `red` over `[start, stop)`.
+fn rows_read(red: &ContourReduction, (start, stop): (usize, usize)) -> Vec<usize> {
+    if !red.rate && stop - start == 1 {
+        return vec![start];
+    }
+    let (a, b) = if red.rate && stop - start == 1 { (0, start) } else { (start, stop - 1) };
+    if red.accumulated { (a..=b).collect() } else { vec![a, b] }
+}
+
 impl FieldSolution {
     /// Number of increments (rows) in every particle's history.
     pub fn inc_no(&self) -> usize {
-        self.particles.first().map_or(0, |p| p.coordinates.nrows())
+        self.particles.first().map_or(0, |p| p.inc_no())
     }
 
     /// The `[start, stop)` rows `red` reduces over.
     pub fn contour_range(&self, red: &ContourReduction) -> Result<(usize, usize), Error> {
-        red.range(self.inc_no(), &self.reference_update_register)
+        red.range(self.inc_no())
     }
 
-    /// One reduced value of `q` per particle — see [`ContourReduction`].
+    /// One reduced value of `q` in `measure` per particle — see
+    /// [`ContourReduction`]. Strains are derived from each particle's
+    /// increments on the spot.
     ///
-    /// Errors if `q` needs a stored array this solution lacks
-    /// (`principal_strains` on pre-v2 files, `gamma_max_grad` unless solved
-    /// meshless via `Field::solve`), or if `red.rate` and the solution has
-    /// no `time`.
-    pub fn contour_values(&self, q: FieldQuantity, red: &ContourReduction) -> Result<Array1<f64>, Error> {
+    /// Errors if `q` is `gamma_max_grad` and the field was solved with
+    /// `StrainMethod::Mesh` (no meshless radius to take the gradient over),
+    /// or if `red.rate` and the solution has no `time`.
+    pub fn contour_values(&self, q: FieldQuantity, measure: StrainMeasure, red: &ContourReduction) -> Result<Array1<f64>, Error> {
         let range = self.contour_range(red)?;
         let time = if red.rate { Some(require_time(self.time.as_ref(), self.inc_no())?) } else { None };
-        self.particles.iter().map(|p| p.reduce(q, red, range, time)).collect()
+        let grads = if q == FieldQuantity::GammaMaxGrad {
+            Some(self.gamma_max_gradients(measure, &rows_read(red, range))?)
+        } else {
+            None
+        };
+        self.particles
+            .par_iter()
+            .enumerate()
+            .map(|(i, p)| p.reduce(q, measure, red, range, time, grads.as_ref().map(|g| &g[i])))
+            .collect::<Result<Vec<f64>, Error>>()
+            .map(Array1::from)
+    }
+
+    /// [`ParticleSolution::step_values`] for every particle,
+    /// `(n_particles, n_steps)`.
+    pub fn step_values(&self, spec: QuantitySpec, measure: StrainMeasure, image_range: Option<(usize, usize)>) -> Result<Array2<f64>, Error> {
+        let rows: Vec<Array1<f64>> = self.particles
+            .par_iter()
+            .map(|p| p.step_values(spec, measure, image_range))
+            .collect::<Result<_, _>>()?;
+        let n_steps = rows.first().map_or(0, |r| r.len());
+        Ok(Array2::from_shape_fn((rows.len(), n_steps), |(i, k)| rows[i][k]))
+    }
+
+    /// Every particle's displacement in every image, `(n_particles, inc_no, 2)`.
+    pub fn displacements(&self) -> ndarray::Array3<f64> {
+        let per: Vec<Array2<f64>> = self.particles.par_iter().map(|p| p.displacements()).collect();
+        ndarray::Array3::from_shape_fn((per.len(), self.inc_no(), 2), |(i, m, c)| per[i][[m, c]])
+    }
+
+    /// Every particle's position in every image, `(n_particles, inc_no, 2)`.
+    pub fn positions(&self) -> ndarray::Array3<f64> {
+        let per: Vec<Array2<f64>> = self.particles.par_iter().map(|p| p.coordinates()).collect();
+        ndarray::Array3::from_shape_fn((per.len(), self.inc_no(), 2), |(i, m, c)| per[i][[m, c]])
+    }
+
+    /// [`Self::positions`] in image pixels (see
+    /// [`ParticleSolution::image_coordinates`]), for drawing over the image.
+    pub fn image_positions(&self) -> ndarray::Array3<f64> {
+        let per: Vec<Array2<f64>> = self.particles.par_iter().map(|p| p.image_coordinates()).collect();
+        ndarray::Array3::from_shape_fn((per.len(), self.inc_no(), 2), |(i, m, c)| per[i][[m, c]])
+    }
+
+    /// Every particle's strain in `measure` and `frame`,
+    /// `(n_particles, inc_no, k)` — see [`ParticleSolution::strain`].
+    pub fn strain(&self, measure: StrainMeasure, frame: StrainFrame) -> ndarray::Array3<f64> {
+        let (n, rows, k) = (self.particles.len(), self.inc_no(), frame.width());
+        let per: Vec<Array2<f64>> = self.particles.par_iter().map(|p| p.strain(measure, frame)).collect();
+        ndarray::Array3::from_shape_fn((n, rows, k), |(i, m, c)| per[i][[m, c]])
+    }
+
+    /// The meshless radius the gradient of `gamma_max` is taken over: the
+    /// solve's own (meshless), or the default (subset average / element
+    /// warps). `None` under `StrainMethod::Mesh` or without stored settings.
+    fn gradient_params(&self) -> Option<MeshlessParams> {
+        match &self.particles.first()?.config.as_ref()?.strain_method {
+            StrainMethod::Meshless(params) => Some(params.clone()),
+            StrainMethod::Subsets | StrainMethod::ElementWarps => Some(MeshlessParams::default()),
+            StrainMethod::Mesh => None,
+        }
+    }
+
+    /// Spatial gradient `[dγ/dx, dγ/dy]` of `gamma_max` in `measure`, per
+    /// particle `(inc_no, 2)`, at the particles' positions in each of `rows`
+    /// (NaN elsewhere).
+    fn gamma_max_gradients(&self, measure: StrainMeasure, rows: &[usize]) -> Result<Vec<Array2<f64>>, Error> {
+        let params = self.gradient_params().ok_or_else(|| Error::InvalidInput(
+            "gamma_max_gradient is not available under the mesh (shape-function) strain method"
+                .to_string(),
+        ))?;
+        let n = self.particles.len();
+        let inc_no = self.inc_no();
+        let gamma: Vec<Array2<f64>> = self.particles.par_iter().map(|p| p.strain(measure, StrainFrame::Principal)).collect();
+        let coords: Vec<Array2<f64>> = self.particles.par_iter().map(|p| p.coordinates()).collect();
+        let mut grads = vec![Array2::<f64>::from_elem((inc_no, 2), f64::NAN); n];
+        for &m in rows {
+            let xy = Array2::from_shape_fn((n, 2), |(i, j)| coords[i][[m, j]]);
+            let values = Array1::from_shape_fn(n, |i| gamma[i][[m, 2]]);
+            let g = meshless_scalar_gradient_batch(xy.view(), xy.view(), values.view(), &params);
+            for i in 0..n {
+                grads[i][[m, 0]] = g[[i, 0]];
+                grads[i][[m, 1]] = g[[i, 1]];
+            }
+        }
+        Ok(grads)
     }
 
     /// Particle positions to draw a contour at, `(N, 2)`: the initial
@@ -835,8 +930,9 @@ impl FieldSolution {
         let (_, stop) = self.contour_range(red)?;
         let mut out = Array2::<f64>::zeros((self.particles.len(), 2));
         for (i, p) in self.particles.iter().enumerate() {
-            out[[i, 0]] = p.coordinates[[stop - 1, 0]];
-            out[[i, 1]] = p.coordinates[[stop - 1, 1]];
+            let c = p.image_coordinates();
+            out[[i, 0]] = c[[stop - 1, 0]];
+            out[[i, 1]] = c[[stop - 1, 1]];
         }
         Ok(out)
     }
@@ -903,7 +999,7 @@ pub fn delaunay(points: ArrayView2<f64>) -> Array2<usize> {
 mod tests {
     use super::*;
     use crate::{
-        mesh::compute_centroids, particle::MeshlessParams, sequence::SequenceSolution,
+        mesh::element_centroid_positions, particle::MeshlessParams, sequence::SequenceSolution,
     };
     use ndarray::array;
     use std::path::PathBuf;
@@ -922,7 +1018,7 @@ mod tests {
     fn make_mesh_sol(nodes: &Array2<f64>, elems: &Array2<usize>, disps: &Array2<f64>)
         -> crate::mesh::MeshSolution
     {
-        let centroids = compute_centroids(nodes, elems);
+        let centroids = element_centroid_positions(nodes, elems);
         let n = nodes.nrows();
         crate::mesh::MeshSolution {
             nodes: nodes.clone(),
@@ -931,10 +1027,10 @@ mod tests {
             exclusions: vec![],
             centroids,
             areas: Array1::from_vec(vec![0.5; elems.nrows()]),
-            warps: Array2::zeros((elems.nrows(), 12)),
+            element_displacements: crate::displacement::Displacements::zeros(elems.nrows(), 2),
             displacements: disps.clone(),
             c_zncc: Array1::ones(n),
-            p: Array2::zeros((n, 6)),
+            warps: Array2::zeros((n, 6)),
             seed_node: 0,
             mesh_order: 1,
             subset_order: 1,
@@ -949,6 +1045,9 @@ mod tests {
             time: None,
             seams: None,
             tracks: None,
+            element_size: None,
+            target_number_subsets: None,
+            region: None,
         }
     }
 
@@ -966,12 +1065,15 @@ mod tests {
             reference_updates: ref_updates,
             mesh_order: 1,
             first_f_img_path: None,
-            boundary_region: crate::sequence::default_boundary_region(),
-            exclusion_regions: vec![],
+            boundary: None,
+            exclusions: vec![],
+            boundary_positions: None,
+            exclusion_positions: vec![],
             options: None,
             border: 0,
             time: None,
             time_source: Default::default(),
+            settings: None,
         })
     }
 
@@ -1109,7 +1211,7 @@ mod tests {
         assert_eq!(sol.particles.len(), 2);
         for p in &sol.particles {
             for j in 2..6 {
-                assert!(p.warps[[1, j]].abs() < 1e-10, "warp[1,{j}]={}", p.warps[[1, j]]);
+                assert!(p.accumulated_displacements().to_warps()[[1, j]].abs() < 1e-10, "warp[1,{j}]={}", p.accumulated_displacements().to_warps()[[1, j]]);
             }
         }
     }
@@ -1128,8 +1230,8 @@ mod tests {
         let sol = field.solution().unwrap();
         for (pi, p) in sol.particles.iter().enumerate() {
             assert!(
-                (p.coordinates[[1, 0]] - (initial_coords[[pi, 0]] + u)).abs() < 1e-10,
-                "particle {pi} x={}", p.coordinates[[1, 0]]
+                (p.coordinates()[[1, 0]] - (initial_coords[[pi, 0]] + u)).abs() < 1e-10,
+                "particle {pi} x={}", p.coordinates()[[1, 0]]
             );
         }
     }
@@ -1147,7 +1249,7 @@ mod tests {
         let sol = field.solution().unwrap();
         for (pi, p) in sol.particles.iter().enumerate() {
             assert!(
-                (p.coordinates[[1, 0]] - initial_coords[[pi, 0]]).abs() < 1e-12,
+                (p.coordinates()[[1, 0]] - initial_coords[[pi, 0]]).abs() < 1e-12,
                 "particle {pi} should not move"
             );
         }
@@ -1209,7 +1311,7 @@ mod tests {
         field.solve(1.0, true, None, StrainMethod::Mesh).unwrap();
         let sol = field.solution().unwrap();
         for p in &sol.particles {
-            assert!((p.incs[[1, 2]] - 0.1).abs() < 1e-8, "incs[1,2]={}", p.incs[[1, 2]]);
+            assert!((p.displacement_increments.to_warps()[[1, 2]] - 0.1).abs() < 1e-8, "incs[1,2]={}", p.displacement_increments.to_warps()[[1, 2]]);
         }
     }
 
@@ -1220,7 +1322,7 @@ mod tests {
         field.solve(1.0, true, None, StrainMethod::Mesh).unwrap();
         let sol = field.solution().unwrap();
         for p in &sol.particles {
-            assert_eq!(p.coordinates.nrows(), 3);
+            assert_eq!(p.inc_no(), 3);
         }
     }
 
@@ -1257,12 +1359,15 @@ mod tests {
             reference_updates: ref_updates,
             mesh_order: 1,
             first_f_img_path: None,
-            boundary_region: crate::sequence::default_boundary_region(),
-            exclusion_regions: vec![],
+            boundary: None,
+            exclusions: vec![],
+            boundary_positions: None,
+            exclusion_positions: vec![],
             options: None,
             border: 0,
             time: None,
             time_source: Default::default(),
+            settings: None,
         });
         (sol, paths)
     }
@@ -1292,12 +1397,15 @@ mod tests {
             reference_updates: vec![],
             mesh_order: 1,
             first_f_img_path: None,
-            boundary_region: crate::sequence::default_boundary_region(),
-            exclusion_regions: vec![],
+            boundary: None,
+            exclusions: vec![],
+            boundary_positions: None,
+            exclusion_positions: vec![],
             options: None,
             border: 0,
             time: None,
             time_source: Default::default(),
+            settings: None,
         });
         assert!(Field::new(seq, FieldDistribution::FromSequence, true, 1.0).is_err());
     }
@@ -1317,7 +1425,7 @@ mod tests {
         assert_eq!(sol.particles.len(), 2);
         for p in &sol.particles {
             for j in 2..6 {
-                assert!(p.warps[[1, j]].abs() < 1e-9, "warp[1,{j}]={}", p.warps[[1, j]]);
+                assert!(p.accumulated_displacements().to_warps()[[1, j]].abs() < 1e-9, "warp[1,{j}]={}", p.accumulated_displacements().to_warps()[[1, j]]);
             }
         }
 
@@ -1338,7 +1446,7 @@ mod tests {
 
         let sol = field.solution().unwrap();
         for p in &sol.particles {
-            assert_eq!(p.coordinates.nrows(), 3);
+            assert_eq!(p.inc_no(), 3);
         }
 
         for path in paths { let _ = std::fs::remove_file(path); }
@@ -1366,9 +1474,9 @@ mod tests {
 
         for (pm, ps) in sol_mem.particles.iter().zip(sol_sbr.particles.iter()) {
             for j in 0..6 {
-                assert!((pm.incs[[1, j]] - ps.incs[[1, j]]).abs() < 1e-12,
+                assert!((pm.displacement_increments.to_warps()[[1, j]] - ps.displacement_increments.to_warps()[[1, j]]).abs() < 1e-12,
                     "particle incs mismatch at j={j}: mem={} sbr={}",
-                    pm.incs[[1, j]], ps.incs[[1, j]]);
+                    pm.displacement_increments.to_warps()[[1, j]], ps.displacement_increments.to_warps()[[1, j]]);
             }
         }
 
@@ -1383,20 +1491,20 @@ mod tests {
     /// See the identical helper in `particle.rs`'s tests for the derivation —
     /// `extmat` cannot literally be the identity matrix (divides by zero at
     /// z=0), so the depth (extmat[2,3]) and focal length must match instead.
-    fn identity_calibration() -> CalibrationParams {
+    fn identity_calibration() -> CameraModel {
         let intmat = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut extmat = Array2::<f64>::eye(4);
         extmat[[2, 3]] = 1.0;
-        CalibrationParams::new(intmat, extmat, [0.0; 5]).unwrap()
+        crate::calibration::CameraModel::new(intmat, [0.0; 5], crate::calibration::Surface::Plane(crate::calibration::Plane::new(extmat).unwrap()), "mm".into()).unwrap()
     }
 
     /// Same as `identity_calibration` but with the focal length doubled, so
     /// i2o(imgpt) == 0.5 * imgpt for every point.
-    fn half_scale_calibration() -> CalibrationParams {
+    fn half_scale_calibration() -> CameraModel {
         let intmat = array![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
         let mut extmat = Array2::<f64>::eye(4);
         extmat[[2, 3]] = 1.0;
-        CalibrationParams::new(intmat, extmat, [0.0; 5]).unwrap()
+        crate::calibration::CameraModel::new(intmat, [0.0; 5], crate::calibration::Surface::Plane(crate::calibration::Plane::new(extmat).unwrap()), "mm".into()).unwrap()
     }
 
     #[test]
@@ -1406,6 +1514,24 @@ mod tests {
         let cal = identity_calibration();
         field.solve(0.0, true, Some(&cal), StrainMethod::Mesh).unwrap();
         assert!(field.solution().unwrap().calibrated);
+    }
+
+    /// A calibrated field keeps its region and drawing positions in image
+    /// pixels, the same space as its initial coordinates, so its contour
+    /// triangles survive and deformed positions land on the image.
+    #[test]
+    fn test_field_calibrated_draws_in_pixels() {
+        let disps = pure_translation_disps(0.5, 0.1);
+        let mut uncal = make_field_from_seq(single_mesh_seq(&disps), true);
+        uncal.solve(0.0, true, None, StrainMethod::Mesh).unwrap();
+        let mut cal = make_field_from_seq(single_mesh_seq(&disps), true);
+        cal.solve(0.0, true, Some(&half_scale_calibration()), StrainMethod::Mesh).unwrap();
+        let (u, c) = (uncal.solution().unwrap(), cal.solution().unwrap());
+        assert_eq!(c.region.as_ref().unwrap().boundary, u.region.as_ref().unwrap().boundary);
+        assert_eq!(c.contour_triangles(), u.contour_triangles());
+        let red = ContourReduction::default();
+        let (pu, pc) = (u.contour_coordinates(true, &red).unwrap(), c.contour_coordinates(true, &red).unwrap());
+        assert!((&pu - &pc).iter().all(|d| d.abs() < 1e-9));
     }
 
     #[test]
@@ -1433,8 +1559,8 @@ mod tests {
         let sol_cal = field_cal.solution().unwrap();
 
         for (p_uncal, p_cal) in sol_uncal.particles.iter().zip(sol_cal.particles.iter()) {
-            let uncal_disp_x = p_uncal.coordinates[[1, 0]] - p_uncal.coordinates[[0, 0]];
-            let cal_disp_x = p_cal.coordinates[[1, 0]] - p_cal.coordinates[[0, 0]];
+            let uncal_disp_x = p_uncal.coordinates()[[1, 0]] - p_uncal.coordinates()[[0, 0]];
+            let cal_disp_x = p_cal.coordinates()[[1, 0]] - p_cal.coordinates()[[0, 0]];
             assert!(
                 (cal_disp_x - 0.5 * uncal_disp_x).abs() < 1e-9,
                 "{} vs {}", cal_disp_x, 0.5 * uncal_disp_x
@@ -1468,9 +1594,8 @@ mod tests {
         field.solve(1.0, true, None, StrainMethod::Mesh).unwrap();
         let sol = field.solution().unwrap();
         for p in &sol.particles {
-            let expected = crate::particle::principal_strains(&p.strains);
-            let got = p.principal_strains.as_ref().expect("principal_strains should be populated");
-            assert_eq!(got.shape(), expected.shape());
+            let expected = crate::particle::principal_strains(&crate::particle::accumulated_strains(&p.accumulated_displacements(), 1.0, true).0);
+            let got = p.strain(StrainMeasure::True, StrainFrame::Principal);
             for i in 0..expected.nrows() {
                 for j in 0..4 {
                     assert!(
@@ -1491,20 +1616,16 @@ mod tests {
         let mut field = make_field_from_seq(seq, true);
         field.solve(1.0, true, None, StrainMethod::Mesh).unwrap();
         let sol = field.solution().unwrap();
-        assert!(!sol.particles.is_empty());
-        for p in &sol.particles {
-            assert!(
-                p.gamma_max_grad.is_none(),
-                "gamma_max_grad must stay None under StrainMethod::Mesh -- no independent \
-                 fallback radius to drive it"
-            );
-        }
+        assert!(
+            sol.contour_values(FieldQuantity::GammaMaxGrad, StrainMeasure::True, &ContourReduction::default()).is_err(),
+            "gamma_max_gradient has no meshless radius under StrainMethod::Mesh"
+        );
     }
 
     #[test]
     fn test_field_solve_gamma_max_grad_populated_and_nontrivial_when_meshless() {
         let (nodes, elems) = cross_mesh();
-        let centroids = compute_centroids(&nodes, &elems);
+        let centroids = element_centroid_positions(&nodes, &elems);
         let n = nodes.nrows();
         // v = 0.01 * x^2 at each node: NOT affine, so a robust *local*
         // affine fit (StrainMethod::Meshless) picks up a position-dependent
@@ -1525,10 +1646,10 @@ mod tests {
             exclusions: vec![],
             centroids,
             areas: Array1::from_vec(vec![0.5; elems.nrows()]),
-            warps: Array2::zeros((elems.nrows(), 12)),
+            element_displacements: crate::displacement::Displacements::zeros(elems.nrows(), 2),
             displacements: Array2::zeros((n, 2)),
             c_zncc: Array1::ones(n),
-            p,
+            warps: p,
             seed_node: 0,
             mesh_order: 1,
             subset_order: 1,
@@ -1543,6 +1664,9 @@ mod tests {
             time: None,
             seams: None,
             tracks: None,
+            element_size: None,
+            target_number_subsets: None,
+            region: None,
         };
         let seq = make_seq(vec![mesh_sol], vec![false]);
         let mut field = make_field_from_seq(seq, true);
@@ -1553,16 +1677,10 @@ mod tests {
         let sol = field.solution().unwrap();
         assert_eq!(sol.particles.len(), 4);
 
-        let mut any_nonzero = false;
-        for p in &sol.particles {
-            let g = p.gamma_max_grad.as_ref()
-                .expect("gamma_max_grad should be populated under StrainMethod::Meshless");
-            assert_eq!(g.nrows(), p.coordinates.nrows());
-            assert_eq!(g.ncols(), 2);
-            if g[[1, 0]].abs() > 1e-8 || g[[1, 1]].abs() > 1e-8 {
-                any_nonzero = true;
-            }
-        }
+        let at_1 = ContourReduction { window: Some((1, 2)), ..Default::default() };
+        let g = sol.contour_values(FieldQuantity::GammaMaxGrad, StrainMeasure::True, &at_1).unwrap();
+        assert_eq!(g.len(), 4);
+        let any_nonzero = g.iter().any(|v| v.abs() > 1e-8);
         assert!(
             any_nonzero,
             "expected at least one particle to see a non-trivial gamma_max gradient from a \
@@ -1595,42 +1713,53 @@ mod tests {
     // Contour data
     // -----------------------------------------------------------------------
 
-    /// One particle whose `warps[:, 0]`, `strains[:, 0]` and both
-    /// `gamma_max_grad` columns follow `series`, at fixed position `xy`
-    /// moving by `+1` in x per increment.
-    fn series_particle(series: &[f64], xy: [f64; 2]) -> Arc<ParticleSolution> {
+    /// A tracked particle at `xy` whose accumulated warps are `warps`, with
+    /// its reference updated at `register`: the increments are rebuilt from
+    /// the warps (normals undo the `ln(1 + .)` accumulation).
+    fn particle_from_warps(warps: &Array2<f64>, register: Vec<usize>, xy: [f64; 2]) -> ParticleSolution {
+        let mut sol = ParticleSolution {
+            coordinate_0: xy,
+            volume_0: 1.0,
+            displacement_increments: crate::displacement::Displacements::zeros(warps.nrows(), if warps.ncols() >= 12 { 2 } else { 1 }),
+            reference_update_register: register,
+            track: true,
+            image_0_path: None,
+            calibrated: false,
+            calibration: None,
+            config: None,
+            time: None,
+        };
+        let refs = sol.reference_rows();
+        let mut incs = warps.clone();
+        for k in 1..warps.nrows() {
+            for j in 0..warps.ncols() {
+                let d = warps[[k, j]] - warps[[refs[k], j]];
+                incs[[k, j]] = if j == 2 || j == 5 { d.exp_m1() } else { d };
+            }
+        }
+        sol.displacement_increments = crate::displacement::Displacements::from_warps(incs.view());
+        sol
+    }
+
+    /// One particle whose `u`, `v` and true `ε_xx` (and so `ε_vol`) follow
+    /// `series`, starting at `xy` (so it moves by `series` in x and y).
+    fn series_particle_ref(series: &[f64], xy: [f64; 2], register: Vec<usize>) -> Arc<ParticleSolution> {
         let n = series.len();
         let col = Array1::from_vec(series.to_vec());
         let mut warps = Array2::<f64>::zeros((n, 6));
         warps.column_mut(0).assign(&col);
         warps.column_mut(1).assign(&col);
-        let mut strains = Array2::<f64>::zeros((n, 6));
-        strains.column_mut(0).assign(&col);
-        let mut grad = Array2::<f64>::zeros((n, 2));
-        grad.column_mut(0).assign(&col);
-        grad.column_mut(1).assign(&col);
-        let coordinates = Array2::from_shape_fn((n, 2), |(m, j)| xy[j] + if j == 0 { m as f64 } else { 0.0 });
-        Arc::new(ParticleSolution {
-            coordinates,
-            warps,
-            incs: Array2::zeros((n, 6)),
-            volumes: Array1::ones(n),
-            principal_strains: Some(crate::particle::principal_strains(&strains)),
-            strains,
-            strain_incs: Array2::zeros((n - 1, 6)),
-            vol_strains: col,
-            reference_update_register: vec![],
-            image_0_path: None,
-            calibrated: false,
-            config: None,
-            gamma_max_grad: Some(grad),
-            time: None,
-        })
+        warps.column_mut(2).assign(&col.mapv(|x| -x));
+        Arc::new(particle_from_warps(&warps, register, xy))
+    }
+
+    fn series_particle(series: &[f64], xy: [f64; 2]) -> Arc<ParticleSolution> {
+        series_particle_ref(series, xy, vec![])
     }
 
     fn field_sol(particles: Vec<Arc<ParticleSolution>>, region: Option<FieldRegion>) -> FieldSolution {
-        let initial_coordinates = Array2::from_shape_fn((particles.len(), 2), |(i, j)| particles[i].coordinates[[0, j]]);
-        let inc_no = particles[0].coordinates.nrows();
+        let initial_coordinates = Array2::from_shape_fn((particles.len(), 2), |(i, j)| particles[i].coordinate_0[j]);
+        let inc_no = particles[0].inc_no();
         FieldSolution {
             particles,
             initial_coordinates,
@@ -1638,15 +1767,18 @@ mod tests {
             reference_update_register: vec![],
             image_0_path: None,
             calibrated: false,
+            calibration: None,
             depth: 1.0,
             track: true,
             region,
             time: None,
+            boundary_positions: None,
+            exclusion_positions: vec![],
         }
     }
 
-    fn red(window: Option<(usize, usize)>, rate: bool, absolute: bool) -> ContourReduction {
-        ContourReduction { window, rate, absolute, ..Default::default() }
+    fn red(window: Option<(usize, usize)>, rate: bool, accumulated: bool) -> ContourReduction {
+        ContourReduction { window, rate, accumulated }
     }
 
     fn timed(mut sol: FieldSolution, time: &[f64]) -> FieldSolution {
@@ -1657,14 +1789,14 @@ mod tests {
     #[test]
     fn contour_reduction_matches_python_reduce_series() {
         let sol = field_sol(vec![series_particle(&[0.0, 2.0, 1.0, 4.0], [0.0, 0.0])], None);
-        let v = |r: ContourReduction| sol.contour_values(FieldQuantity::U, &r).unwrap()[0];
+        let v = |r: ContourReduction| sol.contour_values(FieldQuantity::U, StrainMeasure::True, &r).unwrap()[0];
         assert_eq!(v(red(None, false, false)), 4.0, "last - first");
         assert_eq!(v(red(None, false, true)), 2.0 + 1.0 + 3.0, "sum |diff|");
         assert_eq!(v(red(Some((1, 3)), false, false)), -1.0, "window is half-open");
         assert_eq!(v(red(Some((1, 2)), false, false)), 2.0, "single value -> value");
         assert_eq!(v(red(Some((1, 2)), false, true)), 0.0, "single value, absolute -> 0");
         for bad in [(2, 2), (3, 1), (0, 5)] {
-            assert!(sol.contour_values(FieldQuantity::U, &red(Some(bad), false, false)).is_err(), "{bad:?}");
+            assert!(sol.contour_values(FieldQuantity::U, StrainMeasure::True, &red(Some(bad), false, false)).is_err(), "{bad:?}");
         }
     }
 
@@ -1677,7 +1809,7 @@ mod tests {
             field_sol(vec![series_particle(&[0.0, 2.0, 1.0, 4.0], [0.0, 0.0])], None),
             &[0.0, 0.5, 2.5, 3.0],
         );
-        let v = |r: ContourReduction| sol.contour_values(FieldQuantity::U, &r).unwrap()[0];
+        let v = |r: ContourReduction| sol.contour_values(FieldQuantity::U, StrainMeasure::True, &r).unwrap()[0];
         assert!((v(red(None, true, false)) - 4.0 / 3.0).abs() < 1e-15, "whole series");
         // One interval, rows 0 -> 1: (2 - 0) / 0.5, not / (2 * 0.5).
         assert!((v(red(Some((0, 2)), true, false)) - 4.0).abs() < 1e-15, "one interval");
@@ -1687,39 +1819,31 @@ mod tests {
         assert!(v(red(Some((0, 1)), true, false)).is_nan(), "row 0 has no elapsed time");
         // No stored time -> error.
         let untimed = field_sol(vec![series_particle(&[0.0, 1.0], [0.0, 0.0])], None);
-        assert!(untimed.contour_values(FieldQuantity::U, &red(None, true, false)).is_err());
+        assert!(untimed.contour_values(FieldQuantity::U, StrainMeasure::True, &red(None, true, false)).is_err());
         // Zero time step -> NaN, not inf.
         let flat = timed(field_sol(vec![series_particle(&[0.0, 1.0], [0.0, 0.0])], None), &[1.0, 1.0]);
-        assert!(flat.contour_values(FieldQuantity::U, &red(None, true, false)).unwrap()[0].is_nan());
+        assert!(flat.contour_values(FieldQuantity::U, StrainMeasure::True, &red(None, true, false)).unwrap()[0].is_nan());
     }
 
     #[test]
-    fn contour_increment_leapfrog_and_sequential() {
-        // Reference updated at pair 2 (row 2 becomes the reference for row 3).
-        let mut sol = timed(
-            field_sol(vec![series_particle(&[0.0, 2.0, 3.0, 7.0, 8.0], [0.0, 0.0])], None),
+    fn contour_one_step() {
+        // The step into image k is the window (k - 1, k + 1).
+        let sol = timed(
+            field_sol(vec![series_particle_ref(&[0.0, 2.0, 3.0, 7.0, 8.0], [0.0, 0.0], vec![2])], None),
             &[0.0, 1.0, 2.0, 4.0, 8.0],
         );
-        sol.reference_update_register = vec![2];
-        let inc = |k, mode, rate| {
-            let r = ContourReduction { increment: Some(k), mode, rate, ..Default::default() };
-            sol.contour_values(FieldQuantity::U, &r).unwrap()[0]
+        let step = |k: usize, rate| {
+            let r = ContourReduction { window: Some((k - 1, k + 1)), rate, ..Default::default() };
+            sol.contour_values(FieldQuantity::U, StrainMeasure::True, &r).unwrap()[0]
         };
-        use IncrementMode::{Leapfrog, Sequential};
-        assert_eq!(inc(2, Sequential, false), 1.0);
-        assert_eq!(inc(2, Leapfrog, false), 3.0, "row 2's reference is row 0");
-        assert_eq!(inc(3, Leapfrog, false), 4.0, "row 3's reference is row 2");
-        assert_eq!(inc(4, Leapfrog, false), 5.0, "row 4's reference is still row 2");
-        assert_eq!(inc(4, Sequential, false), 1.0);
-        assert!((inc(4, Leapfrog, true) - 5.0 / 6.0).abs() < 1e-15);
-        assert!((inc(4, Sequential, true) - 1.0 / 4.0).abs() < 1e-15);
-        assert_eq!(sol.contour_range(&ContourReduction { increment: Some(4), ..Default::default() }).unwrap(), (2, 5));
-        for bad in [0, 5] {
-            let r = ContourReduction { increment: Some(bad), ..Default::default() };
-            assert!(sol.contour_values(FieldQuantity::U, &r).is_err(), "{bad}");
+        assert_eq!(step(2, false), 1.0);
+        assert_eq!(step(4, false), 1.0);
+        assert!((step(4, true) - 1.0 / 4.0).abs() < 1e-15);
+        assert_eq!(sol.contour_range(&ContourReduction { window: Some((3, 5)), ..Default::default() }).unwrap(), (3, 5));
+        for bad in [(2, 2), (0, 6)] {
+            let r = ContourReduction { window: Some(bad), ..Default::default() };
+            assert!(sol.contour_values(FieldQuantity::U, StrainMeasure::True, &r).is_err(), "{bad:?}");
         }
-        let both = ContourReduction { increment: Some(1), window: Some((0, 2)), ..Default::default() };
-        assert!(sol.contour_values(FieldQuantity::U, &both).is_err());
     }
 
     /// Under a rate, principal quantities come from the strain-rate tensor
@@ -1728,44 +1852,33 @@ mod tests {
     fn contour_rate_principal_from_rate_tensor() {
         // Row 1: pure eps_xx = 1. Row 2: adds eps_yy = 1, so Δε (1 -> 2) is
         // uniaxial in y while the principal-strain *change* would be zero.
-        let mut p = (*series_particle(&[0.0, 1.0, 1.0], [0.0, 0.0])).clone();
-        p.strains[[2, 1]] = 1.0;
-        p.principal_strains = Some(crate::particle::principal_strains(&p.strains));
-        p.warps[[2, 1]] = 4.0;
+        let mut w = Array2::<f64>::zeros((3, 6));
+        w[[1, 2]] = -1.0;
+        w[[2, 2]] = -1.0;
+        w[[2, 5]] = -1.0;
+        w[[2, 1]] = 3.0;
+        let p = particle_from_warps(&w, vec![], [0.0, 0.0]);
         let sol = timed(field_sol(vec![Arc::new(p)], None), &[0.0, 1.0, 3.0]);
         let r = ContourReduction { window: Some((1, 3)), rate: true, ..Default::default() };
-        let v = |q| sol.contour_values(q, &r).unwrap()[0];
+        let v = |q| sol.contour_values(q, StrainMeasure::True, &r).unwrap()[0];
         assert!((v(FieldQuantity::Ep1) - 0.5).abs() < 1e-15, "Δε_yy / Δt");
         assert!(v(FieldQuantity::Ep2).abs() < 1e-15);
         assert!((v(FieldQuantity::GammaMax) - 0.5).abs() < 1e-15);
         assert!((v(FieldQuantity::ThetaP).abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "angle, not divided");
         // Non-rate: change of the principal series (gamma_max 1 -> 0).
         let d = ContourReduction { window: Some((1, 3)), ..Default::default() };
-        assert!((sol.contour_values(FieldQuantity::GammaMax, &d).unwrap()[0] + 1.0).abs() < 1e-15);
+        assert!((sol.contour_values(FieldQuantity::GammaMax, StrainMeasure::True, &d).unwrap()[0] + 1.0).abs() < 1e-15);
         // R: Δ(u, v) = (0, 3) over 2 s.
         assert!((v(FieldQuantity::R) - 1.5).abs() < 1e-15);
-        let abs_theta = ContourReduction { absolute: true, ..r };
-        assert!(sol.contour_values(FieldQuantity::ThetaP, &abs_theta).is_err());
-    }
-
-    #[test]
-    fn series_increments_modes() {
-        let mut p = (*series_particle(&[0.0, 2.0, 3.0, 7.0], [0.0, 0.0])).clone();
-        p.reference_update_register = vec![2];
-        p.time = Some(vec![0.0, 1.0, 2.0, 4.0]);
-        let q = SeriesQuantity::Warp(0);
-        assert_eq!(p.series_increments(q, IncrementMode::Sequential, false).unwrap().to_vec(), vec![2.0, 1.0, 4.0]);
-        assert_eq!(p.series_increments(q, IncrementMode::Leapfrog, false).unwrap().to_vec(), vec![2.0, 3.0, 4.0]);
-        assert_eq!(p.series_increments(q, IncrementMode::Leapfrog, true).unwrap().to_vec(), vec![2.0, 1.5, 2.0]);
-        p.time = None;
-        assert!(p.series_increments(q, IncrementMode::Sequential, true).is_err());
+        let abs_theta = ContourReduction { accumulated: true, ..r };
+        assert!(sol.contour_values(FieldQuantity::ThetaP, StrainMeasure::True, &abs_theta).is_err());
     }
 
     #[test]
     fn contour_values_quantities() {
         let sol = field_sol(vec![series_particle(&[0.0, 3.0], [0.0, 0.0])], None);
         let all = red(None, false, false);
-        let v = |q| sol.contour_values(q, &all).unwrap()[0];
+        let v = |q| sol.contour_values(q, StrainMeasure::True, &all).unwrap()[0];
         assert_eq!(v(FieldQuantity::U), 3.0);
         assert_eq!(v(FieldQuantity::V), 3.0);
         assert!((v(FieldQuantity::R) - 18f64.sqrt()).abs() < 1e-12);
@@ -1776,8 +1889,6 @@ mod tests {
         assert!((v(FieldQuantity::Ep1) - 3.0).abs() < 1e-12);
         assert!(v(FieldQuantity::Ep2).abs() < 1e-12);
         assert!((v(FieldQuantity::GammaMax) - 3.0).abs() < 1e-12);
-        // Each gradient component reduces to 3 -> magnitude 3*sqrt(2).
-        assert!((v(FieldQuantity::GammaMaxGrad) - 3.0 * 2f64.sqrt()).abs() < 1e-12);
         for q in FieldQuantity::ALL {
             assert_eq!(q.name().parse::<FieldQuantity>().unwrap(), q);
         }
@@ -1786,22 +1897,21 @@ mod tests {
 
     #[test]
     fn contour_values_missing_gradient_errors() {
-        let mut p = (*series_particle(&[0.0, 1.0], [0.0, 0.0])).clone();
-        p.gamma_max_grad = None;
-        let sol = field_sol(vec![Arc::new(p)], None);
-        assert!(sol.contour_values(FieldQuantity::GammaMaxGrad, &ContourReduction::default()).is_err());
-        assert!(sol.contour_values(FieldQuantity::U, &ContourReduction::default()).is_ok());
+        // No stored solve settings: no meshless radius to take the gradient over.
+        let sol = field_sol(vec![series_particle(&[0.0, 1.0], [0.0, 0.0])], None);
+        assert!(sol.contour_values(FieldQuantity::GammaMaxGrad, StrainMeasure::True, &ContourReduction::default()).is_err());
+        assert!(sol.contour_values(FieldQuantity::U, StrainMeasure::True, &ContourReduction::default()).is_ok());
     }
 
     #[test]
     fn contour_coordinates_reference_and_deformed() {
-        let sol = field_sol(vec![series_particle(&[0.0, 0.0, 0.0], [5.0, 7.0])], None);
+        let sol = field_sol(vec![series_particle(&[0.0, 1.0, 2.0], [5.0, 7.0])], None);
         let r = sol.contour_coordinates(false, &ContourReduction::default()).unwrap();
         assert_eq!((r[[0, 0]], r[[0, 1]]), (5.0, 7.0));
         let d = sol.contour_coordinates(true, &ContourReduction::default()).unwrap();
-        assert_eq!((d[[0, 0]], d[[0, 1]]), (7.0, 7.0), "last increment");
+        assert_eq!((d[[0, 0]], d[[0, 1]]), (7.0, 9.0), "last increment");
         let d = sol.contour_coordinates(true, &red(Some((0, 2)), false, false)).unwrap();
-        assert_eq!((d[[0, 0]], d[[0, 1]]), (6.0, 7.0), "window end is exclusive");
+        assert_eq!((d[[0, 0]], d[[0, 1]]), (6.0, 8.0), "window end is exclusive");
     }
 
     /// Grid of particles at `x, y in {0.5, 1.5, ..., n-0.5}`.

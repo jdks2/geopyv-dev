@@ -13,17 +13,16 @@ Tolerance tiers (per plan):
 import numpy as np
 import pytest
 
-from geopyv_dev import (
-    Particle,
-    ParticleWrapper,
-    particle_local_coordinates,
-    particle_shape_function,
-    particle_warp_increment,
-    particle_element_locator,
-    particle_compute_centroids,
-    particle_strain_def,
-    particle_vol_strains,
-)
+from geopyv_dev import Particle
+from geopyv_dev._geopyv_dev import _internal
+
+barycentric_coordinates = _internal.barycentric_coordinates
+shape_functions = _internal.shape_functions
+warp_increment = _internal.warp_increment
+locate_element = _internal.locate_element
+element_centroid_positions = _internal.element_centroid_positions
+accumulated_strains = _internal.accumulated_strains
+volumetric_strains = _internal.volumetric_strains
 
 # ---------------------------------------------------------------------------
 # Shared test data — mirrors fixtures.py
@@ -57,96 +56,96 @@ CENTROIDS_O1 = np.array([
 
 
 # ===========================================================================
-# Tests: particle_local_coordinates
+# Tests: barycentric_coordinates
 # Tolerance: Tier A (atol=1e-12)
 # ===========================================================================
 
 def test_local_coordinates_centroid():
-    z, e, t, _ = particle_local_coordinates([1/3, 1/3], TRI_NODES)
+    z, e, t, _ = barycentric_coordinates([1/3, 1/3], TRI_NODES)
     np.testing.assert_allclose([z, e, t], [1/3, 1/3, 1/3], atol=1e-12)
 
 
 def test_local_coordinates_vertex0():
-    z, e, t, _ = particle_local_coordinates([0.0, 0.0], TRI_NODES)
+    z, e, t, _ = barycentric_coordinates([0.0, 0.0], TRI_NODES)
     np.testing.assert_allclose([z, e, t], [1.0, 0.0, 0.0], atol=1e-12)
 
 
 def test_local_coordinates_vertex1():
-    z, e, t, _ = particle_local_coordinates([1.0, 0.0], TRI_NODES)
+    z, e, t, _ = barycentric_coordinates([1.0, 0.0], TRI_NODES)
     np.testing.assert_allclose([z, e, t], [0.0, 1.0, 0.0], atol=1e-12)
 
 
 def test_local_coordinates_vertex2():
-    z, e, t, _ = particle_local_coordinates([0.0, 1.0], TRI_NODES)
+    z, e, t, _ = barycentric_coordinates([0.0, 1.0], TRI_NODES)
     np.testing.assert_allclose([z, e, t], [0.0, 0.0, 1.0], atol=1e-12)
 
 
 def test_local_coordinates_partition_of_unity():
-    z, e, t, _ = particle_local_coordinates([0.3, 0.25], TRI_NODES)
+    z, e, t, _ = barycentric_coordinates([0.3, 0.25], TRI_NODES)
     np.testing.assert_allclose(z + e + t, 1.0, atol=1e-12)
 
 
 def test_local_coordinates_interior_point():
-    z, e, t, _ = particle_local_coordinates([0.25, 0.25], TRI_NODES)
+    z, e, t, _ = barycentric_coordinates([0.25, 0.25], TRI_NODES)
     np.testing.assert_allclose([z, e, t], [0.5, 0.25, 0.25], atol=1e-12)
 
 
 def test_local_coordinates_reconstruction():
     coord = np.array([0.2, 0.3])
-    z, e, t, _ = particle_local_coordinates(coord, TRI_NODES)
+    z, e, t, _ = barycentric_coordinates(coord, TRI_NODES)
     recovered = np.array([z, e, t]) @ TRI_NODES
     np.testing.assert_allclose(recovered, coord, atol=1e-12)
 
 
 # ===========================================================================
-# Tests: particle_shape_function
+# Tests: shape_functions
 # Tolerance: Tier A (atol=1e-12)
 # ===========================================================================
 
 def test_shape_function_order1_centroid_N():
-    N, dN, d2N = particle_shape_function(1, 1/3, 1/3, 1/3)
+    N, dN, d2N = shape_functions(1, 1/3, 1/3, 1/3)
     np.testing.assert_allclose(N, [1/3, 1/3, 1/3], atol=1e-12)
 
 
 def test_shape_function_order1_dN():
-    _, dN, _ = particle_shape_function(1, 0.5, 0.25, 0.25)
+    _, dN, _ = shape_functions(1, 0.5, 0.25, 0.25)
     expected = np.array([[1, 0, -1], [0, 1, -1]])
     np.testing.assert_array_equal(dN, expected)
 
 
 def test_shape_function_order1_d2N_is_None():
-    _, _, d2N = particle_shape_function(1, 1/3, 1/3, 1/3)
+    _, _, d2N = shape_functions(1, 1/3, 1/3, 1/3)
     assert d2N is None
 
 
 def test_shape_function_order1_vertex():
-    N, _, _ = particle_shape_function(1, 1.0, 0.0, 0.0)
+    N, _, _ = shape_functions(1, 1.0, 0.0, 0.0)
     np.testing.assert_allclose(N, [1.0, 0.0, 0.0], atol=1e-12)
 
 
 def test_shape_function_order2_centroid_N():
-    N, _, _ = particle_shape_function(2, 1/3, 1/3, 1/3)
+    N, _, _ = shape_functions(2, 1/3, 1/3, 1/3)
     expected = np.array([-1/9, -1/9, -1/9, 4/9, 4/9, 4/9])
     np.testing.assert_allclose(N, expected, atol=1e-12)
 
 
 def test_shape_function_order2_partition_of_unity():
-    N, _, _ = particle_shape_function(2, 0.4, 0.35, 0.25)
+    N, _, _ = shape_functions(2, 0.4, 0.35, 0.25)
     np.testing.assert_allclose(np.sum(N), 1.0, atol=1e-12)
 
 
 def test_shape_function_order2_vertex():
-    N, _, _ = particle_shape_function(2, 1.0, 0.0, 0.0)
+    N, _, _ = shape_functions(2, 1.0, 0.0, 0.0)
     np.testing.assert_allclose(N, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], atol=1e-12)
 
 
 def test_shape_function_order2_midpoint_node3():
-    N, _, _ = particle_shape_function(2, 0.5, 0.5, 0.0)
+    N, _, _ = shape_functions(2, 0.5, 0.5, 0.0)
     np.testing.assert_allclose(N, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0], atol=1e-12)
 
 
 def test_shape_function_order2_d2N():
-    _, _, d2N = particle_shape_function(2, 0.3, 0.4, 0.3)
+    _, _, d2N = shape_functions(2, 0.3, 0.4, 0.3)
     expected = np.array([
         [4, 0, 4, 0,  0, -8],
         [0, 0, 4, 4, -4, -4],
@@ -156,21 +155,21 @@ def test_shape_function_order2_d2N():
 
 
 # ===========================================================================
-# Tests: particle_warp_increment
+# Tests: warp_increment
 # Tolerance: Tier A (atol=1e-12)
 # ===========================================================================
 
 def test_warp_increment_pure_translation_order1():
     u, v = 3.5, -2.1
     disps = np.tile([u, v], (3, 1))
-    w = particle_warp_increment([1/3, 1/3], TRI_NODES, disps, 1)
+    w = warp_increment([1/3, 1/3], TRI_NODES, disps, 1)
     np.testing.assert_allclose(w[:2], [u, v], atol=1e-12)
     np.testing.assert_allclose(w[2:], 0.0, atol=1e-12)
 
 
 def test_warp_increment_pure_x_stretch_order1():
     disps = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]])
-    w = particle_warp_increment([1/3, 1/3], TRI_NODES, disps, 1)
+    w = warp_increment([1/3, 1/3], TRI_NODES, disps, 1)
     np.testing.assert_allclose(w[0], 1/3, atol=1e-12)
     np.testing.assert_allclose(w[1], 0.0, atol=1e-12)
     np.testing.assert_allclose(w[2], 1.0, atol=1e-12)   # du/dx
@@ -179,7 +178,7 @@ def test_warp_increment_pure_x_stretch_order1():
 
 def test_warp_increment_pure_y_stretch_order1():
     disps = np.array([[0.0, 0.0], [0.0, 0.0], [0.0, 1.0]])
-    w = particle_warp_increment([1/3, 1/3], TRI_NODES, disps, 1)
+    w = warp_increment([1/3, 1/3], TRI_NODES, disps, 1)
     np.testing.assert_allclose(w[0], 0.0, atol=1e-12)
     np.testing.assert_allclose(w[1], 1/3, atol=1e-12)
     np.testing.assert_allclose(w[2:5], 0.0, atol=1e-12)
@@ -189,7 +188,7 @@ def test_warp_increment_pure_y_stretch_order1():
 def test_warp_increment_simple_shear_order1():
     # u = 0.3 y, v = 0.1 x: p order [u, v, du/dx, dv/dx, du/dy, dv/dy]
     disps = np.stack([0.3 * TRI_NODES[:, 1], 0.1 * TRI_NODES[:, 0]], axis=1)
-    w = particle_warp_increment([1/3, 1/3], TRI_NODES, disps, 1)
+    w = warp_increment([1/3, 1/3], TRI_NODES, disps, 1)
     np.testing.assert_allclose(w[2:6], [0.0, 0.1, 0.3, 0.0], atol=1e-12)
 
 
@@ -197,70 +196,70 @@ def test_warp_increment_pure_translation_order2():
     u, v = 1.5, 2.5
     disps = np.tile([u, v], (6, 1))
     nodes6 = NODES_O2[:6]
-    w = particle_warp_increment([1/3, 1/3], nodes6, disps, 2)
+    w = warp_increment([1/3, 1/3], nodes6, disps, 2)
     np.testing.assert_allclose(w[:2], [u, v], atol=1e-11)
     np.testing.assert_allclose(w[2:], 0.0, atol=1e-11)
 
 
 # ===========================================================================
-# Tests: particle_compute_centroids + particle_element_locator
+# Tests: element_centroid_positions + locate_element
 # ===========================================================================
 
 def test_compute_centroids_shape():
-    c = particle_compute_centroids(NODES_O1, ELEMS_O1)
+    c = element_centroid_positions(NODES_O1, ELEMS_O1)
     assert c.shape == (2, 2)
 
 
 def test_compute_centroids_values():
-    c = particle_compute_centroids(NODES_O1, ELEMS_O1)
+    c = element_centroid_positions(NODES_O1, ELEMS_O1)
     np.testing.assert_allclose(c[0], np.mean(NODES_O1[[0, 1, 2]], axis=0), atol=1e-12)
     np.testing.assert_allclose(c[1], np.mean(NODES_O1[[1, 3, 2]], axis=0), atol=1e-12)
 
 
 def test_element_locator_centroid_elem0():
-    c = particle_compute_centroids(NODES_O1, ELEMS_O1)
-    idx = particle_element_locator(list(c[0]), NODES_O1, ELEMS_O1, c)
+    c = element_centroid_positions(NODES_O1, ELEMS_O1)
+    idx = locate_element(list(c[0]), NODES_O1, ELEMS_O1, c)
     assert idx == 0
 
 
 def test_element_locator_centroid_elem1():
-    c = particle_compute_centroids(NODES_O1, ELEMS_O1)
-    idx = particle_element_locator(list(c[1]), NODES_O1, ELEMS_O1, c)
+    c = element_centroid_positions(NODES_O1, ELEMS_O1)
+    idx = locate_element(list(c[1]), NODES_O1, ELEMS_O1, c)
     assert idx == 1
 
 
 def test_element_locator_interior_point_elem0():
-    c = particle_compute_centroids(NODES_O1, ELEMS_O1)
-    idx = particle_element_locator([0.2, 0.2], NODES_O1, ELEMS_O1, c)
+    c = element_centroid_positions(NODES_O1, ELEMS_O1)
+    idx = locate_element([0.2, 0.2], NODES_O1, ELEMS_O1, c)
     assert idx == 0
 
 
 def test_element_locator_interior_point_elem1():
-    c = particle_compute_centroids(NODES_O1, ELEMS_O1)
-    idx = particle_element_locator([0.8, 0.8], NODES_O1, ELEMS_O1, c)
+    c = element_centroid_positions(NODES_O1, ELEMS_O1)
+    idx = locate_element([0.8, 0.8], NODES_O1, ELEMS_O1, c)
     assert idx == 1
 
 
 def test_element_locator_exterior_fallback():
-    c = particle_compute_centroids(NODES_O1, ELEMS_O1)
-    idx = particle_element_locator([2.0, 2.0], NODES_O1, ELEMS_O1, c)
+    c = element_centroid_positions(NODES_O1, ELEMS_O1)
+    idx = locate_element([2.0, 2.0], NODES_O1, ELEMS_O1, c)
     assert idx == 1  # element 1 centroid (2/3, 2/3) is nearer
 
 
 def test_element_locator_returns_int():
-    c = particle_compute_centroids(NODES_O1, ELEMS_O1)
-    idx = particle_element_locator(list(c[0]), NODES_O1, ELEMS_O1, c)
+    c = element_centroid_positions(NODES_O1, ELEMS_O1)
+    idx = locate_element(list(c[0]), NODES_O1, ELEMS_O1, c)
     assert isinstance(idx, int)
 
 
 # ===========================================================================
-# Tests: particle_strain_def
+# Tests: accumulated_strains
 # Tolerance: Tier A (atol=1e-12) zero cases; Tier B (rtol=1e-8) otherwise
 # ===========================================================================
 
 def test_strain_def_all_zeros():
     warps = np.zeros((3, 6))
-    strains, incs = particle_strain_def(warps)
+    strains, incs = accumulated_strains(warps)
     np.testing.assert_allclose(strains, 0.0, atol=1e-12)
     np.testing.assert_allclose(incs, 0.0, atol=1e-12)
 
@@ -268,14 +267,14 @@ def test_strain_def_all_zeros():
 def test_strain_def_eps_xx():
     warps = np.zeros((3, 6))
     warps[:, 2] = [0.0, 0.1, 0.2]
-    strains, _ = particle_strain_def(warps, factor=0.0)
+    strains, _ = accumulated_strains(warps, factor=0.0)
     np.testing.assert_allclose(strains[:, 0], [0.0, -0.1, -0.2], rtol=1e-8)
 
 
 def test_strain_def_eps_yy():
     warps = np.zeros((3, 6))
     warps[:, 5] = [0.0, 0.05, 0.10]
-    strains, _ = particle_strain_def(warps, factor=0.0)
+    strains, _ = accumulated_strains(warps, factor=0.0)
     np.testing.assert_allclose(strains[:, 1], [0.0, -0.05, -0.10], rtol=1e-8)
 
 
@@ -283,14 +282,14 @@ def test_strain_def_shear():
     warps = np.zeros((3, 6))
     warps[:, 3] = [0.0, 0.02, 0.04]
     warps[:, 4] = [0.0, 0.04, 0.08]
-    strains, _ = particle_strain_def(warps)
+    strains, _ = accumulated_strains(warps)
     expected = -(warps[:, 3] + warps[:, 4]) / 2
     np.testing.assert_allclose(strains[:, 5], expected, rtol=1e-8)
 
 
 def test_strain_def_increment_shape():
     warps = np.zeros((4, 6))
-    strains, incs = particle_strain_def(warps)
+    strains, incs = accumulated_strains(warps)
     assert strains.shape == (4, 6)
     assert incs.shape == (3, 6)
 
@@ -299,7 +298,7 @@ def test_strain_def_factor_zero_no_correction():
     warps = np.zeros((3, 6))
     warps[:, 2] = [0.0, 0.1, 0.2]
     warps[:, 5] = [0.0, 0.05, 0.1]
-    _, incs = particle_strain_def(warps, factor=0.0)
+    _, incs = accumulated_strains(warps, factor=0.0)
     np.testing.assert_allclose(incs[:, 0], [-0.1, -0.1], rtol=1e-8)
     np.testing.assert_allclose(incs[:, 1], [-0.05, -0.05], rtol=1e-8)
 
@@ -308,7 +307,7 @@ def test_strain_def_factor_one_removes_mean():
     warps = np.zeros((3, 6))
     warps[:, 2] = [0.0, 0.1, 0.2]
     warps[:, 5] = [0.0, 0.05, 0.1]
-    _, incs = particle_strain_def(warps, factor=1.0)
+    _, incs = accumulated_strains(warps, factor=1.0)
     np.testing.assert_allclose(incs[:, 0], [-0.025, -0.025], rtol=1e-8)
     np.testing.assert_allclose(incs[:, 1], [ 0.025,  0.025], rtol=1e-8)
 
@@ -316,23 +315,23 @@ def test_strain_def_factor_one_removes_mean():
 def test_strain_def_cumsum_eps_xx_factor_zero():
     warps = np.zeros((4, 6))
     warps[:, 2] = [0.0, 0.05, 0.12, 0.20]
-    strains, incs = particle_strain_def(warps, factor=0.0)
+    strains, incs = accumulated_strains(warps, factor=0.0)
     np.testing.assert_allclose(strains[1:, 0], np.cumsum(incs[:, 0]), rtol=1e-8)
 
 
 # ===========================================================================
-# Tests: particle_vol_strains
+# Tests: volumetric_strains
 # ===========================================================================
 
 def test_vol_strains_all_same():
     vols = np.array([1.0, 1.0, 1.0])
-    vs = particle_vol_strains(vols)
+    vs = volumetric_strains(vols)
     np.testing.assert_allclose(vs, [0.0, 0.0, 0.0], atol=1e-12)
 
 
 def test_vol_strains_doubles():
     vols = np.array([1.0, 2.0, 3.0])
-    vs = particle_vol_strains(vols)
+    vs = volumetric_strains(vols)
     # (v - v0) / v0
     np.testing.assert_allclose(vs, [0.0, 1.0, 2.0], atol=1e-12)
 
@@ -459,7 +458,7 @@ def test_particle_solution_repr():
 
 
 # ===========================================================================
-# Tests: strain_method="element_warps"
+# Tests: strain_method="element_subsets"
 # ===========================================================================
 
 @pytest.fixture(scope="module")
@@ -467,34 +466,38 @@ def solved_mesh(tmp_path_factory):
     import glob, os
     import geopyv_dev as gp
     d = str(tmp_path_factory.mktemp("element_warps"))
-    comp = [1.2, -0.4, 0.02, 0.01, -0.015, 0.03] + [0.0] * 6
-    sp = gp.Speckle(image_cfg={"image_dir": d, "name": "e", "image_size": (301, 301), "file_format": ".png"},
-                    speckle_cfg={"speckle_size": 2.5, "speckle_number": 1000}, progression="deformation",
-                    deformation_cfg={"comp": comp, "origin": (150.0, 150.0)}, noise_cfg=(0.0, 0.0),
-                    scale_cfg={"scale": "lin", "n": 2})
+    sp = gp.Speckle(d, "e", 2, material=gp.speckle.material.Synthetic(2.5, 1000),
+                    deformation=gp.speckle.deformation.Uniform((1.2, -0.4), [[0.02, -0.015], [0.01, 0.03]],
+                                                               origin=(150.0, 150.0)),
+                    image_size=(301, 301))
     sp.solve(seed=5)
     f0, f1 = sorted(glob.glob(os.path.join(d, "*.png")))
     boundary = np.array([[60.0, 60.0], [240.0, 60.0], [240.0, 240.0], [60.0, 240.0]])
-    mesh = gp.Mesh(boundary=gp.PathRegion(nodes=boundary, hard=False), target_nodes=60,
-                   f_img=gp.Image(filepath=f0), g_img=gp.Image(filepath=f1))
-    mesh.solve(local_mask=gp.Mask(mask_type="local", shape="circle", size=20), seed_coord=[200.0, 200.0])
+    mesh = gp.Mesh(boundary=gp.PathRegion(boundary, region_mask_subsets=False), target_number_subsets=60,
+                   reference_image=gp.Image(path=f0), target_image=gp.Image(path=f1))
+    mesh.solve(local_mask=gp.Mask(mask_type="local", shape="circle", size=20), seed_position=[200.0, 200.0])
     return mesh
 
 
-def test_element_warps_at_a_subset_centre_is_that_subset(solved_mesh):
+def test_element_subsets_at_a_subset_centre_is_that_subset(solved_mesh):
     """At a subset centre the element weights are 1 on that subset, so
-    element_warps returns its own warp."""
+    element_subsets returns its own displacement and gradient."""
     import geopyv_dev as gp
-    nodes, p = np.asarray(solved_mesh.nodes), np.asarray(solved_mesh.p)
+    nodes = np.asarray(solved_mesh.positions)
+    u, g = np.asarray(solved_mesh.displacements), np.asarray(solved_mesh.displacement_gradients)
     i = int(np.argmin(np.hypot(*(nodes - 150.0).T)))
     part = gp.Particle(solved_mesh, [float(nodes[i, 0]), float(nodes[i, 1])])
-    part.solve(strain_method="element_warps")
-    np.testing.assert_allclose(np.asarray(part.incs)[1, :6], p[i, :6], atol=1e-9)
+    part.solve(strain_method="element_subsets")
+    np.testing.assert_allclose(np.asarray(part.displacements)[1], u[i], atol=1e-9)
+    np.testing.assert_allclose(np.asarray(part.deformation_gradients)[1], np.eye(2) + g[i], atol=1e-9)
 
 
-def test_element_warps_unknown_name_raises(solved_mesh):
+def test_strain_method_unknown_name_raises(solved_mesh):
     import geopyv_dev as gp
-    nodes = np.asarray(solved_mesh.nodes)
+    nodes = np.asarray(solved_mesh.positions)
     part = gp.Particle(solved_mesh, [float(nodes[0, 0]), float(nodes[0, 1])])
-    with pytest.raises(ValueError, match="element_warps"):
+    with pytest.raises(ValueError, match="element_subsets"):
         part.solve(strain_method="nope")
+    for removed in ("element_warps", "meshless"):
+        with pytest.raises(ValueError):
+            part.solve(strain_method=removed)

@@ -19,15 +19,17 @@ use crate::Error;
 pub enum ShearBandOption {
     Sin,
     Lin,
-    Quad,
     /// `Lin`-shaped band whose corners are replaced by a linear ramp of
     /// length `tau` (px) in `du/dy`, rather than jumping straight from the
-    /// flat `strain` plateau to zero: `du/dy` is `0` for `|dy| >= width/2`,
-    /// ramps linearly to `strain` over `width/2 - tau <= |dy| < width/2`,
-    /// and is flat at `strain` for `|dy| < width/2 - tau`. `tau -> 0`
-    /// recovers `Lin` exactly; `tau == width/2` removes the flat plateau
-    /// entirely, giving a pure triangular ("sawtooth") `du/dy` profile
-    /// peaking at the band centre. Requires `0 < tau <= width/2`.
+    /// flat plateau to zero: `du/dy` is `0` for `|dy| >= width/2`, ramps
+    /// linearly up over `width/2 - tau <= |dy| < width/2`, and is flat for
+    /// `|dy| < width/2 - tau`. The plateau is raised to
+    /// `strain * width / (width - tau)` so the total offset across the band
+    /// is `strain * width`, as for `Sin` and `Lin` (`strain` is the nominal
+    /// shear strain). `tau -> 0` recovers `Lin` exactly; `tau == width/2`
+    /// removes the flat plateau entirely, giving a triangular `du/dy`
+    /// profile peaking at twice `strain` at the band centre. Requires
+    /// `0 < tau <= width/2`.
     Smooth { tau: f64 },
 }
 
@@ -100,13 +102,6 @@ pub enum GrainShape {
     /// Elliptical Gaussian with long/short axis ratio `aspect` (>= 1), the
     /// area of the round grain (`a b = s^2`) and a random orientation.
     Ellipse { aspect: f64 },
-    /// `n` round Gaussians of width `1.52 s / sqrt(n)` at random offsets
-    /// within 1.3 blob widths of the grain centre, shifted so their mean
-    /// offset is the grain centre. They are added and the grain rescaled to
-    /// the peak brightness of a round grain: one solid, irregular grain.
-    /// The width gives four-blob grains the round grain's mean half-height
-    /// area.
-    Cluster { n: usize },
 }
 
 /// How a non-round grain turns between images. The grain's centre always
@@ -163,13 +158,6 @@ pub struct Speckle {
     // speckle config
     pub speckle_size: f64,
     pub speckle_number: usize,
-    /// When `true`, each speckle's Gaussian is rendered only within
-    /// `ceil(1.5 * speckle_size)` px of its centre instead of the fixed
-    /// ±100px window -- safe (not lossy) at the speckle sizes this project
-    /// uses, since a pixel's contribution is already below the `u8`
-    /// rounding threshold by `r ~ 1.15 * speckle_size`; see
-    /// `geopyv_dev_run/code/dev/performance_evaluation.md`'s "0a" section.
-    pub speckle_limit: bool,
     // progression
     pub progression: Progression,
     // deformation config
@@ -206,6 +194,11 @@ pub struct Speckle {
     /// saved before it was kept); lets [`Speckle::grains`] rebuild the grains.
     #[serde(default)]
     pub seed: Option<u64>,
+    /// Whether the speckles deform with the material (see [`Speckle::with_texture`]).
+    /// `Rigid` (the default): each speckle keeps its shape and only its centre moves,
+    /// like a sand grain. `Deformable`: each speckle is drawn through the deformation at
+    /// its centre, like paint on the specimen.
+    pub texture: crate::mesh::Texture,
 }
 
 impl Speckle {
@@ -216,7 +209,6 @@ impl Speckle {
         image_size: (usize, usize),
         speckle_size: f64,
         speckle_number: usize,
-        speckle_limit: bool,
         progression: Progression,
         comp: [f64; 12],
         origin: [f64; 2],
@@ -282,7 +274,6 @@ impl Speckle {
             image_size,
             speckle_size,
             speckle_number,
-            speckle_limit,
             progression,
             comp,
             origin,
@@ -299,6 +290,7 @@ impl Speckle {
             no_overlap: None,
             soil: None,
             seed: None,
+            texture: crate::mesh::Texture::Rigid,
         })
     }
 
@@ -330,7 +322,10 @@ impl Speckle {
 
     /// Soil grain centres and turns (rad) in image `i`: reference centres
     /// moved with the material (plus positional noise), turned with it.
-    fn soil_frame(&self, i: usize, positions: ArrayView2<f64>, noise_mult: f64, seed: u64) -> Result<(Array2<f64>, Vec<f64>), Error> {
+    /// Grain centres in image `i`, each grain's rotation (rad) and its frame
+    /// ([`crate::soil::Frame`]): turned rigidly, or through the inverse
+    /// deformation gradient at its centre for `Texture::Deformable`.
+    fn soil_frame(&self, i: usize, positions: ArrayView2<f64>, noise_mult: f64, seed: u64) -> Result<(Array2<f64>, Vec<f64>, Vec<crate::soil::Frame>), Error> {
         let pm_i: [f64; 12] = std::array::from_fn(|k| self.comp[k] * self.deform_mult_at(i));
         let mut moved = compute_displaced(&self.mode, positions, &pm_i, self.origin);
         if self.noise_pos > 0.0 {
@@ -338,29 +333,209 @@ impl Speckle {
             let normal = Normal::new(0.0, self.noise_pos * noise_mult).map_err(|e| Error::InvalidInput(e.to_string()))?;
             moved.iter_mut().for_each(|v| *v += normal.sample(&mut rng));
         }
-        Ok((moved, material_rotation(&self.warp(i, positions)?)))
+        let w = self.warp(i, positions)?;
+        let turn = material_rotation(&w);
+        let frame = match self.texture {
+            crate::mesh::Texture::Deformable => inverse_gradients(&w),
+            _ => crate::soil::rigid_frame(&turn),
+        };
+        Ok((moved, turn, frame))
     }
 
-    /// The grains of a soil image `i`: one [`crate::soil::GrainInfo`] per grain
-    /// (centre, size, elongation, orientation, roundness, brightness, dyed,
-    /// layer), and which grain each pixel shows, `(height, width)`: grain
-    /// number (row of the table + 1) where that grain covers more than half of
-    /// the pixel, 0 where the matrix does, -1 where nothing does (a pixel
-    /// shared along an edge). Rebuilt from the seed of the last solve.
+    /// The grains of image `i`: one [`crate::soil::GrainInfo`] per grain
+    /// (centre, size, elongation, orientation, brightness, dyed, layer), and
+    /// which grain each pixel shows, `(height, width)`. Soil: grain number
+    /// (row of the table + 1) where that grain covers more than half of the
+    /// pixel, 0 where the matrix does, -1 where nothing does (a pixel shared
+    /// along an edge). Synthetic: see [`Speckle::synthetic_grains`].
+    /// Rebuilt from the seed of the last solve.
     pub fn grains(&self, i: usize) -> Result<(Vec<crate::soil::GrainInfo>, Array2<i64>), Error> {
-        let soil = self.soil.as_ref().ok_or_else(|| Error::InvalidInput("grains() needs a soil image".into()))?;
         let seed = self.seed.ok_or_else(|| Error::InvalidInput("grains() needs solve() first (files saved before the seed was kept: solve again)".into()))?;
         if i >= self.image_no {
             return Err(Error::InvalidInput(format!("image {i} out of range (image_no = {})", self.image_no)));
         }
+        let Some(soil) = self.soil.as_ref() else {
+            return self.synthetic_grains(i, seed);
+        };
         let (centres, grains) = crate::soil::place(soil, self.image_size, seed);
         let positions = Array2::from_shape_fn((centres.len(), 2), |(k, j)| centres[k][j]);
         let noise_mult = match self.progression {
             Progression::Deformation => 1.0_f64,
             Progression::Noise => self.scale_mult_at(i),
         };
-        let (moved, turn) = self.soil_frame(i, positions.view(), noise_mult, seed)?;
-        Ok((crate::soil::describe(&grains, moved.view(), &turn), crate::soil::ownership(self.image_size, &grains, moved.view(), &turn)))
+        let (moved, turn, frame) = self.soil_frame(i, positions.view(), noise_mult, seed)?;
+        Ok((crate::soil::describe(&grains, moved.view(), &turn), crate::soil::ownership(self.image_size, &grains, moved.view(), &frame)))
+    }
+
+    /// Reference positions `(N, 2)` and, unless plain round grains that add,
+    /// the parts of each synthetic grain, as `solve(seed)` draws them.
+    fn synthetic_layout(&self, seed: u64) -> (Array2<f64>, Option<Vec<Vec<SubBlob>>>) {
+        match self.no_overlap {
+            None => {
+                let positions = generate_speckles(self.speckle_number, self.image_size, seed);
+                // Drawn from their own stream, after the positions: round images are unchanged.
+                let grains = match (self.grain_shape, self.grain_overlap) {
+                    (GrainShape::Round, GrainOverlap::Add) => None,
+                    (shape, _) => Some(generate_grains(shape, self.speckle_number, self.speckle_size, seed)),
+                };
+                (positions, grains)
+            }
+            Some(coverage) => {
+                let (pos, g) = place_without_overlap(self.grain_shape, self.speckle_size, self.image_size, coverage, seed);
+                (pos, Some(g))
+            }
+        }
+    }
+
+    /// Depth of each of `n` opaque grains (larger is nearer), from its own
+    /// stream and fixed for all images; `None` when grains add.
+    fn synthetic_depth(&self, n: usize, seed: u64) -> Option<Vec<f64>> {
+        (self.grain_overlap == GrainOverlap::Opaque).then(|| {
+            let mut rng = SmallRng::seed_from_u64(seed ^ 0x0DE7_0000_0000_0002);
+            (0..n).map(|_| rng.r#gen::<f64>()).collect()
+        })
+    }
+
+    /// [`Speckle::grains`] for a synthetic image `i`. Each grain is drawn as
+    /// `amp * exp(-d' M d)` about its centre (with the image's position noise);
+    /// its outline is where it reaches [`COVER`] of its peak. Table: centre,
+    /// `size` (EQPC of that outline), `aspect_ratio` and `orientation` (of that
+    /// ellipse; 0 when round), `brightness` (peak, grey levels), `dyed` true,
+    /// `layer` 0 (opaque: drawing order, 0 on top). Map: the grain shown at
+    /// each pixel, among those at least [`COVER`] of their peak there -- the
+    /// brightest (grains that add) or the nearest (opaque) -- as row + 1, else 0.
+    fn synthetic_grains(&self, i: usize, seed: u64) -> Result<(Vec<crate::soil::GrainInfo>, Array2<i64>), Error> {
+        let (positions, grains) = self.synthetic_layout(seed);
+        let n = positions.nrows();
+        let depth = self.synthetic_depth(n, seed);
+        let noise_mult = match self.progression {
+            Progression::Deformation => 1.0_f64,
+            Progression::Noise => self.scale_mult_at(i),
+        };
+        let pm_i: [f64; 12] = std::array::from_fn(|k| self.comp[k] * self.deform_mult_at(i));
+        let displaced = compute_displaced(&self.mode, positions.view(), &pm_i, self.origin);
+        // centres with the position noise, drawn as the renderers draw it
+        let noise_pos = self.noise_pos * noise_mult;
+        let mut centres: Vec<[f64; 2]> = (0..n).map(|k| [displaced[[k, 0]], displaced[[k, 1]]]).collect();
+        if noise_pos > 0.0 {
+            let mut rng = SmallRng::seed_from_u64(seed.wrapping_add(i as u64));
+            let normal = Normal::new(0.0, noise_pos).map_err(|e| Error::InvalidInput(e.to_string()))?;
+            for c in centres.iter_mut() {
+                c[0] += normal.sample(&mut rng);
+                c[1] += normal.sample(&mut rng);
+            }
+        }
+        // each grain's parts in the image: centre and M = [m00, m01, m11], and its peak
+        let s_sq = self.speckle_size * self.speckle_size / 4.0;
+        let shapes: Vec<(Vec<[f64; 5]>, f64)> = match &grains {
+            None => {
+                let finv = match self.texture {
+                    crate::mesh::Texture::Deformable => Some(inverse_gradients(&self.warp(i, positions.view())?)),
+                    _ => None,
+                };
+                (0..n)
+                    .map(|k| {
+                        let [cx, cy] = centres[k];
+                        let m = match &finv {
+                            // |F⁻¹ d|² / s²
+                            Some(f) => {
+                                let [a, b, c, d] = f[k];
+                                [(a * a + c * c) / s_sq, (a * b + c * d) / s_sq, (b * b + d * d) / s_sq]
+                            }
+                            None => [1.0 / s_sq, 0.0, 1.0 / s_sq],
+                        };
+                        (vec![[cx, cy, m[0], m[1], m[2]]], 1.0)
+                    })
+                    .collect()
+            }
+            Some(grains) => {
+                let turn = match self.grain_rotation {
+                    GrainRotation::None => vec![0.0; n],
+                    GrainRotation::Material => material_rotation(&self.warp(i, positions.view())?),
+                };
+                (0..n)
+                    .map(|k| {
+                        let [cx, cy] = centres[k];
+                        let (ct, st) = (turn[k].cos(), turn[k].sin());
+                        let parts = grains[k]
+                            .iter()
+                            .map(|b| {
+                                let (c, s) = ((b.phi + turn[k]).cos(), (b.phi + turn[k]).sin());
+                                let (ia, ib) = (1.0 / (b.a * b.a), 1.0 / (b.b * b.b));
+                                [cx + ct * b.off[0] - st * b.off[1], cy + st * b.off[0] + ct * b.off[1],
+                                 c * c * ia + s * s * ib, c * s * (ia - ib), s * s * ia + c * c * ib]
+                            })
+                            .collect();
+                        (parts, grains[k][0].amp)
+                    })
+                    .collect()
+            }
+        };
+        let ln_cover = -COVER.ln();
+        // layer: 0 for the nearest opaque grain
+        let mut layer = vec![0usize; n];
+        if let Some(z) = &depth {
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&p, &q| z[q].total_cmp(&z[p]));
+            for (rank, &k) in order.iter().enumerate() {
+                layer[k] = rank;
+            }
+        }
+        let info = (0..n)
+            .map(|k| {
+                let (parts, amp) = &shapes[k];
+                // outline of the (single-part) grain: the ellipse d' M d = ln(1 / COVER)
+                let [_, _, m00, m01, m11] = parts[0];
+                let (mean, half) = (0.5 * (m00 + m11), (0.25 * (m00 - m11) * (m00 - m11) + m01 * m01).sqrt());
+                let (lo, hi) = (mean - half, mean + half);
+                let round = half <= 1e-12 * mean;
+                // long axis: eigenvector of the smaller eigenvalue
+                let orientation = if round { 0.0 } else { (lo - m00).atan2(m01).rem_euclid(std::f64::consts::PI) };
+                crate::soil::GrainInfo {
+                    x: centres[k][0],
+                    y: centres[k][1],
+                    size: 2.0 * (ln_cover / (lo * hi).sqrt()).sqrt(),
+                    aspect_ratio: if round { 1.0 } else { (lo / hi).sqrt() },
+                    orientation: if orientation >= std::f64::consts::PI { 0.0 } else { orientation },
+                    brightness: 200.0 * amp,
+                    dyed: true,
+                    layer: layer[k],
+                }
+            })
+            .collect();
+        let (w, h) = self.image_size;
+        let mut owner = Array2::<i64>::zeros((h, w));
+        let mut best = Array2::<f64>::from_elem((h, w), f64::NEG_INFINITY);
+        for (k, (parts, amp)) in shapes.iter().enumerate() {
+            for &[cx, cy, m00, m01, m11] in parts {
+                // COVER outline's half-width, from the smaller eigenvalue
+                let lo = 0.5 * (m00 + m11) - (0.25 * (m00 - m11) * (m00 - m11) + m01 * m01).sqrt();
+                let reach = (ln_cover / lo.max(1e-12)).sqrt().ceil() as isize + 1;
+                let (x_lo, x_hi) = ((cx as isize - reach).max(0), (cx as isize + reach + 1).min(w as isize));
+                let (y_lo, y_hi) = ((cy as isize - reach).max(0), (cy as isize + reach + 1).min(h as isize));
+                for py in y_lo..y_hi {
+                    for px in x_lo..x_hi {
+                        let v: f64 = amp * parts.iter().map(|q| {
+                            let (dx, dy) = (px as f64 - q[0], py as f64 - q[1]);
+                            (-(q[2] * dx * dx + 2.0 * q[3] * dx * dy + q[4] * dy * dy)).exp()
+                        }).sum::<f64>();
+                        if v < COVER {
+                            continue;
+                        }
+                        let rank = match &depth {
+                            Some(z) => z[k],
+                            None => v,
+                        };
+                        let (py, px) = (py as usize, px as usize);
+                        if rank > best[[py, px]] {
+                            best[[py, px]] = rank;
+                            owner[[py, px]] = k as i64 + 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok((info, owner))
     }
 
     fn solve_soil(&mut self, soil: &crate::soil::SoilConfig, seed: u64) -> Result<(), Error> {
@@ -375,13 +550,13 @@ impl Speckle {
                 Progression::Deformation => 1.0_f64,
                 Progression::Noise => self.scale_mult_at(i),
             };
-            let (moved, turn) = self.soil_frame(i, positions.view(), noise_mult, seed)?;
+            let (moved, _, frame) = self.soil_frame(i, positions.view(), noise_mult, seed)?;
             let material = match pattern {
                 Some(_) => Some(self.material_positions(i)?),
                 None => None,
             };
             let img = crate::soil::render(
-                soil, self.image_size, &grains, moved.view(), &turn, material.as_ref(), pattern.as_ref(), texture.as_ref(),
+                soil, self.image_size, &grains, moved.view(), &frame, material.as_ref(), pattern.as_ref(), texture.as_ref(),
                 200.0 * self.noise_int * noise_mult, seed.wrapping_add(i as u64),
             )?;
             let path = Path::new(&self.image_dir).join(format!("{}_{}{}", self.name, i, self.file_format));
@@ -412,15 +587,33 @@ impl Speckle {
         self
     }
 
+    /// Whether the speckles deform with the material. `Texture::Rigid` (default):
+    /// each speckle keeps its round shape and only its centre moves. `Texture::Deformable`:
+    /// each speckle is drawn through the inverse deformation gradient at its centre,
+    /// `exp(-|F⁻¹ (x − c')|² / s²)`, so for a uniform deformation the image is exactly the
+    /// warped reference image (a painted texture). Soil grains (sand, clay) are
+    /// drawn the same way: each grain's outline and shading through the inverse
+    /// deformation gradient at its centre, so it stretches with the material
+    /// (round, additive speckles and soil grains only).
+    pub fn with_texture(mut self, texture: crate::mesh::Texture) -> Result<Self, Error> {
+        if texture == crate::mesh::Texture::Deformable
+            && self.soil.is_none()
+            && (self.grain_shape != GrainShape::Round || self.grain_overlap != GrainOverlap::Add || self.no_overlap.is_some())
+        {
+            return Err(Error::InvalidInput(
+                "texture=\"deformable\" is available for round, additive speckles and soil grains only".into(),
+            ));
+        }
+        self.texture = texture;
+        Ok(self)
+    }
+
     /// Give the speckles a non-round grain shape and a rotation rule.
     /// `GrainShape::Round` reproduces the plain images bit for bit.
     pub fn with_grains(mut self, shape: GrainShape, rotation: GrainRotation) -> Result<Self, Error> {
         match shape {
             GrainShape::Ellipse { aspect } if !(aspect.is_finite() && aspect >= 1.0) => {
                 return Err(Error::InvalidInput("grain aspect must be a finite number >= 1".into()));
-            }
-            GrainShape::Cluster { n } if n == 0 => {
-                return Err(Error::InvalidInput("cluster grains need at least one blob".into()));
             }
             _ => {}
         }
@@ -461,6 +654,45 @@ impl Speckle {
         }
     }
 
+    /// The nominal applied value at each image `(image_no,)` and its axis
+    /// label: the progressing setting times its multiplier. Deformation:
+    /// the shear band's nominal shear strain; the rotation or circular
+    /// shear's angle (deg); a uniform deformation's largest
+    /// `|displacement_gradient|` entry, else its translation magnitude (px).
+    /// Noise: the intensity noise if set, else the position noise (px).
+    pub fn nominal_values(&self) -> (Vec<f64>, String) {
+        let (value, label) = match self.progression {
+            Progression::Noise => {
+                let (int, pos) = (self.noise_int, self.noise_pos);
+                if int != 0.0 && pos != 0.0 {
+                    (int, "Intensity noise (fraction of 200 grey levels; position noise also applied)".to_string())
+                } else if int != 0.0 {
+                    (int, "Intensity noise (fraction of 200 grey levels)".to_string())
+                } else {
+                    (pos, "Position noise (px)".to_string())
+                }
+            }
+            Progression::Deformation => match &self.mode {
+                WarpMode::ShearBand { .. } => (self.comp[4], "Nominal shear strain (-)".to_string()),
+                WarpMode::Rotation => (self.comp[0].to_degrees(), "Rotation (deg)".to_string()),
+                WarpMode::CircularShear { .. } => (self.comp[0].to_degrees(), "Core rotation (deg)".to_string()),
+                WarpMode::None => {
+                    let g = self.comp[2..6].iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+                    if g > 0.0 {
+                        (g, "Largest displacement gradient (-)".to_string())
+                    } else {
+                        (self.comp[0].hypot(self.comp[1]), "Translation (px)".to_string())
+                    }
+                }
+            },
+        };
+        let mult = |i| match self.progression {
+            Progression::Noise => self.scale_mult_at(i),
+            Progression::Deformation => self.deform_mult_at(i),
+        };
+        ((0..self.image_no).map(|i| value * mult(i)).collect(), label)
+    }
+
     pub fn solve(&mut self, seed: u64) -> Result<(), Error> {
         std::fs::create_dir_all(&self.image_dir)?;
         self.seed = Some(seed);
@@ -468,28 +700,9 @@ impl Speckle {
             return self.solve_soil(&soil, seed);
         }
 
-        let (positions, grains) = match self.no_overlap {
-            None => {
-                let positions = generate_speckles(self.speckle_number, self.image_size, seed);
-                // Drawn from their own stream, after the positions: round images are unchanged.
-                let grains = match (self.grain_shape, self.grain_overlap) {
-                    (GrainShape::Round, GrainOverlap::Add) => None,
-                    (shape, _) => Some(generate_grains(shape, self.speckle_number, self.speckle_size, seed)),
-                };
-                (positions, grains)
-            }
-            Some(coverage) => {
-                let (pos, g) = place_without_overlap(self.grain_shape, self.speckle_size, self.image_size, coverage, seed);
-                (pos, Some(g))
-            }
-        };
-        let n_grains = positions.nrows();
+        let (positions, grains) = self.synthetic_layout(seed);
         self.speckle_positions = Some(positions.clone());
-        // Depths from their own stream, fixed for all images.
-        let depth: Option<Vec<f64>> = (self.grain_overlap == GrainOverlap::Opaque).then(|| {
-            let mut rng = SmallRng::seed_from_u64(seed ^ 0x0DE7_0000_0000_0002);
-            (0..n_grains).map(|_| rng.r#gen::<f64>()).collect()
-        });
+        let depth = self.synthetic_depth(positions.nrows(), seed);
 
         let pb = indicatif::ProgressBar::new(self.image_no as u64);
         pb.set_style(
@@ -513,11 +726,23 @@ impl Speckle {
 
             let displaced = compute_displaced(&self.mode, positions.view(), &pm_i, self.origin);
             let img = match &grains {
+                None if self.texture == crate::mesh::Texture::Deformable => {
+                    // inverse deformation gradient at each speckle's reference centre
+                    let finv = inverse_gradients(&self.warp(i, positions.view())?);
+                    render_image_deformed(
+                        displaced.view(),
+                        &finv,
+                        self.image_size,
+                        self.speckle_size,
+                        noise_pos_i,
+                        noise_int_i,
+                        seed.wrapping_add(i as u64),
+                    )?
+                }
                 None => render_image(
                     displaced.view(),
                     self.image_size,
                     self.speckle_size,
-                    self.speckle_limit,
                     noise_pos_i,
                     noise_int_i,
                     seed.wrapping_add(i as u64),
@@ -533,7 +758,6 @@ impl Speckle {
                         &turn,
                         depth.as_deref(),
                         self.image_size,
-                        self.speckle_limit,
                         noise_pos_i,
                         noise_int_i,
                         seed.wrapping_add(i as u64),
@@ -556,6 +780,13 @@ impl Speckle {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The plateau `du/dy` of a [`ShearBandOption::Smooth`] band of half-width
+/// `b` and nominal shear strain `strain`: the offset across the band,
+/// `2 * plateau * (b - tau / 2)`, is then `2 * b * strain`.
+fn smooth_plateau(strain: f64, b: f64, tau: f64) -> f64 {
+    strain * b / (b - 0.5 * tau)
+}
+
 /// `u(dy)` for [`ShearBandOption::Smooth`]: `du/dy` is flat at `strain` for
 /// `a = |dy| < p` (`p = b - tau`, the plateau half-width), ramps linearly
 /// to zero over `p <= a < b`, and is zero for `a >= b` -- see the
@@ -565,6 +796,7 @@ impl Speckle {
 /// sign of `dy` applied explicitly, since `strain` may itself be negative
 /// (a naive `copysign` would discard that).
 fn smooth_step_u(dy: f64, strain: f64, b: f64, tau: f64) -> f64 {
+    let strain = smooth_plateau(strain, b, tau);
     let a = dy.abs();
     let p = b - tau;
     let u_mag = if a < p {
@@ -585,6 +817,7 @@ fn smooth_step_u(dy: f64, strain: f64, b: f64, tau: f64) -> f64 {
 /// piecewise-*constant* profile whose second derivative is zero
 /// everywhere except unrepresented breakpoint deltas).
 fn smooth_step_derivatives(dy: f64, strain: f64, b: f64, tau: f64) -> (f64, f64) {
+    let strain = smooth_plateau(strain, b, tau);
     let a = dy.abs();
     let p = b - tau;
     if a < p {
@@ -651,40 +884,6 @@ fn generate_speckles(
     out
 }
 
-/// Blob width factor (times `s / sqrt(n)`) and offset spread (blob widths)
-/// for cluster grains (see [`GrainShape::Cluster`]).
-const CLUSTER_WIDTH: f64 = 1.52;
-const CLUSTER_SPREAD: f64 = 1.3;
-
-/// Peak of a sum of equal round Gaussians of width `sc` at `offs`: the
-/// highest mode, found by mean-shift from every blob centre. Independent of
-/// where the grain sits on the pixel grid, so its brightness is the same in
-/// every image.
-fn cluster_peak(offs: &[[f64; 2]], sc: f64) -> f64 {
-    let value = |p: [f64; 2]| offs.iter().map(|o| (-((p[0] - o[0]).powi(2) + (p[1] - o[1]).powi(2)) / (sc * sc)).exp()).sum::<f64>();
-    offs.iter()
-        .map(|&start| {
-            let mut p = start;
-            for _ in 0..200 {
-                let (mut sw, mut sx, mut sy) = (0.0, 0.0, 0.0);
-                for o in offs {
-                    let w = (-((p[0] - o[0]).powi(2) + (p[1] - o[1]).powi(2)) / (sc * sc)).exp();
-                    sw += w;
-                    sx += w * o[0];
-                    sy += w * o[1];
-                }
-                let q = [sx / sw, sy / sw];
-                let done = (q[0] - p[0]).abs() + (q[1] - p[1]).abs() < 1e-12;
-                p = q;
-                if done {
-                    break;
-                }
-            }
-            value(p)
-        })
-        .fold(0.0, f64::max)
-}
-
 /// Parts of every grain, in its own frame, for a non-round `shape`. `s` is
 /// the round width `speckle_size / 2`.
 fn generate_grains(shape: GrainShape, count: usize, speckle_size: f64, seed: u64) -> Vec<Vec<SubBlob>> {
@@ -696,20 +895,6 @@ fn generate_grains(shape: GrainShape, count: usize, speckle_size: f64, seed: u64
             GrainShape::Ellipse { aspect } => {
                 let phi = rng.r#gen::<f64>() * std::f64::consts::PI;
                 vec![SubBlob { off: [0.0, 0.0], a: s * aspect.sqrt(), b: s / aspect.sqrt(), phi, amp: 1.0 }]
-            }
-            GrainShape::Cluster { n } => {
-                let sc = CLUSTER_WIDTH * s / (n as f64).sqrt();
-                let mut offs: Vec<[f64; 2]> = (0..n)
-                    .map(|_| {
-                        let r = CLUSTER_SPREAD * sc * rng.r#gen::<f64>().sqrt();
-                        let t = rng.r#gen::<f64>() * 2.0 * std::f64::consts::PI;
-                        [r * t.cos(), r * t.sin()]
-                    })
-                    .collect();
-                let m = [offs.iter().map(|o| o[0]).sum::<f64>() / n as f64, offs.iter().map(|o| o[1]).sum::<f64>() / n as f64];
-                offs.iter_mut().for_each(|o| { o[0] -= m[0]; o[1] -= m[1]; });
-                let amp = 1.0 / cluster_peak(&offs, sc);
-                offs.into_iter().map(|off| SubBlob { off, a: sc, b: sc, phi: 0.0, amp }).collect()
             }
         })
         .collect()
@@ -783,6 +968,18 @@ fn place_without_overlap(
     }
     let positions = Array2::from_shape_fn((pos.len(), 2), |(k, j)| pos[k][j]);
     (positions, grains)
+}
+
+/// Inverse deformation gradient `F⁻¹` (row-major) at each point, from the
+/// warp's displacement gradients (columns 2..6 of [`Speckle::warp`]).
+fn inverse_gradients(w: &Array2<f64>) -> Vec<[f64; 4]> {
+    (0..w.nrows())
+        .map(|p| {
+            let (a, b, c, d) = (1.0 + w[[p, 2]], w[[p, 4]], w[[p, 3]], 1.0 + w[[p, 5]]);
+            let det = a * d - b * c;
+            [d / det, -b / det, -c / det, a / det]
+        })
+        .collect()
 }
 
 /// Rotation angle (rad) of the material at each point, from the warp's
@@ -867,13 +1064,6 @@ fn compute_displaced(
                             -a
                         }
                     }
-                    ShearBandOption::Quad => {
-                        if dy >= 0.0 {
-                            0.5 * strain * dy * dy
-                        } else {
-                            0.0
-                        }
-                    }
                     ShearBandOption::Smooth { tau } => smooth_step_u(dy, strain, b, *tau),
                 };
                 out[[i, 0]] = ref_speckles[[i, 0]] + u;
@@ -907,18 +1097,12 @@ fn compute_displaced(
     out
 }
 
-/// Per-speckle render half-window (px). When `speckle_limit` is true,
-/// restricts to `ceil(1.5 * speckle_size)` -- safe, not lossy, since a
-/// pixel's Gaussian contribution is already below the `u8` rounding
-/// threshold by `r ~ 1.15 * speckle_size`; see
+/// Per-speckle render half-window (px): `ceil(1.5 * speckle_size)` -- not
+/// lossy, since a pixel's Gaussian contribution is already below the `u8`
+/// rounding threshold by `r ~ 1.15 * speckle_size`; see
 /// `geopyv_dev_run/code/dev/performance_evaluation.md`'s "0a" section.
-/// Otherwise the pre-existing fixed ±100px window.
-fn render_half_window(speckle_size: f64, speckle_limit: bool) -> isize {
-    if speckle_limit {
-        (1.5 * speckle_size).ceil() as isize
-    } else {
-        100
-    }
+fn render_half_window(speckle_size: f64) -> isize {
+    (1.5 * speckle_size).ceil() as isize
 }
 
 /// Render displaced speckle positions as Gaussian blobs into a (H, W) u8 image.
@@ -927,14 +1111,13 @@ fn render_image(
     speckles: ArrayView2<f64>,
     image_size: (usize, usize),
     speckle_size: f64,
-    speckle_limit: bool,
     noise_pos: f64,
     noise_int: f64,
     seed: u64,
 ) -> Result<Array2<u8>, Error> {
     let (w, h) = image_size;
     let sigma_sq_4 = speckle_size * speckle_size / 4.0;
-    let half_window = render_half_window(speckle_size, speckle_limit);
+    let half_window = render_half_window(speckle_size);
     let n = speckles.nrows();
 
     // Apply position noise and collect to owned Vec for rayon.
@@ -1001,6 +1184,72 @@ fn render_image(
     finalize(&total, w, h, noise_int, seed)
 }
 
+/// As [`render_image`], with each speckle drawn through its inverse deformation
+/// gradient `finv` = [a, b, c, d] (row-major F⁻¹): intensity `exp(-|F⁻¹ d|² / s²)` at
+/// offset `d` from the moved centre. The window grows with the largest stretch.
+#[allow(clippy::too_many_arguments)]
+fn render_image_deformed(
+    speckles: ArrayView2<f64>,
+    finv: &[[f64; 4]],
+    image_size: (usize, usize),
+    speckle_size: f64,
+    noise_pos: f64,
+    noise_int: f64,
+    seed: u64,
+) -> Result<Array2<u8>, Error> {
+    let (w, h) = image_size;
+    let sigma_sq_4 = speckle_size * speckle_size / 4.0;
+    let half_window0 = render_half_window(speckle_size);
+    let n = speckles.nrows();
+    let positions: Vec<(f64, f64, [f64; 4])> = if noise_pos > 0.0 {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let normal = Normal::new(0.0, noise_pos).map_err(|e| Error::InvalidInput(e.to_string()))?;
+        (0..n)
+            .map(|i| (speckles[[i, 0]] + normal.sample(&mut rng), speckles[[i, 1]] + normal.sample(&mut rng), finv[i]))
+            .collect()
+    } else {
+        (0..n).map(|i| (speckles[[i, 0]], speckles[[i, 1]], finv[i])).collect()
+    };
+    let n_threads = rayon::current_num_threads().max(1);
+    let chunk_size = (n / n_threads).max(1);
+    let thread_buffers: Vec<Vec<f64>> = positions
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            let mut buf = vec![0.0f64; w * h];
+            for &(cx, cy, [a, b, c, d]) in chunk {
+                // largest stretch of F = 1 / smallest singular value of F⁻¹
+                let (p, q, r) = (a * a + c * c, a * b + c * d, b * b + d * d);
+                let smin = (0.5 * (p + r - ((p - r) * (p - r) + 4.0 * q * q).sqrt())).max(1e-12).sqrt();
+                let half_window = (half_window0 as f64 / smin).ceil() as isize;
+                let x_lo_s = cx as isize - half_window;
+                let x_hi_s = cx as isize + half_window + 1;
+                let y_lo_s = cy as isize - half_window;
+                let y_hi_s = cy as isize + half_window + 1;
+                if x_hi_s <= 0 || x_lo_s >= w as isize || y_hi_s <= 0 || y_lo_s >= h as isize {
+                    continue;
+                }
+                let (x_lo, x_hi) = (x_lo_s.max(0) as usize, x_hi_s.min(w as isize) as usize);
+                let (y_lo, y_hi) = (y_lo_s.max(0) as usize, y_hi_s.min(h as isize) as usize);
+                for py in y_lo..y_hi {
+                    for px in x_lo..x_hi {
+                        let (ddx, ddy) = (px as f64 - cx, py as f64 - cy);
+                        let (rx, ry) = (a * ddx + b * ddy, c * ddx + d * ddy);
+                        buf[py * w + px] += (-(rx * rx + ry * ry) / sigma_sq_4).exp();
+                    }
+                }
+            }
+            buf
+        })
+        .collect();
+    let mut total = vec![0.0f64; w * h];
+    for buf in &thread_buffers {
+        for (t, &b) in total.iter_mut().zip(buf.iter()) {
+            *t += b;
+        }
+    }
+    finalize(&total, w, h, noise_int, seed)
+}
+
 /// Apply intensity noise, scale to [0, 255], clip and cast.
 fn finalize(total: &[f64], w: usize, h: usize, noise_int: f64, seed: u64) -> Result<Array2<u8>, Error> {
     let mut out = Array2::<u8>::zeros((h, w));
@@ -1035,7 +1284,6 @@ fn render_grains(
     turn: &[f64],
     depth: Option<&[f64]>,
     image_size: (usize, usize),
-    speckle_limit: bool,
     noise_pos: f64,
     noise_int: f64,
     seed: u64,
@@ -1057,7 +1305,7 @@ fn render_grains(
         .flatten()
         .map(|b| (b.off[0].hypot(b.off[1])) + 3.0 * b.a.max(b.b))
         .fold(0.0f64, f64::max);
-    let half_window = if speckle_limit { reach.ceil() as isize } else { (reach.ceil() as isize).max(100) };
+    let half_window = reach.ceil() as isize;
     let items: Vec<usize> = (0..n).collect();
     let n_threads = rayon::current_num_threads().max(1);
     let chunk_size = (n / n_threads).max(1);
@@ -1161,6 +1409,12 @@ fn save_image(img: &Array2<u8>, path: &Path) -> Result<(), Error> {
 // ---------------------------------------------------------------------------
 
 impl Speckle {
+    /// The applied (true) displacement, gradient and second gradient at
+    /// `coordinates` `(N, 2)` in image `i`, relative to image 0.
+    pub fn displacements(&self, i: usize, coordinates: ArrayView2<f64>) -> Result<crate::displacement::Displacements, Error> {
+        Ok(crate::displacement::Displacements::from_warps(self.warp(i, coordinates)?.view()))
+    }
+
     pub fn warp(&self, i: usize, coordinates: ArrayView2<f64>) -> Result<Array2<f64>, Error> {
         if coordinates.ncols() != 2 {
             return Err(Error::InvalidInput("coordinates must have 2 columns".into()));
@@ -1236,13 +1490,6 @@ impl Speckle {
                                 (a, 0.0, 0.0)
                             } else {
                                 (-a, 0.0, 0.0)
-                            }
-                        }
-                        ShearBandOption::Quad => {
-                            if dy >= 0.0 {
-                                (0.5 * strain * dy * dy, strain * dy, strain)
-                            } else {
-                                (0.0, 0.0, 0.0)
                             }
                         }
                         ShearBandOption::Smooth { tau } => {
@@ -1336,13 +1583,38 @@ impl Speckle {
 mod tests {
     use super::*;
 
+    #[test]
+    fn deformable_texture_is_the_warped_reference() {
+        // uniform simple shear: the deformable image at image 1 must equal the reference
+        // speckle field sampled at the inverse-mapped pixel positions; rigid must not
+        let pos = ndarray::array![[60.0, 50.0], [75.0, 58.0], [48.0, 66.0]];
+        let g = 0.3;
+        let finv = vec![[1.0, -g, 0.0, 1.0]; 3];             // F = [[1, g], [0, 1]]
+        let moved = ndarray::array![[60.0 + g * 50.0, 50.0], [75.0 + g * 58.0, 58.0], [48.0 + g * 66.0, 66.0]];
+        let def = render_image_deformed(moved.view(), &finv, (140, 120), 8.0, 0.0, 0.0, 1).unwrap();
+        let rig = render_image(moved.view(), (140, 120), 8.0, 0.0, 0.0, 1).unwrap();
+        let mut max_def = 0i32;
+        let mut max_rig = 0i32;
+        for py in 30..90 {
+            for px in 30..130 {
+                // reference point of this pixel: X = F⁻¹ x
+                let (xr, yr) = (px as f64 - g * py as f64, py as f64);
+                let v: f64 = (0..3).map(|k| (-((xr - pos[[k, 0]]).powi(2) + (yr - pos[[k, 1]]).powi(2)) / 16.0).exp()).sum();
+                let want = (v * 200.0).clamp(0.0, 255.0) as i32;
+                max_def = max_def.max((def[[py, px]] as i32 - want).abs());
+                max_rig = max_rig.max((rig[[py, px]] as i32 - want).abs());
+            }
+        }
+        assert!(max_def <= 1, "deformable differs from the warped reference by {max_def}");
+        assert!(max_rig > 20, "rigid should differ from the warped reference, got {max_rig}");
+    }
+
     fn make_deformation_speckle(comp: [f64; 12], image_no: usize) -> Speckle {
         Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(),
             (100, 100),
             1.0,
             10,
-            false,
             Progression::Deformation,
             comp,
             [50.0, 50.0],
@@ -1358,7 +1630,7 @@ mod tests {
     fn grain_image(shape: GrainShape) -> Array2<u8> {
         let pos = generate_speckles(150, (120, 100), 9);
         let grains = generate_grains(shape, 150, 10.0, 9);
-        render_grains(pos.view(), &grains, &vec![0.0; 150], None, (120, 100), true, 0.0, 0.0, 9).unwrap()
+        render_grains(pos.view(), &grains, &vec![0.0; 150], None, (120, 100), 0.0, 0.0, 9).unwrap()
     }
 
     /// An ellipse of aspect 1 is the round speckle: within one grey level of
@@ -1366,7 +1638,7 @@ mod tests {
     #[test]
     fn test_grain_aspect1_matches_round() {
         let pos = generate_speckles(150, (120, 100), 9);
-        let round = render_image(pos.view(), (120, 100), 10.0, true, 0.0, 0.0, 9).unwrap();
+        let round = render_image(pos.view(), (120, 100), 10.0, 0.0, 0.0, 9).unwrap();
         for shape in [GrainShape::Ellipse { aspect: 1.0 }] {
             let img = grain_image(shape);
             let worst = round.iter().zip(img.iter()).map(|(&a, &b)| (a as i32 - b as i32).abs()).max().unwrap();
@@ -1374,27 +1646,26 @@ mod tests {
         }
     }
 
-    /// Non-round shapes keep the round grain's area (half-height pixel count),
-    /// clusters on average; peaks stay at one grain's brightness.
+    /// Non-round shapes keep the round grain's area (half-height pixel count);
+    /// peaks stay at one grain's brightness.
     #[test]
     fn test_grain_shapes_keep_area() {
         let area = |shape, n: usize| -> (f64, u8) {
             let pos = generate_speckles(n, (60 * n, 60), 5);
             let pos = ndarray::Array2::from_shape_fn((n, 2), |(k, c)| if c == 0 { 30.0 + 60.0 * k as f64 } else { 30.0 + 0.0 * pos[[k, 1]] });
             let grains = generate_grains(shape, n, 10.0, 5);
-            let img = render_grains(pos.view(), &grains, &vec![0.0; n], None, (60 * n, 60), false, 0.0, 0.0, 5).unwrap();
+            let img = render_grains(pos.view(), &grains, &vec![0.0; n], None, (60 * n, 60), 0.0, 0.0, 5).unwrap();
             (img.iter().filter(|&&v| v >= 100).count() as f64 / n as f64, *img.iter().max().unwrap())
         };
         let (round, _) = area(GrainShape::Round, 40);
-        for shape in [GrainShape::Ellipse { aspect: 4.0 }, GrainShape::Cluster { n: 4 }] {
+        for shape in [GrainShape::Ellipse { aspect: 4.0 }] {
             let (a, peak) = area(shape, 40);
             assert!((a / round - 1.0).abs() < 0.08, "{shape:?}: area ratio {}", a / round);
             assert!(peak <= 200, "{shape:?}: peak {peak}");
         }
     }
 
-    /// Ellipse orientations are uniform; cluster offsets have zero mean and
-    /// stay within reach of the centre.
+    /// Ellipse orientations are uniform.
     #[test]
     fn test_grain_parameters() {
         let g = generate_grains(GrainShape::Ellipse { aspect: 2.0 }, 4000, 10.0, 1);
@@ -1402,16 +1673,6 @@ mod tests {
         let quarter = phis.iter().filter(|&&p| p < std::f64::consts::FRAC_PI_4).count() as f64 / 4000.0;
         assert!((quarter - 0.25).abs() < 0.03, "share below pi/4: {quarter}");
         assert!((g[0][0].a * g[0][0].b - 25.0).abs() < 1e-9, "area a b = s^2");
-        let c = generate_grains(GrainShape::Cluster { n: 4 }, 200, 10.0, 1);
-        for parts in &c {
-            assert_eq!(parts.len(), 4);
-            let m = parts.iter().fold([0.0, 0.0], |m, b| [m[0] + b.off[0], m[1] + b.off[1]]);
-            assert!(m[0].abs() < 1e-12 && m[1].abs() < 1e-12);
-            assert!(parts.iter().all(|b| (b.a - 3.8).abs() < 1e-12 && b.off[0].hypot(b.off[1]) < 2.0 * 1.3 * 3.8));
-            // rescaled to a round grain's peak
-            let peak = cluster_peak(&parts.iter().map(|b| b.off).collect::<Vec<_>>(), 3.8) * parts[0].amp;
-            assert!((peak - 1.0).abs() < 1e-9);
-        }
     }
 
     /// Under a pure rotation every grain turns by the applied angle.
@@ -1437,18 +1698,18 @@ mod tests {
         let round = generate_grains(GrainShape::Round, 2, 10.0, 1);
         // two overlapping grains; grain 1 on top
         let pos = ndarray::arr2(&[[30.0, 30.0], [34.0, 30.0]]);
-        let img = render_grains(pos.view(), &round, &[0.0, 0.0], Some(&[0.2, 0.8]), (64, 60), false, 0.0, 0.0, 0).unwrap();
+        let img = render_grains(pos.view(), &round, &[0.0, 0.0], Some(&[0.2, 0.8]), (64, 60), 0.0, 0.0, 0).unwrap();
         // at grain 1's centre the pixel is grain 1 alone (200), not the sum (> 200)
         assert_eq!(img[[30, 34]], 200);
         // at grain 0's centre grain 1 covers it (exp(-16/25) ~ 0.53 >= COVER): grain 1's value shows
         assert_eq!(img[[30, 30]], ((-16.0f64 / 25.0).exp() * 200.0) as u8);
         // swapping depths shows grain 0 there instead
-        let img2 = render_grains(pos.view(), &round, &[0.0, 0.0], Some(&[0.8, 0.2]), (64, 60), false, 0.0, 0.0, 0).unwrap();
+        let img2 = render_grains(pos.view(), &round, &[0.0, 0.0], Some(&[0.8, 0.2]), (64, 60), 0.0, 0.0, 0).unwrap();
         assert_eq!(img2[[30, 30]], 200);
         // far apart: identical to added grains
         let far = ndarray::arr2(&[[15.0, 30.0], [50.0, 30.0]]);
-        let a = render_grains(far.view(), &round, &[0.0, 0.0], None, (64, 60), false, 0.0, 0.0, 0).unwrap();
-        let b = render_grains(far.view(), &round, &[0.0, 0.0], Some(&[0.2, 0.8]), (64, 60), false, 0.0, 0.0, 0).unwrap();
+        let a = render_grains(far.view(), &round, &[0.0, 0.0], None, (64, 60), 0.0, 0.0, 0).unwrap();
+        let b = render_grains(far.view(), &round, &[0.0, 0.0], Some(&[0.2, 0.8]), (64, 60), 0.0, 0.0, 0).unwrap();
         assert_eq!(a, b);
     }
 
@@ -1456,7 +1717,7 @@ mod tests {
     /// and about the requested share of the image is covered.
     #[test]
     fn test_no_overlap_placement() {
-        for shape in [GrainShape::Round, GrainShape::Ellipse { aspect: 4.0 }, GrainShape::Cluster { n: 4 }] {
+        for shape in [GrainShape::Round, GrainShape::Ellipse { aspect: 4.0 }] {
             let (pos, grains) = place_without_overlap(shape, 10.0, (200, 160), 0.5, 3);
             let mut count = vec![0u8; 200 * 160];
             for (k, parts) in grains.iter().enumerate() {
@@ -1506,12 +1767,68 @@ mod tests {
         }
     }
 
+    /// Synthetic grains: the table gives each grain's COVER outline (round:
+    /// EQPC 2 s sqrt(ln 10); ellipse: same area, aspect and turn as drawn),
+    /// and the map gives each grain the pixels inside that outline.
+    #[test]
+    fn test_synthetic_grains() {
+        let dir = std::env::temp_dir().join("geopyv_grains_synthetic");
+        let mk = |name: &str| {
+            let mut sp = make_deformation_speckle([0.0; 12], 2);
+            sp.image_dir = dir.to_string_lossy().into_owned();
+            sp.name = name.into();
+            sp.file_format = ".png".into();
+            sp.image_size = (200, 160);
+            sp.speckle_size = 8.0;
+            sp
+        };
+        let edge = 2.0 * 4.0 * (10.0f64).ln().sqrt();
+        let mut round = mk("round").with_no_overlap(0.3).unwrap();
+        assert!(round.grains(0).is_err(), "needs solve first");
+        round.solve(2).unwrap();
+        let (info, owner) = round.grains(1).unwrap();
+        assert_eq!(owner.dim(), (160, 200));
+        for (k, g) in info.iter().enumerate() {
+            assert!((g.size - edge).abs() < 1e-9 && g.aspect_ratio == 1.0 && g.orientation == 0.0);
+            assert!(g.dyed && g.layer == 0 && g.brightness == 200.0);
+            let (px, py) = (g.x.round() as usize, g.y.round() as usize);
+            if px < 200 && py < 160 {
+                assert_eq!(owner[[py, px]], k as i64 + 1);
+            }
+        }
+        // inside grains: about the coverage asked for
+        let share = owner.iter().filter(|&&o| o > 0).count() as f64 / (200.0 * 160.0);
+        assert!((share - 0.3).abs() < 0.05, "share {share}");
+
+        let mut ell = mk("ellipse")
+            .with_grains(GrainShape::Ellipse { aspect: 4.0 }, GrainRotation::None)
+            .unwrap()
+            .with_overlap(GrainOverlap::Opaque);
+        ell.speckle_number = 40;
+        ell.solve(3).unwrap();
+        let (info, owner) = ell.grains(0).unwrap();
+        let (_, grains) = ell.synthetic_layout(3);
+        let grains = grains.unwrap();
+        let mut layers: Vec<usize> = info.iter().map(|g| g.layer).collect();
+        layers.sort();
+        assert_eq!(layers, (0..40).collect::<Vec<_>>());
+        for (k, g) in info.iter().enumerate() {
+            assert!((g.size - edge).abs() < 1e-9 && (g.aspect_ratio - 0.25).abs() < 1e-9);
+            let d = (g.orientation - grains[k][0].phi).rem_euclid(std::f64::consts::PI);
+            assert!(d.min(std::f64::consts::PI - d) < 1e-9, "grain {k}: {} vs {}", g.orientation, grains[k][0].phi);
+            // the nearest grain is never hidden at its own centre
+            let (px, py) = (g.x.round() as usize, g.y.round() as usize);
+            if g.layer == 0 && px < 200 && py < 160 {
+                assert_eq!(owner[[py, px]], k as i64 + 1);
+            }
+        }
+    }
+
     #[test]
     fn test_with_grains_rejects_bad_settings() {
         let s = || make_deformation_speckle([0.0; 12], 2);
         assert!(s().with_grains(GrainShape::Ellipse { aspect: 0.5 }, GrainRotation::Material).is_err());
-        assert!(s().with_grains(GrainShape::Cluster { n: 0 }, GrainRotation::None).is_err());
-        assert!(s().with_grains(GrainShape::Cluster { n: 4 }, GrainRotation::None).is_ok());
+        assert!(s().with_grains(GrainShape::Ellipse { aspect: 4.0 }, GrainRotation::None).is_ok());
     }
 
     /// Round grains through `solve` give exactly the plain images.
@@ -1595,7 +1912,7 @@ mod tests {
     fn test_scale_mult_linear() {
         let s = Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(), (10,10), 1.0, 1,
-            false, Progression::Deformation, [0.0;12], [5.0,5.0], 0.0, 0.0,
+            Progression::Deformation, [0.0;12], [5.0,5.0], 0.0, 0.0,
             WarpMode::None, 5, ScaleType::Lin,
         ).unwrap();
         assert!((s.scale_mult_at(0)).abs() < 1e-12);
@@ -1607,7 +1924,7 @@ mod tests {
     fn test_scale_mult_log() {
         let s = Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(), (10,10), 1.0, 1,
-            false, Progression::Deformation, [0.0;12], [5.0,5.0], 0.0, 0.0,
+            Progression::Deformation, [0.0;12], [5.0,5.0], 0.0, 0.0,
             WarpMode::None, 4, ScaleType::Log { min: 0.01 },
         ).unwrap();
         assert!((s.scale_mult_at(0)).abs() < 1e-12);
@@ -1619,7 +1936,7 @@ mod tests {
     fn test_deform_mult_noise_progression() {
         let s = Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(), (10,10), 1.0, 1,
-            false, Progression::Noise, [0.0;12], [5.0,5.0], 0.0, 0.0,
+            Progression::Noise, [0.0;12], [5.0,5.0], 0.0, 0.0,
             WarpMode::None, 5, ScaleType::Lin,
         ).unwrap();
         assert!((s.deform_mult_at(0)).abs() < 1e-12);
@@ -1633,30 +1950,16 @@ mod tests {
     #[test]
     fn test_render_image_nonzero() {
         let speckles = ndarray::arr2(&[[100.0, 100.0], [300.0, 200.0]]);
-        let img = render_image(speckles.view(), (401, 301), 8.0, false, 0.0, 0.0, 0).unwrap();
+        let img = render_image(speckles.view(), (401, 301), 8.0, 0.0, 0.0, 0).unwrap();
         assert_eq!(img.shape(), &[301, 401]);
         assert!(img.iter().any(|&p| p > 0), "image should have non-zero pixels");
     }
 
     #[test]
     fn test_render_half_window() {
-        assert_eq!(render_half_window(10.0, false), 100);
-        assert_eq!(render_half_window(10.0, true), 15);
-        assert_eq!(render_half_window(8.0, true), 12);
-        assert_eq!(render_half_window(7.0, true), 11); // ceil(10.5) = 11
-        assert_eq!(render_half_window(80.0, true), 120); // can exceed the unlimited default
-    }
-
-    #[test]
-    fn test_render_image_speckle_limit_matches_unlimited() {
-        // At the speckle sizes this project uses (d=10), a pixel's
-        // contribution is already below the u8 rounding threshold well
-        // inside 1.5x speckle_size, so speckle_limit must not change the
-        // rendered image at all.
-        let speckles = ndarray::arr2(&[[100.3, 100.7], [250.0, 180.0], [5.0, 5.0]]);
-        let img_unlimited = render_image(speckles.view(), (401, 301), 10.0, false, 0.0, 0.0, 0).unwrap();
-        let img_limited = render_image(speckles.view(), (401, 301), 10.0, true, 0.0, 0.0, 0).unwrap();
-        assert_eq!(img_unlimited, img_limited);
+        assert_eq!(render_half_window(10.0), 15);
+        assert_eq!(render_half_window(8.0), 12);
+        assert_eq!(render_half_window(7.0), 11); // ceil(10.5) = 11
     }
 
     #[test]
@@ -1697,7 +2000,6 @@ mod tests {
         let speckle = Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(),
             (100, 100), 1.0, 10,
-            false,
             Progression::Deformation,
             comp, [50.0, 50.0], 0.0, 0.0,
             WarpMode::ShearBand { option: ShearBandOption::Sin, width: 100.0 },
@@ -1717,7 +2019,6 @@ mod tests {
         let err = Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(),
             (100, 100), 1.0, 10,
-            false,
             Progression::Deformation,
             comp, [50.0, 50.0], 0.0, 0.0,
             WarpMode::ShearBand { option: ShearBandOption::Smooth { tau: 0.0 }, width: 100.0 },
@@ -1751,7 +2052,6 @@ mod tests {
         let speckle = Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(),
             (100, 100), 1.0, 10,
-            false,
             Progression::Deformation,
             comp, [50.0, 50.0], 0.0, 0.0,
             WarpMode::ShearBand { option: ShearBandOption::Smooth { tau: 5.0 }, width: 100.0 },
@@ -1769,7 +2069,6 @@ mod tests {
         let err = Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(),
             (100, 100), 1.0, 10,
-            false,
             Progression::Deformation,
             comp, [50.0, 50.0], 0.0, 0.0,
             // width=100 -> b=50; tau=60 > b is rejected (ramps would cross)
@@ -1781,19 +2080,19 @@ mod tests {
 
     #[test]
     fn test_smooth_step_matches_worked_example() {
-        // Directly encodes the intended du/dy shape: flat at `strain` for
-        // |dy| < b-tau, linear ramp to zero over b-tau <= |dy| < b, zero
-        // beyond. width=20 (b=10), strain=0.05.
+        // du/dy: flat at the plateau for |dy| < b-tau, linear ramp to zero
+        // over b-tau <= |dy| < b, zero beyond. width=20 (b=10), nominal
+        // strain 0.05; the plateau is raised to 0.05 * b / (b - tau/2).
         let strain = 0.05;
         let b = 10.0;
 
-        // tau=5: 0 up to dy=-10, ramp to strain at dy=-5, flat until
-        // dy=5, ramp back to 0 at dy=10.
+        // tau=5: plateau 0.05 * 10 / 7.5
         let tau = 5.0;
+        let top = 0.05 * 10.0 / 7.5;
         for &(dy, expected) in &[
-            (-10.0, 0.0), (-7.5, 0.025), (-5.0, 0.05),
-            (0.0, 0.05),
-            (5.0, 0.05), (7.5, 0.025), (10.0, 0.0),
+            (-10.0, 0.0), (-7.5, 0.5 * top), (-5.0, top),
+            (0.0, top),
+            (5.0, top), (7.5, 0.5 * top), (10.0, 0.0),
         ] {
             let (du_dy, _) = smooth_step_derivatives(dy, strain, b, tau);
             assert!(
@@ -1802,12 +2101,11 @@ mod tests {
             );
         }
 
-        // tau=10 (== b): no flat plateau at all -- pure triangular/sawtooth
-        // profile, linear from 0 at dy=-10 up to strain at dy=0, back down
-        // to 0 at dy=10.
+        // tau=10 (== b): no flat plateau -- a triangle peaking at twice the
+        // nominal strain at dy=0.
         let tau = 10.0;
         for &(dy, expected) in &[
-            (-10.0, 0.0), (-5.0, 0.025), (0.0, 0.05), (5.0, 0.025), (10.0, 0.0),
+            (-10.0, 0.0), (-5.0, 0.05), (0.0, 0.1), (5.0, 0.05), (10.0, 0.0),
         ] {
             let (du_dy, _) = smooth_step_derivatives(dy, strain, b, tau);
             assert!(
@@ -1818,35 +2116,17 @@ mod tests {
     }
 
     #[test]
-    fn test_smooth_step_recovers_lin_as_tau_shrinks() {
-        let strain = 0.1;
-        let b = 50.0;
-        let tau = 0.1;
-
-        // Strictly inside the plateau (|dy| < b-tau), u matches Lin's
-        // strain*dy exactly for any tau -- both formulas agree there by
-        // construction, no tau-dependent error at all.
-        for &dy in &[-40.0_f64, -20.0, 0.0, 20.0, 40.0] {
-            let u_smooth = smooth_step_u(dy, strain, b, tau);
-            let u_lin = dy * strain;
-            assert!(
-                (u_smooth - u_lin).abs() < 1e-10,
-                "dy={dy}: smooth={u_smooth}, lin={u_lin}"
-            );
+    fn test_smooth_step_offset_is_nominal() {
+        // Whatever tau, the offset across the band is strain * width, as
+        // for Sin and Lin; tau -> 0 recovers Lin.
+        let (strain, b) = (0.1, 50.0);
+        for tau in [0.1, 10.0, 30.0, 50.0] {
+            let offset = smooth_step_u(80.0, strain, b, tau) - smooth_step_u(-80.0, strain, b, tau);
+            assert!((offset - strain * 2.0 * b).abs() < 1e-12, "tau={tau}: offset {offset}");
         }
-
-        // Outside the band (|dy| >= b), Smooth saturates at
-        // strain*(b - tau/2) rather than Lin's strain*b -- a fixed O(tau)
-        // offset (not shrinking with distance from the corner, since the
-        // profile is exactly flat out there), so the tolerance must scale
-        // with tau rather than being a fixed small number.
-        for &dy in &[-80.0_f64, -60.0, 60.0, 80.0] {
-            let u_smooth = smooth_step_u(dy, strain, b, tau);
-            let u_lin = dy.clamp(-b, b) * strain;
-            assert!(
-                (u_smooth - u_lin).abs() < strain * tau,
-                "dy={dy}: smooth={u_smooth}, lin={u_lin}"
-            );
+        for &dy in &[-40.0_f64, -20.0, 0.0, 20.0, 40.0] {
+            let u = smooth_step_u(dy, strain, b, 0.1);
+            assert!((u - dy * strain).abs() < 1e-3 * strain * b, "dy={dy}: {u}");
         }
     }
 
@@ -1917,7 +2197,6 @@ mod tests {
             Speckle::new(
                 "/tmp".into(), "s".into(), ".jpg".into(),
                 (100, 100), 1.0, 10,
-            false,
                 Progression::Deformation,
                 comp, [50.0, 50.0], 0.0, 0.0,
                 mode, 3, ScaleType::Lin,
@@ -2128,7 +2407,6 @@ mod tests {
         let speckle = Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(),
             (1001, 1001), 1.0, 10,
-            false,
             Progression::Deformation,
             comp, [501.0, 501.0], 0.0, 0.0,
             WarpMode::CircularShear { r1: 300.0, r2: 350.0, tau: None },
@@ -2178,7 +2456,6 @@ mod tests {
             Speckle::new(
                 "/tmp".into(), "s".into(), ".jpg".into(),
                 (100, 100), 1.0, 10,
-                false,
                 Progression::Deformation,
                 comp, [50.0, 50.0], 0.0, 0.0,
                 WarpMode::CircularShear { r1: 100.0, r2: 150.0, tau: Some(tau) },
@@ -2243,7 +2520,6 @@ mod tests {
         let speckle = Speckle::new(
             "/tmp".into(), "s".into(), ".jpg".into(),
             (1001, 1001), 1.0, 10,
-            false,
             Progression::Deformation,
             comp, [501.0, 501.0], 0.0, 0.0,
             WarpMode::CircularShear { r1, r2, tau: Some(tau) },
@@ -2296,7 +2572,7 @@ mod warp_convention_tests {
 
     fn speckle(mode: WarpMode, comp: [f64; 12]) -> Speckle {
         Speckle::new(
-            "/tmp".into(), "s".into(), ".png".into(), (600, 600), 1.0, 10, false,
+            "/tmp".into(), "s".into(), ".png".into(), (600, 600), 1.0, 10,
             Progression::Deformation, comp, [300.0, 300.0], 0.0, 0.0, mode, 2, ScaleType::Lin,
         )
         .unwrap()
@@ -2347,8 +2623,6 @@ mod warp_convention_tests {
         for option in [ShearBandOption::Sin, ShearBandOption::Lin, ShearBandOption::Smooth { tau: 30.0 }] {
             check(&speckle(WarpMode::ShearBand { option, width: 100.0 }, comp), &pts, true);
         }
-        check(&speckle(WarpMode::ShearBand { option: ShearBandOption::Quad, width: 100.0 }, comp),
-              &[[320.0, 340.0], [280.0, 250.0]], true);
     }
 
     #[test]

@@ -91,11 +91,9 @@ pub struct NewFieldForm {
     pub lagrangian: bool,
     pub depth_text: String,
     pub depth: f64,
-    pub factor_text: String,
-    pub factor: f64,
-    pub true_incs: bool,
+    pub strain_method: crate::particle_tab::StrainChoice,
     /// Solve in a calibration's board units (`None`: px).
-    pub calibration: Option<(PathBuf, geopyv_dev::calibration::CalibrationParams)>,
+    pub calibration: Option<(PathBuf, geopyv_dev::calibration::CameraModel)>,
     pub form_error: Option<String>,
     cached_grid: Vec<egui::Pos2>,
     /// Per preview particle: inside the mesh (boundary minus exclusions).
@@ -115,9 +113,7 @@ impl Default for NewFieldForm {
             lagrangian: true,
             depth_text: "1.0".to_string(),
             depth: 1.0,
-            factor_text: geopyv_dev::particle::ParticleConfig::default().factor.to_string(),
-            factor: geopyv_dev::particle::ParticleConfig::default().factor,
-            true_incs: true,
+            strain_method: Default::default(),
             calibration: None,
             form_error: None,
             cached_grid: Vec::new(),
@@ -256,10 +252,9 @@ pub struct FieldSpawnParams {
     pub spacing: f64,
     pub track: bool,
     pub depth: f64,
-    pub factor: f64,
-    pub true_incs: bool,
+    pub strain_method: crate::particle_tab::StrainChoice,
     /// Particle positions and strains in this calibration's board units.
-    pub calibration: Option<geopyv_dev::calibration::CalibrationParams>,
+    pub calibration: Option<geopyv_dev::calibration::CameraModel>,
     pub fields_dir: PathBuf,
 }
 
@@ -497,11 +492,11 @@ impl FieldTabState {
             .spacing([8.0, 5.0])
             .min_col_width(72.0)
             .show(ui, |ui| {
-                ui.label(lbl("Name:"));
+                ui.label(lbl("Name:")).on_hover_text(crate::help::tip("Name:"));
                 ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(150.0));
                 ui.end_row();
 
-                ui.label(lbl("Sequence:"));
+                ui.label(lbl("Sequence:")).on_hover_text(crate::help::tip("Sequence:"));
                 let seq_label = form
                     .seq_idx
                     .and_then(|i| sequences.get(i))
@@ -633,7 +628,7 @@ impl FieldTabState {
             .spacing([8.0, 4.0])
             .min_col_width(72.0)
             .show(ui, |ui| {
-                ui.label(lbl("Spacing (px):"));
+                ui.label(lbl("Spacing (px):")).on_hover_text(crate::help::tip("Spacing (px):"));
                 let r = ui
                     .add(egui::TextEdit::singleline(&mut form.spacing_text).desired_width(80.0));
                 if r.changed() {
@@ -646,7 +641,7 @@ impl FieldTabState {
                 }
                 ui.end_row();
 
-                ui.label(lbl("Particles:"));
+                ui.label(lbl("Particles:")).on_hover_text(crate::help::tip("Particles:"));
                 ui.label(egui::RichText::new(form.cached_grid.len().to_string()).size(15.0));
                 ui.end_row();
             });
@@ -675,7 +670,7 @@ impl FieldTabState {
         ui.separator();
         ui.add_space(6.0);
 
-        section_header(ui, "Mode");
+        section_header(ui, "Description");
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             ui.radio_value(&mut form.lagrangian, true, "Lagrangian");
@@ -688,7 +683,7 @@ impl FieldTabState {
             .spacing([8.0, 4.0])
             .min_col_width(72.0)
             .show(ui, |ui| {
-                ui.label(lbl("Depth:"));
+                ui.label(lbl("Depth:")).on_hover_text(crate::help::tip("Depth:"));
                 let r = ui
                     .add(egui::TextEdit::singleline(&mut form.depth_text).desired_width(80.0));
                 if r.changed() {
@@ -698,19 +693,9 @@ impl FieldTabState {
                 }
                 ui.end_row();
 
-                ui.label(lbl("Factor:"));
-                let r = ui
-                    .add(egui::TextEdit::singleline(&mut form.factor_text).desired_width(80.0));
-                if r.changed() {
-                    if let Ok(v) = form.factor_text.trim().parse::<f64>() {
-                        form.factor = v;
-                    }
-                }
-                ui.end_row();
+                crate::particle_tab::strain_method_row(ui, &mut form.strain_method);
             });
 
-        ui.add_space(3.0);
-        ui.checkbox(&mut form.true_incs, "True increments (logarithmic strain)");
         crate::calibration_tab::calibration_combo(ui, "field_units", "Units:", "px", calibrations, &mut form.calibration);
 
         ui.add_space(6.0);
@@ -741,8 +726,7 @@ impl FieldTabState {
                     spacing: form.spacing as f64,
                     track: form.lagrangian,
                     depth: form.depth,
-                    factor: form.factor,
-                    true_incs: form.true_incs,
+                    strain_method: form.strain_method,
                     calibration: form.calibration.as_ref().map(|c| c.1.clone()),
                     fields_dir: PathBuf::new(),
                 });
@@ -919,7 +903,7 @@ fn run_solve(
 
     set_progress(&state, 0.15, "Solving field\u{2026}");
 
-    if let Err(e) = field.solve(params.factor, params.true_incs, params.calibration.as_ref(), geopyv_dev::particle::StrainMethod::default()) {
+    if let Err(e) = field.solve(0.0, true, params.calibration.as_ref(), params.strain_method.core()) {
         set_error(&state, format!("Solve error: {e}"));
         return;
     }
@@ -959,7 +943,7 @@ fn section_header(ui: &mut egui::Ui, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use geopyv_dev::geometry::region::{Region, RegionOption};
+    use geopyv_dev::geometry::region::{Region, Tracking};
     use geopyv_dev::masks::{LocalMask, MaskShape};
     use geopyv_dev::mesh::{SeedConfig, SolveConfig};
     use geopyv_dev::sequence::{Sequence, SequenceMeshConfig, SequenceOptions, SequenceSolveConfig};
@@ -977,7 +961,7 @@ mod tests {
         }
         let boundary = array![[300.0, 300.0], [700.0, 300.0], [700.0, 700.0], [300.0, 700.0]];
         let exclusion = array![[550.0, 550.0], [650.0, 550.0], [650.0, 650.0], [550.0, 650.0]];
-        let region = |a: Array2<f64>, hard| Region::path(None, a, RegionOption::S, hard, false, 0.0).unwrap();
+        let region = |a: Array2<f64>, hard| Region::path(a, None, Tracking::Static, hard, None).unwrap();
         let mut seq = Sequence::new(
             images.clone(),
             SequenceMeshConfig {
@@ -1001,6 +985,9 @@ mod tests {
             border: geopyv_dev::image::DEFAULT_BORDER,
             save: None,
             topology: Default::default(),
+            trigger: Default::default(),
+            guidance: Default::default(),
+            load_blur: true,
         };
         seq.solve(&cfg, Some(&())).unwrap();
 

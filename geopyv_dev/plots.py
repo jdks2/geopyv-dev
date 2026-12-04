@@ -1,4 +1,8 @@
+import functools
+import inspect
+import re
 import warnings
+
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -46,7 +50,7 @@ def _require_solved(obj):
         )
 
 
-def inspect_subset(subset, ax=None, show=True, block=True, save=False,
+def inspect_subset(subset, ax=None, show=True, block=True, save=None,
                     residual=False, colorbar=True, seams=False, **kwargs):
     """Visualise a solved ``Subset``.
 
@@ -59,24 +63,25 @@ def inspect_subset(subset, ax=None, show=True, block=True, save=False,
     quiet subset is the signature the "partial masking" follow-up work
     (`mds/...` -- see the plan) would cluster on.
 
-    A subset solved with ``solver_options={"masking": "adaptive"}`` shows its
+    A subset solved with ``subset_adaptivity=True`` shows its
     cut line(s) in red and the masked side in grey; ``seams=True`` adds each
     pass's scores against their alarm levels and the decision.
     """
-    coord = subset.coord
-    f_coords = np.asarray(subset.f_coords)
-    f = np.asarray(subset.f)
-    sssig = subset.sssig
-    sigma_intensity = subset.sigma_intensity
+    coord = subset.position
+    f_coords = np.asarray(subset._f_coords)
+    f = np.asarray(subset._f)
+    sssig = subset._sssig
+    sigma_intensity = subset.pixel_intensity_std
 
-    f_img_path = getattr(subset, 'f_img_path', None)
-    template_size = getattr(subset, 'template_size', None)
-    template_shape = getattr(subset, 'template_shape', None)
+    f_img_path = getattr(subset, 'reference_image_path', None)
+    local_mask = getattr(subset, 'local_mask', None)
+    template_size = local_mask.size if local_mask is not None else None
+    template_shape = local_mask.shape if local_mask is not None else None
     if template_size is None:
         template_size = int(np.ceil(np.sqrt(len(f) / np.pi)))
 
     if residual:
-        values = np.asarray(subset.residual_map())
+        values = np.asarray(subset._residual_map())
         xi = f_coords[:, 0]
         yi = f_coords[:, 1]
         x_min = int(np.floor(xi.min()))
@@ -103,8 +108,8 @@ def inspect_subset(subset, ax=None, show=True, block=True, save=False,
         im = ax.imshow(display, **imshow_kwargs)
         if colorbar:
             fig.colorbar(im, ax=ax, label="Residual (zn)")
-        eta_u = getattr(subset, 'eta_u', None)
-        eta_v = getattr(subset, 'eta_v', None)
+        eta_u = getattr(subset, '_eta_u', None)
+        eta_v = getattr(subset, '_eta_v', None)
         if eta_u is not None and eta_v is not None:
             label = f"η_u = {eta_u:.4f}; η_v = {eta_v:.4f}"
         else:
@@ -158,7 +163,7 @@ def inspect_subset(subset, ax=None, show=True, block=True, save=False,
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-    rec = getattr(subset, "seams", None)
+    rec = getattr(subset, "_seams", None)
     if seams and rec is None:
         _seams_of(subset)
     r = template_size
@@ -191,10 +196,9 @@ _SEAM_ACTIONS = {
 
 
 def _seams_of(obj):
-    seams = getattr(obj, "seams", None)
+    seams = getattr(obj, "_seams", None)
     if seams is None:
-        raise ValueError(f"{type(obj).__name__} was not solved with "
-                         "solver_options={'masking': 'adaptive'}")
+        raise ValueError(f"{type(obj).__name__} was not solved with subset_adaptivity=True")
     return seams
 
 
@@ -301,22 +305,25 @@ def _render_template_crop(ax, img_gs, coord, size, shape):
     ax.set_axis_off()
 
 
-def inspect_mesh(mesh, subset_idx=None, show_areas=False, ax=None,
-                 show=True, block=True, save=False, seams=None, sent=False, **kwargs):
+def inspect_mesh(mesh, subset_index=None, show_areas=False, ax=None,
+                 show=True, block=True, save=None, seams=None, sent=False, **kwargs):
     """Render the mesh over its reference image.
 
-    ``subset_idx`` : int, optional
-        Highlight one node. When the mesh records its subset template
-        (every solve from schema ``0x07`` on) the plot becomes a crop of
-        that node's subset template (like ``subset.inspect()``), with its cut
-        line(s) and masked side after an adaptive solve.
-    ``seams`` : {"actions", "scores"}, optional
-        After ``solver_options={"masking": "adaptive"}``. ``"actions"``: nodes
-        coloured by what was done (left, order 2, cut, cut + order 2, two
-        cuts), cut lines in red, moved nodes linked to where they started;
-        ``sent=True`` also rings the nodes the screen sent on. ``"scores"``:
-        edge score against bending score for every node sent on, with the
-        alarm and margin lines.
+    Parameters
+    ----------
+    subset_index : int, optional
+        Show one subset: a crop of the image under its local mask (like
+        ``subset.inspect()``), with its cut line(s) and masked side after an
+        adaptive solve.
+    show_areas : bool, optional
+        Shade a 10 px circle round every subset.
+    seams : {"actions", "scores"}, optional
+        After ``subset_adaptivity=True``. ``"actions"``: subsets coloured by
+        what was done (left, order 2, cut, cut + order 2, two cuts), cut lines
+        in red, moved subsets linked to where they started; ``sent=True`` also
+        rings the subsets the screen sent on. ``"scores"``: edge score against
+        bending score for every subset sent on, with the alarm and margin
+        lines.
     """
     if seams is not None:
         if seams == "actions":
@@ -324,11 +331,11 @@ def inspect_mesh(mesh, subset_idx=None, show_areas=False, ax=None,
         if seams == "scores":
             return _inspect_mesh_scores(mesh, ax, show, block, save, **kwargs)
         raise ValueError(f"seams must be 'actions' or 'scores', got {seams!r}")
-    nodes = np.asarray(mesh.nodes)
+    nodes = np.asarray(mesh.positions)
     elements = np.asarray(mesh.elements)
-    f_img_path = getattr(mesh, 'f_img_path', None)
-    tmpl_shape = getattr(mesh, 'template_shape', None)
-    tmpl_sizes = getattr(mesh, 'template_sizes', None)
+    f_img_path = getattr(mesh, 'reference_image_path', None)
+    tmpl_shape = getattr(mesh, 'local_mask', None)
+    tmpl_sizes = getattr(mesh, 'local_mask_sizes', None)
     if tmpl_sizes is not None:
         tmpl_sizes = np.asarray(tmpl_sizes)
 
@@ -338,16 +345,16 @@ def inspect_mesh(mesh, subset_idx=None, show_areas=False, ax=None,
     else:
         fig = ax.get_figure()
 
-    has_idx = subset_idx is not None and 0 <= subset_idx < len(nodes)
+    has_idx = subset_index is not None and 0 <= subset_index < len(nodes)
 
     # --- Per-subset template crop -----------------------------------------
     if has_idx and tmpl_shape is not None and tmpl_sizes is not None:
-        coord = nodes[subset_idx]
-        size = int(tmpl_sizes[subset_idx])
+        coord = nodes[subset_index]
+        size = int(tmpl_sizes[subset_index])
         img_gs = _load_img_gs(f_img_path)
-        caption = f"Subset {subset_idx}: {tmpl_shape} r={size}"
+        caption = f"Subset {subset_index}: {tmpl_shape} r={size}"
         _render_template_crop(ax, img_gs, coord, size, str(tmpl_shape))
-        rec = (getattr(mesh, "seams", None) or {}).get("records", [None] * len(nodes))[subset_idx]
+        rec = (getattr(mesh, "_seams", None) or {}).get("records", [None] * len(nodes))[subset_index]
         _draw_seam_overlay(ax, rec, coord, size)
         if rec is not None:
             caption += f"; action: {rec['action']}"
@@ -384,7 +391,7 @@ def inspect_mesh(mesh, subset_idx=None, show_areas=False, ax=None,
             ax.add_patch(MplCircle((nd[0], nd[1]), radius, alpha=0.2, color='blue'))
 
     if has_idx:
-        node = nodes[subset_idx]
+        node = nodes[subset_index]
         ax.scatter([node[0]], [node[1]], color='red', s=60, zorder=10)
 
     plt.tight_layout()
@@ -403,7 +410,7 @@ def _seam_action_per_node(sm):
 def _inspect_mesh_actions(mesh, sent, ax, show, block, save, **kwargs):
     _require_solved(mesh)
     sm = _seams_of(mesh)
-    nodes = np.asarray(mesh.nodes)
+    nodes = np.asarray(mesh.positions)
     plain = np.asarray(sm["plain_nodes"])
     elements = np.asarray(mesh.elements)
     act = _seam_action_per_node(sm)
@@ -412,7 +419,7 @@ def _inspect_mesh_actions(mesh, sent, ax, show, block, save, **kwargs):
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-    _imshow_or_blank(ax, getattr(mesh, "f_img_path", None), alpha=0.6)
+    _imshow_or_blank(ax, getattr(mesh, "reference_image_path", None), alpha=0.6)
     t = nodes[elements[:, :3]]
     ax.add_collection(LineCollection(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]),
                                      colors="k", linewidths=0.1, alpha=0.3))
@@ -425,7 +432,7 @@ def _inspect_mesh_actions(mesh, sent, ax, show, block, save, **kwargs):
         m = np.asarray(sm["sent"])
         ax.scatter(nodes[m, 0], nodes[m, 1], s=24, facecolors="none", edgecolors="k", lw=0.4,
                    label=f"sent on ({int(m.sum())})", zorder=5)
-    size = int(np.asarray(mesh.template_sizes)[0]) if getattr(mesh, "template_sizes", None) is not None else 10
+    size = int(np.asarray(mesh.local_mask_sizes)[0]) if getattr(mesh, "local_mask_sizes", None) is not None else 10
     segs = []
     for i, rec in enumerate(sm["records"]):
         if rec is not None:
@@ -489,17 +496,17 @@ def _inspect_mesh_scores(mesh, ax, show, block, save, **kwargs):
     return fig, ax
 
 
-def inspect_sequence(sequence, mesh_idx=None, subset_idx=None, ax=None, show=True, block=True, save=False, **kwargs):
-    if mesh_idx is None:
-        raise ValueError("mesh_idx is required")
-    mesh = sequence.mesh_solution_at(mesh_idx)
-    return inspect_mesh(mesh, subset_idx=subset_idx, ax=ax, show=show, block=block, save=save, **kwargs)
+def inspect_sequence(sequence, mesh_index, subset_index=None, show_areas=False, ax=None, show=True, block=True,
+                     save=None, seams=None, sent=False, **kwargs):
+    """``inspect_mesh`` of pair ``mesh_index`` (``sequence.mesh_at(mesh_index)``)."""
+    return inspect_mesh(sequence.mesh_at(mesh_index), subset_index=subset_index, show_areas=show_areas, ax=ax,
+                        show=show, block=block, save=save, seams=seams, sent=sent, **kwargs)
 
 
-def inspect_particle(particle, ax=None, show=True, block=True, save=False, **kwargs):
-    coords = np.asarray(particle.coordinates)
-    initial = coords[0]
-    img_path = getattr(particle, 'image_0_path', None)
+def inspect_particle(particle, ax=None, show=True, block=True, save=None, **kwargs):
+    """The particle's starting position over the first image."""
+    initial = np.asarray(particle.initial_position)
+    img_path = getattr(particle, '_first_image_path', None)
 
     owned = ax is None
     if ax is None:
@@ -513,9 +520,11 @@ def inspect_particle(particle, ax=None, show=True, block=True, save=False, **kwa
     return fig, ax
 
 
-def inspect_field(field, particle_idx=None, ax=None, show=True, block=True, save=False, **kwargs):
-    coords = np.asarray(field.coordinates)
-    img_path = getattr(field, 'image_0_path', None)
+def inspect_field(field, particle_index=None, ax=None, show=True, block=True, save=None, **kwargs):
+    """The particles' starting positions over the first image;
+    ``particle_index`` highlights one."""
+    coords = np.asarray(field.initial_positions)
+    img_path = getattr(field, '_first_image_path', None)
 
     owned = ax is None
     if ax is None:
@@ -524,22 +533,22 @@ def inspect_field(field, particle_idx=None, ax=None, show=True, block=True, save
         fig = ax.get_figure()
     _imshow_or_blank(ax, img_path)
     ax.scatter(coords[:, 0], coords[:, 1], **kwargs)
-    if particle_idx is not None:
-        ax.scatter([coords[particle_idx, 0]], [coords[particle_idx, 1]],
+    if particle_index is not None:
+        ax.scatter([coords[particle_index, 0]], [coords[particle_index, 1]],
                    color='red', s=100, zorder=10)
     plt.tight_layout()
     _show_save_close(fig, show, block, save, owned=owned)
     return fig, ax
 
 
-def convergence_subset(subset, axes=None, show=True, block=True, save=False, **kwargs):
+def convergence_subset(subset, axes=None, show=True, block=True, save=None, **kwargs):
+    """``update_norm`` and ``c_zncc`` per iteration of a solved subset, with the
+    solve's ``max_update_norm`` and ``min_c_zncc`` as dashed lines."""
     _require_solved(subset)
     history = subset.history
-    max_norm = 1e-3
-
-    iters = [h[0] for h in history]
-    norms = [h[1] for h in history]
-    znccs = [h[2] for h in history]
+    norms = np.asarray(history["update_norm"])
+    znccs = np.asarray(history["c_zncc"])
+    iters = np.arange(1, len(norms) + 1)
 
     owned = axes is None
     if axes is None:
@@ -548,10 +557,10 @@ def convergence_subset(subset, axes=None, show=True, block=True, save=False, **k
         fig = axes[0].get_figure()
     ax = axes
     ax[0].semilogy(iters, norms, marker="o", **kwargs)
-    ax[0].semilogy([min(iters), max(iters)], [max_norm, max_norm], "--r")
+    ax[0].semilogy([min(iters), max(iters)], [subset.max_update_norm] * 2, "--r")
     ax[0].set_ylabel(r"$\Delta$ Norm (-)")
     ax[1].plot(iters, znccs, marker="o", **kwargs)
-    ax[1].plot([min(iters), max(iters)], [0.75, 0.75], "--r")
+    ax[1].plot([min(iters), max(iters)], [subset.min_c_zncc] * 2, "--r")
     ax[1].set_ylabel(r"$C_{ZNCC}$ (-)")
     ax[1].set_xlabel("Iteration (-)")
     plt.tight_layout()
@@ -559,171 +568,177 @@ def convergence_subset(subset, axes=None, show=True, block=True, save=False, **k
     return fig, np.array(axes)
 
 
-def convergence_mesh(mesh, quantity, ax=None, show=True, block=True, save=False, **kwargs):
-    _require_solved(mesh)
-    valid = {"C_ZNCC", "iterations", "norm"}
-    if quantity not in valid:
-        raise ValueError(f"quantity must be one of {sorted(valid)!r}, got {quantity!r}")
+# Per-subset quality quantities: getter name -> (axis label, the solve setting
+# drawn as a threshold line, or None).
+_QUALITY = {
+    "c_zncc": (r"$C_{ZNCC}$ (-)", "min_c_zncc"),
+    "iterations": ("Iterations (-)", None),
+    "update_norms": (r"Update norm, $\|\Delta p\|$ (-)", "max_update_norm"),
+}
 
-    if quantity == "C_ZNCC":
-        data = np.asarray(mesh.c_zncc)
-        xlabel = r"$C_{ZNCC}$ (-)"
-    elif quantity == "iterations":
-        data = np.asarray(mesh.iterations, dtype=float)
-        xlabel = "Iterations (-)"
-    else:
-        data = np.asarray(mesh.norms)
-        xlabel = r"$\Delta$ Norm (-)"
 
+def _quality_values(mesh, quantity):
+    if quantity not in _QUALITY:
+        raise ValueError(f"quantity must be one of {list(_QUALITY)!r}, got {quantity!r}")
+    return np.asarray(getattr(mesh, quantity), dtype=float)
+
+
+def _quality_histogram(data, quantity, threshold, ax, show, block, save, **kwargs):
     owned = ax is None
     if ax is None:
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
     ax.hist(data, **kwargs)
-    ax.set_xlabel(xlabel)
+    label, setting = _QUALITY[quantity]
+    if threshold is not None:
+        ax.axvline(threshold, color="r", linestyle="--", label=f"{setting} = {threshold:g}")
+        ax.legend()
+    ax.set_xlabel(label)
     ax.set_ylabel("Count (-)")
     plt.tight_layout()
     _show_save_close(fig, show, block, save, owned=owned)
     return fig, ax
 
 
+def convergence_mesh(mesh, quantity="c_zncc", ax=None, show=True, block=True, save=None, **kwargs):
+    """Histogram of a per-subset quality quantity over the mesh: ``"c_zncc"``,
+    ``"iterations"`` or ``"update_norms"``, with the solve's ``min_c_zncc`` or
+    ``max_update_norm`` as a dashed line."""
+    _require_solved(mesh)
+    data = _quality_values(mesh, quantity)
+    setting = _QUALITY[quantity][1]
+    threshold = getattr(mesh, setting) if setting else None
+    return _quality_histogram(data, quantity, threshold, ax, show, block, save, **kwargs)
+
+
 _NO_TIME_MSG = (
-    "rate=True needs image times, and this solution has none: pass time= (a time "
+    "rates need image times, and this solution has none: pass time= (a time "
     "increment, or one time per image) to the Sequence/Mesh, or use image file names "
     "that carry a timestamp, then re-solve"
 )
 
 
-def contour_sequence(sequence, mesh_idx, quantity, mode="leapfrog", rate=False, **kwargs):
-    """Contour pair ``mesh_idx``. For ``u``/``v``/``R``, ``mode`` sets what the
-    displacement is measured from: ``"leapfrog"`` (default) the pair's reference
-    image, ``"sequential"`` the previous target image. ``rate=True`` divides by
-    the matching time step (velocity, px/s)."""
+def contour_sequence(sequence, quantity, mesh_index, rate=False, ax=None, show=True, block=True, save=None,
+                     mesh_overlay=False, calibration=None, **kwargs):
+    """Contour pair ``mesh_index``. ``u``, ``v`` and ``displacement_magnitude``
+    are the step into the pair's target image from the previous image
+    (``sequence.mesh_at(mesh_index).contour`` shows the pair's own
+    displacement, from its reference image); ``rate=True`` divides by that
+    step's time (velocity, px/s). Other quantities as ``contour_mesh``."""
     _require_solved(sequence)
-    if mesh_idx is None:
-        raise ValueError("mesh_idx is required")
-    if mode not in ("leapfrog", "sequential"):
-        raise ValueError(f"mode must be 'leapfrog' or 'sequential', got {mode!r}")
-    mesh = sequence.mesh_solution_at(mesh_idx)
-    if quantity in ("u", "v", "R"):
-        displacements, dt = sequence.increment_displacements(mesh_idx, mode)
-        return _contour_mesh(mesh, quantity, np.asarray(displacements), dt, rate, **kwargs)
-    return contour_mesh(mesh, quantity, rate=rate, **kwargs)
-
-
-def convergence_sequence(sequence, mesh_idx=None, subset_idx=None, quantity="C_ZNCC",
-                          ax=None, show=True, block=True, save=False, **kwargs):
-    _require_solved(sequence)
-    if mesh_idx is not None:
-        mesh = sequence.mesh_solution_at(mesh_idx)
-        return convergence_mesh(mesh, quantity, ax=ax, show=show, block=block, save=save, **kwargs)
+    mesh = sequence.mesh_at(mesh_index)
+    if quantity in _DISPLACEMENT_QUANTITIES:
+        displacements, dt = sequence._increment_displacements(mesh_index)
     else:
-        all_data = np.concatenate([np.asarray(arr) for arr in sequence.all_c_zncc()])
-        owned = ax is None
-        if ax is None:
-            fig, ax = plt.subplots()
-        else:
-            fig = ax.get_figure()
-        ax.hist(all_data, **kwargs)
-        ax.set_xlabel(r"$C_{ZNCC}$ (-)")
-        ax.set_ylabel("Count (-)")
-        plt.tight_layout()
-        _show_save_close(fig, show, block, save, owned=owned)
-        return fig, ax
+        displacements, dt = None, None
+    return _contour_mesh(mesh, quantity, None if displacements is None else np.asarray(displacements), dt, rate,
+                         ax=ax, show=show, block=block, save=save, mesh_overlay=mesh_overlay,
+                         calibration=calibration, **kwargs)
+
+
+def convergence_sequence(sequence, mesh_index=None, quantity="c_zncc",
+                         ax=None, show=True, block=True, save=None, **kwargs):
+    """``convergence_mesh`` of pair ``mesh_index``, or (``None``) of every
+    pair pooled, with the threshold line when every pair used the same
+    setting."""
+    _require_solved(sequence)
+    if mesh_index is not None:
+        return convergence_mesh(sequence.mesh_at(mesh_index), quantity, ax=ax, show=show, block=block,
+                                save=save, **kwargs)
+    meshes = [sequence.mesh_at(i) for i in range(sequence.n_pairs)]
+    data = np.concatenate([_quality_values(m, quantity) for m in meshes])
+    setting = _QUALITY[quantity][1]
+    values = {getattr(m, setting) for m in meshes} if setting else set()
+    threshold = values.pop() if len(values) == 1 else None
+    return _quality_histogram(data, quantity, threshold, ax, show, block, save, **kwargs)
 
 
 # Adaptive-masking quantities for ``Mesh.contour``.
-_SEAM_QUANTITIES = ("noise", "still_mismatch", "correction")
+_SEAM_QUANTITIES = ("_noise", "_still_mismatch", "_correction")
+_DISPLACEMENT_QUANTITIES = ("u", "v", "displacement_magnitude")
 
 
 def _seam_quantity(mesh, quantity):
     sm = _seams_of(mesh)
-    if quantity == "noise":
+    if quantity == "_noise":
         return np.asarray(sm["noise_scale"])
-    if quantity == "still_mismatch":
+    if quantity == "_still_mismatch":
         if sm["still_mismatch"] is None:
-            raise ValueError("still_mismatch needs a still pair (Mesh(..., noise=...) or a "
+            raise ValueError("still_mismatch needs a still pair (Mesh(..., still_pair=...) or a "
                              f"Sequence); this mesh used {sm['noise_source']}")
         return np.asarray(sm["still_mismatch"])
     d = np.asarray(mesh.displacements) - np.asarray(sm["plain_p"])[:, :2]
     return np.hypot(d[:, 0], d[:, 1])
 
 
-def contour_mesh(mesh, quantity, rate=False, **kwargs):
-    """Contour a solved mesh. ``rate=True`` plots ``u``/``v``/``R`` as
-    velocities: displacement / (``g_time - f_time``), in px/s."""
+def contour_mesh(mesh, quantity, rate=False, ax=None, show=True, block=True, save=None,
+                 mesh_overlay=False, calibration=None, **kwargs):
+    """Contour a per-subset quantity of a solved mesh: ``"c_zncc"``,
+    ``"iterations"``, ``"update_norms"`` (the getter names), ``"u"``, ``"v"``
+    or ``"displacement_magnitude"``. ``rate=True`` plots the displacements
+    as velocities: displacement / (``g_time - f_time``), in px/s.
+    ``calibration=`` (a ``CameraModel`` or solved ``Calibration``) converts
+    the displacements to its units; ``mesh_overlay=True`` draws the elements."""
     _require_solved(mesh)
-    displacements = np.asarray(mesh.displacements) if quantity in ("u", "v", "R") else None
-    return _contour_mesh(mesh, quantity, displacements, mesh.dt, rate, **kwargs)
+    displacements = np.asarray(mesh.displacements) if quantity in _DISPLACEMENT_QUANTITIES else None
+    dt = None if mesh.time is None else mesh.time[1] - mesh.time[0]
+    return _contour_mesh(mesh, quantity, displacements, dt, rate, ax=ax, show=show, block=block, save=save,
+                         mesh_overlay=mesh_overlay, calibration=calibration, **kwargs)
 
 
 def _contour_mesh(mesh, quantity, displacements, dt, rate, ax=None, show=True, block=True,
-                  save=False, mesh_overlay=False, calibration=None, **kwargs):
+                  save=None, mesh_overlay=False, calibration=None, **kwargs):
     _require_solved(mesh)
-    valid = {"C_ZNCC", "iterations", "norm", "u", "v", "R", *_SEAM_QUANTITIES}
-    if quantity not in valid:
-        raise ValueError(f"quantity must be one of {sorted(valid)!r}, got {quantity!r}")
-    if calibration is not None and quantity not in {"u", "v", "R"}:
+    if quantity not in (*_QUALITY, *_DISPLACEMENT_QUANTITIES, *_SEAM_QUANTITIES):
+        raise ValueError(f"quantity must be one of {[*_QUALITY, *_DISPLACEMENT_QUANTITIES]!r}, got {quantity!r}")
+    if calibration is not None and quantity not in _DISPLACEMENT_QUANTITIES:
         raise ValueError(
-            f"calibration only applies to quantity in ['R', 'u', 'v'], not {quantity!r}"
+            f"calibration only applies to quantity in {list(_DISPLACEMENT_QUANTITIES)!r}, not {quantity!r}"
         )
-    if rate and quantity not in {"u", "v", "R"}:
-        raise ValueError(f"rate only applies to quantity in ['R', 'u', 'v'], not {quantity!r}")
+    if rate and quantity not in _DISPLACEMENT_QUANTITIES:
+        raise ValueError(f"rate only applies to quantity in {list(_DISPLACEMENT_QUANTITIES)!r}, not {quantity!r}")
     if rate and dt is None:
         raise ValueError(_NO_TIME_MSG)
 
-    nodes = np.asarray(mesh.nodes)
+    nodes = np.asarray(mesh.positions)
     elements = np.asarray(mesh.elements)
     if calibration is not None:
+        calibration = getattr(calibration, "camera_model", calibration)
         # Node positions stay in pixel space (the background image and mesh layout are
         # never re-projected — lens distortion means "calibrated positions" would be a
         # nonlinear warp, not just a scale, and would no longer align with the image).
-        # Only the displacement values plotted for u/v/R are converted, per node.
-        displacements = calibration.i2o(nodes + displacements) - calibration.i2o(nodes)
+        # Only the displacement values plotted are converted, per node.
+        displacements = (calibration.image_to_object(nodes + displacements)
+                         - calibration.image_to_object(nodes))
 
-    unit = "calibrated" if calibration is not None else "px"
+    unit = calibration.units if calibration is not None else "px"
     if rate:
-        unit += "/s"
         displacements = displacements / dt if dt != 0 else np.full_like(displacements, np.nan)
-    labels = {
-        "C_ZNCC": r"$C_{ZNCC}$ (-)",
-        "iterations": "Iterations (-)",
-        "norm": r"$\Delta$ Norm (-)",
-        "u": f"u ({unit})",
-        "v": f"v ({unit})",
-        "R": f"R ({unit})",
-        "noise": "Mismatch noise (px)",
-        "still_mismatch": "Frame 0\u20131 mismatch (px)",
-        "correction": "Change from the plain solve (px)",
-    }
-    if quantity == "C_ZNCC":
-        values = np.asarray(mesh.c_zncc)
-    elif quantity == "iterations":
-        values = np.asarray(mesh.iterations, dtype=float)
-    elif quantity == "norm":
-        values = np.asarray(mesh.norms)
-    elif quantity == "u":
-        values = displacements[:, 0]
-    elif quantity == "v":
-        values = displacements[:, 1]
-    elif quantity == "R":
-        values = np.sqrt(displacements[:, 0]**2 + displacements[:, 1]**2)
+    if quantity in _QUALITY:
+        values = _quality_values(mesh, quantity)
+        label = _QUALITY[quantity][0]
+    elif quantity in _DISPLACEMENT_QUANTITIES:
+        values = {"u": displacements[:, 0], "v": displacements[:, 1],
+                  "displacement_magnitude": np.hypot(displacements[:, 0], displacements[:, 1])}[quantity]
+        label = _quantity_label(quantity + ("_rate" if rate else ""), unit)
     else:
         values = _seam_quantity(mesh, quantity)
+        label = {"_noise": "Mismatch noise (px)", "_still_mismatch": "Frame 0\u20131 mismatch (px)",
+                 "_correction": "Change from the plain solve (px)"}[quantity]
 
     owned = ax is None
     if ax is None:
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-    f_img_path = getattr(mesh, 'f_img_path', None)
+    f_img_path = getattr(mesh, 'reference_image_path', None)
     _imshow_or_blank(ax, f_img_path)
 
     tri_obj = tri.Triangulation(nodes[:, 0], nodes[:, 1], elements[:, :3])
     cf = ax.tricontourf(tri_obj, values, **kwargs)
     cbar = fig.colorbar(cf, ax=ax)
-    cbar.set_label(labels[quantity])
+    cbar.set_label(label)
 
     if mesh_overlay:
         ax.triplot(tri_obj, color="k", alpha=0.25, linewidth=0.5)
@@ -733,117 +748,118 @@ def _contour_mesh(mesh, quantity, displacements, dt, rate, ax=None, show=True, b
     return fig, ax
 
 
-_WARP_LABELS_HISTORY = [
-    r"$u$ ($px$)",
-    r"$v$ ($px$)",
-    r"$du/dx$ ($-$)",
-    r"$dv/dx$ ($-$)",
-    r"$du/dy$ ($-$)",
-    r"$dv/dy$ ($-$)",
-    r"$d^2u/dx^2$ ($-$)",
-    r"$d^2v/dx^2$ ($-$)",
-    r"$d^2u/dxdy$ ($-$)",
-    r"$d^2v/dxdy$ ($-$)",
-    r"$d^2u/dy^2$ ($-$)",
-    r"$d^2v/dy^2$ ($-$)",
-]
-
-_STRAIN_LABELS_HISTORY = [
-    r"$\epsilon_{xx}$ ($-$)",
-    r"$\epsilon_{yy}$ ($-$)",
-    r"$\epsilon_{zz}$ ($-$)",
-    r"$\epsilon_{yz}$ ($-$)",
-    r"$\epsilon_{xz}$ ($-$)",
-    r"$\epsilon_{xy}$ ($-$)",
-]
+# Plot quantities: a base name, optionally "_accumulated" and/or "_rate".
+_QUANTITY_LABELS = {
+    "u": (r"$u$", "displacement"),
+    "v": (r"$v$", "displacement"),
+    "displacement_magnitude": (r"$|u|$", "displacement"),
+    "eps_xx": (r"$\epsilon_{xx}$", "strain"),
+    "eps_yy": (r"$\epsilon_{yy}$", "strain"),
+    "eps_xy": (r"$\epsilon_{xy}$", "strain"),
+    "eps_vol": (r"$\epsilon_{vol}$", "strain"),
+    "eps_1": (r"$\epsilon_{1}$", "strain"),
+    "eps_2": (r"$\epsilon_{2}$", "strain"),
+    "gamma_max": (r"$\gamma_{max}$", "strain"),
+    "theta_principal": (r"$\theta_{p}$", "angle"),
+    "rotation": (r"$\omega$", "rotation"),
+    "gamma_max_gradient": (r"$|\nabla\gamma_{max}|$", "gradient"),
+}
 
 
-def _time_axis(particle, n):
-    """``(x, xlabel)``: the particle's image times when stored, else image number."""
-    t = getattr(particle, "time", None)
+def _split_quantity(quantity):
+    """``(base, accumulated, rate)`` of a plot quantity name."""
+    rest, rate = (quantity[:-5], True) if quantity.endswith("_rate") else (quantity, False)
+    rest, accumulated = (rest[:-12], True) if rest.endswith("_accumulated") else (rest, False)
+    if rest not in _QUANTITY_LABELS:
+        raise ValueError(f"quantity must be one of {sorted(_QUANTITY_LABELS)!r}, optionally "
+                         f"followed by '_accumulated' and/or '_rate', got {quantity!r}")
+    return rest, accumulated, rate
+
+
+def _length_unit(obj):
+    """Length unit of a Particle's or Field's results: its camera model's
+    units when solved with one, else px."""
+    camera_model = getattr(obj, "calibration", None)
+    return "px" if camera_model is None else camera_model.units
+
+
+def _quantity_label(quantity, length="px"):
+    """Axis/colour-bar label of a plot quantity, with its unit (``length``:
+    the unit of positions and displacements)."""
+    base, accumulated, rate = _split_quantity(quantity)
+    symbol, kind = _QUANTITY_LABELS[base]
+    unit = {"displacement": length, "strain": "-", "angle": "rad", "rotation": "deg",
+            "gradient": f"/{length}"}[kind]
+    if rate:
+        unit = "/s" if unit == "-" else f"{unit}/s"
+    prefix = "accumulated " if accumulated else ""
+    if base == "theta_principal" and rate:
+        return r"$\theta_{p}$ of the strain rate ($rad$)"
+    return f"{prefix}{symbol} (${unit}$)"
+
+
+def _check_rate_time(obj, quantities):
+    if any(q.endswith("_rate") for q in quantities) and getattr(obj, "time", None) is None:
+        raise ValueError(_NO_TIME_MSG)
+
+
+def _time_axis(obj, n):
+    """``(x, xlabel)``: the image times when stored, else image number."""
+    t = getattr(obj, "time", None)
     if t is not None:
         return np.asarray(t)[:n], r"Time, $t$ ($s$)"
     return np.arange(n, dtype=float), r"Image Number, $i$ ($-$)"
 
 
-def _rate_label(label, displacement):
-    """``label`` with its unit replaced by a per-second one: ``px/s`` for a
-    displacement, ``/s`` otherwise."""
-    name = label.split(" (")[0]
-    return f"{name} ($px/s$)" if displacement else f"{name} ($/s$)"
+def _image_range(image_range, n_images):
+    """``image_range`` ``(start, stop)`` (half-open; negative counts from the
+    end) as concrete indices, or ``None`` for every image."""
+    if image_range is None:
+        return None
+    start, stop = image_range
+    start, stop, step = slice(start, stop).indices(n_images)
+    return (start, stop)
 
 
-def _check_mode(mode, allowed=("leapfrog", "sequential")):
-    if mode not in allowed:
-        raise ValueError(f"mode must be one of {list(allowed)!r}, got {mode!r}")
-
-
-def history_particle(particle, quantity="warps", components=None, rate=False, mode="leapfrog",
+def history_particle(particle, quantity, image_range=None, measure="true",
                      ax=None, show=True, block=True, save=None,
                      xlim=None, ylim=None, **kwargs):
-    """Plot a particle's series against time (image number if it has no
-    stored times). ``rate=True`` plots the rate over each increment instead,
-    measured from that row's reference image (``mode="leapfrog"``, default)
-    or from the previous image (``mode="sequential"``, drawn as steps)."""
+    """Plot one or more quantities of a particle against time (image number
+    without stored times).
+
+    ``quantity``: a name or a list of names (see ``Field.contour``). Without
+    ``_rate``, each image of ``image_range`` (default: all) shows the change
+    since the range's first image (``_accumulated``: the sum of the step
+    sizes). With ``_rate``, each step from the previous image, per second,
+    drawn as steps. Strains are in ``measure`` (``"true"``, ``"small"``,
+    ``"green_lagrange"``, ``"hencky"``)."""
     _require_solved(particle)
-    valid = {"warps", "strains", "vol_strains"}
-    if quantity not in valid:
-        raise ValueError(f"quantity must be one of {sorted(valid)!r}, got {quantity!r}")
-    _check_mode(mode)
-    if rate and getattr(particle, "time", None) is None:
-        raise ValueError(_NO_TIME_MSG)
+    quantities = [quantity] if isinstance(quantity, str) else list(quantity)
+    for q in quantities:
+        _split_quantity(q)
+    _check_rate_time(particle, quantities)
+    rng = _image_range(image_range, particle.n_images)
 
     owned = ax is None
     if ax is None:
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-
-    n = np.asarray(particle.coordinates).shape[0]
-    x, xlabel = _time_axis(particle, n)
-
-    def line(series_quantity, component, label, displacement=False):
-        if not rate:
-            if series_quantity == "warps":
-                y = np.asarray(particle.warps)[:, component]
-            elif series_quantity == "strains":
-                y = np.asarray(particle.strains)[:, component]
-            else:
-                y = np.asarray(particle.vol_strains)
-            ax.plot(x[:len(y)], y, label=label, **kwargs)
-            return
-        y = np.asarray(particle.series_increments(series_quantity, component, mode, True))
-        label = _rate_label(label, displacement)
-        if mode == "sequential":
-            ax.stairs(y, x[:len(y) + 1], label=label, baseline=None, **kwargs)
+    x, xlabel = _time_axis(particle, particle.n_images)
+    length = _length_unit(particle)
+    for q in quantities:
+        rows, y = particle._history_values(q, rng, measure)
+        rows, y = np.asarray(rows), np.asarray(y)
+        label = _quantity_label(q, length)
+        if q.endswith("_rate"):
+            if len(rows):
+                ax.stairs(y, x[rows[0] - 1:rows[-1] + 1], label=label, baseline=None, **kwargs)
         else:
-            ax.plot(x[1:len(y) + 1], y, marker=".", label=label, **kwargs)
-
-    if quantity == "warps":
-        data = np.asarray(particle.warps)
-        if components is None:
-            components = range(data.shape[1])
-        for c in components:
-            label = _WARP_LABELS_HISTORY[c] if c < len(_WARP_LABELS_HISTORY) else str(c)
-            line("warps", c, label, displacement=c < 2)
-        ax.set_ylabel("Rate" if rate else "Value")
+            ax.plot(x[rows], y, label=label, **kwargs)
+    ax.set_ylabel(_quantity_label(quantities[0], length) if len(quantities) == 1 else "Value")
+    if len(quantities) > 1:
         ax.legend()
-
-    elif quantity == "strains":
-        for c in (0, 1, 5):
-            line("strains", c, _STRAIN_LABELS_HISTORY[c])
-        line("vol_strains", 0, r"$\epsilon_{vol}$ ($-$)")
-        ax.set_ylabel(r"Strain rate, $\dot{\epsilon}$ ($/s$)" if rate else r"Strain, $\epsilon$")
-        ax.legend()
-
-    elif quantity == "vol_strains":
-        line("vol_strains", 0, r"$\epsilon_{vol}$ ($-$)")
-        ax.set_ylabel(r"Volumetric strain rate, $\dot{\epsilon}_{vol}$ ($/s$)" if rate
-                      else r"Volumetric strain, $\epsilon_{vol}$ ($-$)")
-
     ax.set_xlabel(xlabel)
-    ax.set_xscale("linear")
-    ax.set_yscale("linear")
     if xlim is not None:
         ax.set_xlim(xlim)
     if ylim is not None:
@@ -853,68 +869,29 @@ def history_particle(particle, quantity="warps", components=None, rate=False, mo
     return fig, ax
 
 
-def history_field(field, particle_index, quantity="warps", components=None,
-                  ax=None, show=True, block=True, save=None,
-                  xlim=None, ylim=None, **kwargs):
-    """``history_particle`` for particle ``particle_index`` of a field --
-    ``rate=`` and ``mode=`` are passed through."""
+def history_field(field, quantity, particle_index, image_range=None, measure="true",
+                  ax=None, show=True, block=True, save=None, xlim=None, ylim=None, **kwargs):
+    """``history_particle`` for particle ``particle_index`` of a field."""
     _require_solved(field)
-    particle = field.particles[particle_index]
-    return history_particle(particle, quantity, components=components,
-                            ax=ax, show=show, block=block, save=save,
-                            xlim=xlim, ylim=ylim, **kwargs)
+    return history_particle(field.particle_at(particle_index), quantity, image_range=image_range, measure=measure,
+                            ax=ax, show=show, block=block, save=save, xlim=xlim, ylim=ylim, **kwargs)
 
 
-def _trace_values(particle, quantity, component, mode, rate):
-    """One colour value per path segment (row ``k - 1`` -> ``k``): the change
-    of the series since the segment's reference image (``"leapfrog"``) or the
-    previous image (``"sequential"``), per second if ``rate``; or the time
-    (image number without times) the segment ends at (``"time"``)."""
-    if mode == "time":
-        n = np.asarray(particle.coordinates).shape[0]
-        return _time_axis(particle, n)[0][1:]
-    return np.asarray(particle.series_increments(quantity, component, mode, rate))
+def _segments(positions, rng):
+    """Path segments ``(n, 2, 2)`` of one particle's positions ``(n_images, 2)``."""
+    if rng is not None:
+        positions = positions[rng[0]:rng[1]]
+    pts = positions.reshape(-1, 1, 2)
+    return np.concatenate([pts[:-1], pts[1:]], axis=1)
 
 
-def _trace_label(particle, quantity, component, mode, rate):
-    if mode == "time":
-        return _time_axis(particle, 1)[1]
-    if quantity == "warps":
-        label = _WARP_LABELS_HISTORY[component] if component < len(_WARP_LABELS_HISTORY) else str(component)
-    elif quantity == "strains":
-        label = _STRAIN_LABELS_HISTORY[component] if component < len(_STRAIN_LABELS_HISTORY) else str(component)
-    else:
-        label = r"$\epsilon_{vol}$ ($-$)"
-    return _rate_label(label, quantity == "warps" and component < 2) if rate else label
+def _segment_times(obj, rng, n_images):
+    x, _ = _time_axis(obj, n_images)
+    start, stop = rng if rng is not None else (0, n_images)
+    return x[start + 1:stop]
 
 
-def _check_trace_args(particle, quantity, mode, rate):
-    valid = {"warps", "strains", "vol_strains"}
-    if quantity not in valid:
-        raise ValueError(f"quantity must be one of {sorted(valid)!r}, got {quantity!r}")
-    _check_mode(mode, ("leapfrog", "sequential", "time"))
-    if rate and mode == "time":
-        raise ValueError("rate=True needs mode='leapfrog' or 'sequential', not 'time'")
-    if rate and getattr(particle, "time", None) is None:
-        raise ValueError(_NO_TIME_MSG)
-
-
-def trace_particle(particle, quantity="warps", component=0, mode="leapfrog", rate=False,
-                   imshow=True, ax=None, show=True, block=True, save=None,
-                   xlim=None, ylim=None, **kwargs):
-    """Draw the particle's path, each segment coloured per ``mode``: the
-    change since its reference image (``"leapfrog"``, default), since the
-    previous image (``"sequential"``), or the time it ends at (``"time"``).
-    ``rate=True`` divides the leapfrog/sequential change by its time step."""
-    _require_solved(particle)
-    _check_trace_args(particle, quantity, mode, rate)
-
-    coords = np.asarray(particle.coordinates)
-    values = _trace_values(particle, quantity, component, mode, rate)
-    label = _trace_label(particle, quantity, component, mode, rate)
-
-    points = coords.reshape(-1, 1, 2)
-    segments = np.concatenate([points[:-1], points[1:]], axis=1)
+def _draw_trace(obj, segments, values, label, imshow, ax, show, block, save, xlim, ylim, **kwargs):
     norm = plt.Normalize(np.nanmin(values), np.nanmax(values))
     lc = LineCollection(segments, cmap="viridis", norm=norm, **kwargs)
     lc.set_array(values)
@@ -924,180 +901,106 @@ def trace_particle(particle, quantity="warps", component=0, mode="leapfrog", rat
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-
     if imshow:
-        img_path = getattr(particle, 'image_0_path', None)
-        _imshow_or_blank(ax, img_path)
+        _imshow_or_blank(ax, getattr(obj, "_first_image_path", None))
     else:
         ax.set_aspect("equal", "box")
-        ax.autoscale()
-
     ax.add_collection(lc)
     if not imshow:
         ax.autoscale_view()
     fig.colorbar(lc, ax=ax, label=label)
-
     if xlim is not None:
         ax.set_xlim(xlim)
     if ylim is not None:
         ax.set_ylim(ylim)
-
     plt.tight_layout()
     _show_save_close(fig, show, block, save, owned=owned)
     return fig, ax
 
 
-def trace_field(field, quantity="warps", component=0, mode="leapfrog", rate=False,
+def trace_particle(particle, quantity, image_range=None, measure="true",
+                   imshow=True, ax=None, show=True, block=True, save=None,
+                   xlim=None, ylim=None, **kwargs):
+    """Draw the particle's path through ``image_range`` (default: all images),
+    each segment coloured by ``quantity`` over that step (from the previous
+    image; see ``history_particle``), or by the time it ends at
+    (``quantity="time"``)."""
+    _require_solved(particle)
+    n = particle.n_images
+    rng = _image_range(image_range, n)
+    segments = _segments(np.asarray(particle._coordinates()), rng)
+    if quantity == "time":
+        values = _segment_times(particle, rng, n)
+        label = _time_axis(particle, 1)[1]
+    else:
+        _split_quantity(quantity)
+        _check_rate_time(particle, [quantity])
+        values = np.asarray(particle._step_values(quantity, rng, measure))
+        label = _quantity_label(quantity, _length_unit(particle))
+    return _draw_trace(particle, segments, values, label, imshow, ax, show, block, save, xlim, ylim, **kwargs)
+
+
+def trace_field(field, quantity, image_range=None, measure="true",
                 imshow=True, ax=None, show=True, block=True, save=None,
                 xlim=None, ylim=None, **kwargs):
     """Every particle's path, coloured as in ``trace_particle``."""
     _require_solved(field)
-    particles = field.particles
-    if not particles:
+    if field.n_particles == 0:
         raise ValueError("field has no particles")
-    _check_trace_args(particles[0], quantity, mode, rate)
-
-    all_segments = []
-    all_values = []
-    for p in particles:
-        coords = np.asarray(p.coordinates)
-        pts = coords.reshape(-1, 1, 2)
-        all_segments.append(np.concatenate([pts[:-1], pts[1:]], axis=1))
-        all_values.append(_trace_values(p, quantity, component, mode, rate))
-
-    all_segments = np.concatenate(all_segments, axis=0)
-    all_values = np.concatenate(all_values)
-    label = _trace_label(particles[0], quantity, component, mode, rate)
-
-    norm = plt.Normalize(np.nanmin(all_values), np.nanmax(all_values))
-    lc = LineCollection(all_segments, cmap="viridis", norm=norm, **kwargs)
-    lc.set_array(all_values)
-
-    owned = ax is None
-    if ax is None:
-        fig, ax = plt.subplots()
+    n = field.n_images
+    rng = _image_range(image_range, n)
+    positions = np.asarray(field._positions())
+    segments = np.concatenate([_segments(p, rng) for p in positions], axis=0)
+    if quantity == "time":
+        values = np.tile(_segment_times(field, rng, n), field.n_particles)
+        label = _time_axis(field, 1)[1]
     else:
-        fig = ax.get_figure()
-
-    if imshow:
-        img_path = getattr(field, 'image_0_path', None)
-        _imshow_or_blank(ax, img_path)
-    else:
-        ax.set_aspect("equal", "box")
-
-    ax.add_collection(lc)
-    if not imshow:
-        ax.autoscale_view()
-    fig.colorbar(lc, ax=ax, label=label)
-
-    if xlim is not None:
-        ax.set_xlim(xlim)
-    if ylim is not None:
-        ax.set_ylim(ylim)
-
-    plt.tight_layout()
-    _show_save_close(fig, show, block, save, owned=owned)
-    return fig, ax
+        _split_quantity(quantity)
+        _check_rate_time(field, [quantity])
+        values = np.asarray(field._step_values(quantity, rng, measure)).ravel()
+        label = _quantity_label(quantity, _length_unit(field))
+    return _draw_trace(field, segments, values, label, imshow, ax, show, block, save, xlim, ylim, **kwargs)
 
 
-def _field_contour_label(quantity, rate, absolute, calibrated):
-    name = quantity + (" (abs)" if absolute else "")
-    if not rate:
-        return name
-    unit = "calibrated" if calibrated else "px"
-    if quantity == "theta_p":
-        return "theta_p of strain rate (rad)"
-    if quantity == "gamma_max_grad":
-        return f"{name} (/{unit}/s)"
-    if quantity in ("u", "v", "R"):
-        return f"{name} ({unit}/s)"
-    return f"{name} (/s)"
+def contour_field(field, quantity, image_range=None, deformed=False, measure="true", ax=None,
+                  show=True, block=True, save=None, **kwargs):
+    """Filled contour of one value per particle.
 
+    ``quantity``: ``u``, ``v``, ``displacement_magnitude``, ``eps_xx``,
+    ``eps_yy``, ``eps_xy``, ``eps_vol``, ``eps_1``, ``eps_2``, ``gamma_max``,
+    ``theta_principal``, ``rotation`` (rigid rotation, deg, anticlockwise) or
+    ``gamma_max_gradient``, optionally followed by
+    ``_accumulated`` (the sum of the size of every step instead of the net
+    change) and/or ``_rate`` (per second), e.g. ``"gamma_max_accumulated_rate"``.
 
-def _resolve_window(window, inc_no):
-    """contour_field's ``window`` as a concrete half-open ``(start, stop)``
-    increment range (``None`` -> ``None``, i.e. all increments). Accepts a
-    2-element list/tuple (slice bounds, ``None``/negative allowed), a
-    ``slice`` (step 1 only), or an int (that single increment)."""
-    if window is None:
-        return None
-    if isinstance(window, (list, tuple)) and len(window) == 2:
-        window = slice(window[0], window[1])
-    if isinstance(window, slice):
-        start, stop, step = window.indices(inc_no)
-        if step != 1:
-            raise ValueError(f"window slice step must be 1, got {step}")
-        return (start, stop)
-    k = int(window)
-    if k < 0:
-        k += inc_no
-    return (k, k + 1)
+    The value is the change over ``image_range`` (half-open ``(start, stop)``;
+    default: every image, i.e. the total); a range of one image gives that
+    image's own value, and ``(k - 1, k + 1)`` the step into image ``k``.
+    Steps are measured from the previous image. Rates divide by the time
+    between the range's first and last images: velocities in px/s
+    (``displacement_magnitude`` the speed); the principal quantities are then
+    those of the strain-rate tensor.
 
-
-def contour_field(field, quantity, window=None, increment=None, mode="leapfrog", rate=False,
-                  absolute=False, deformed=False, ax=None, show=True, block=True, save=False,
-                  **kwargs):
-    """Filled contour of one reduced value per particle.
-
-    Rows: ``window`` (``None``: all, i.e. the total; an int ``k``: the value
-    at row ``k``; a pair/slice: last-minus-first over that half-open range),
-    or ``increment=k``, the change *into* row ``k`` -- measured from that
-    row's reference image (``mode="leapfrog"``, default) or from the previous
-    image (``mode="sequential"``). ``absolute`` sums the absolute row-to-row changes.
-
-    ``rate=True`` divides by the elapsed time between the first and last rows
-    (the stored image times): strain rates in /s, ``u``/``v``/``R`` as
-    velocities in px/s (``R`` the speed). Principal quantities (``ep1``,
-    ``ep2``, ``gamma_max``, ``theta_p``) are then those of the strain-rate
-    tensor, not the change in the principal strains.
-
-    Values, positions and triangles all come from the core
-    (``Field.contour_values`` / ``contour_coordinates`` /
-    ``contour_triangles``), the same functions the GUI draws from. The
-    triangulation covers only the field's region (exclusions and concave
-    boundary sections left empty); a field saved before regions were stored
-    falls back to the full convex hull, with a warning.
-
-    ``deformed=True`` draws at the particle positions at the window's last
-    increment instead of the initial ones (same triangles).
-
-    gamma_max_grad requires the Field to have been solved via
-    Field.solve() with strain_method left as the default or a
-    MeshlessParams -- the spatial gradient of gamma_max is computed once,
-    at solve time, with those MeshlessParams (the defaults under the
-    default subset average).
+    ``deformed=True`` draws at the particle positions at the range's last
+    image (same triangles). Strains are in ``measure`` (``"true"``,
+    ``"small"``, ``"green_lagrange"``, ``"hencky"``). The triangulation covers
+    only the field's region (exclusions and concave boundary sections left
+    empty).
     """
     _require_solved(field)
-    valid = {"u", "v", "R", "ep_xx", "ep_yy", "ep_xy", "ep_vol",
-             "ep1", "ep2", "gamma_max", "theta_p", "gamma_max_grad"}
-    if quantity not in valid:
-        raise ValueError(f"quantity must be one of {sorted(valid)!r}, got {quantity!r}")
-
-    _check_mode(mode)
-    if window is not None and increment is not None:
-        raise ValueError("give window or increment, not both")
-    if rate and getattr(field, "time", None) is None:
-        raise ValueError(_NO_TIME_MSG)
-    w = _resolve_window(window, field.inc_no)
-    values = np.asarray(field.contour_values(
-        quantity, window=w, increment=increment, mode=mode, rate=rate, absolute=absolute))
-    coords = np.asarray(field.contour_coordinates(
-        deformed=deformed, window=w, increment=increment, mode=mode))
-    triangles = np.asarray(field.contour_triangles())
-    if field.region is None:
-        warnings.warn(
-            "this Field predates stored regions (.pyv < 0x08): the contour fills the "
-            "particles' full convex hull, including any exclusions -- re-solve to fix",
-            stacklevel=2,
-        )
+    _split_quantity(quantity)
+    _check_rate_time(field, [quantity])
+    rng = _image_range(image_range, field.n_images)
+    values = np.asarray(field._contour_values(quantity, rng, measure))
+    coords = np.asarray(field._contour_positions(deformed, rng))
+    triangles = np.asarray(field._contour_triangles())
 
     owned = ax is None
     if ax is None:
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-    img_path = getattr(field, 'image_0_path', None)
-    _imshow_or_blank(ax, img_path)
+    _imshow_or_blank(ax, getattr(field, "_first_image_path", None))
 
     if len(triangles) > 0:
         mpl_tri = tri.Triangulation(coords[:, 0], coords[:, 1], triangles)
@@ -1105,10 +1008,8 @@ def contour_field(field, quantity, window=None, increment=None, mode="leapfrog",
     else:
         cf = ax.scatter(coords[:, 0], coords[:, 1], c=values, **kwargs)
 
-    label = _field_contour_label(quantity, rate, absolute, getattr(field, "calibrated", False))
-
     cbar = fig.colorbar(cf, ax=ax)
-    cbar.set_label(label)
+    cbar.set_label(_quantity_label(quantity, _length_unit(field)))
 
     plt.tight_layout()
     _show_save_close(fig, show, block, save, owned=owned)
@@ -1116,317 +1017,107 @@ def contour_field(field, quantity, window=None, increment=None, mode="leapfrog",
 
 
 # ---------------------------------------------------------------------------
-# Validation plot helpers
+# Validation plots
 # ---------------------------------------------------------------------------
 
-_WARP_LABELS = [
-    r"Horizontal displacement, $u$ ($px$)",
-    r"Vertical displacement, $v$ ($px$)",
-    r"Horizontal normal strain, $\epsilon_{xx}$ ($-$)",
-    r"Shear strain component, $dv/dx$ ($-$)",
-    r"Shear strain component, $du/dy$ ($-$)",
-    r"Vertical normal strain, $\epsilon_{yy}$ ($-$)",
-    r"Strain gradient component, $d^2u/dx^2$ ($-$)",
-    r"Strain gradient component, $d^2v/dx^2$ ($-$)",
-    r"Strain gradient component, $d^2u/dxdy$ ($-$)",
-    r"Strain gradient component, $d^2v/dxdy$ ($-$)",
-    r"Strain gradient component, $d^2u/dy^2$ ($-$)",
-    r"Strain gradient component, $d^2v/dy^2$ ($-$)",
-    r"Rotation, $\theta$ ($^o$)",
-    r"Pure shear strain, $\epsilon_{xy}$ ($-$)",
-]
-
-_NOISE_AXES_TITLES = [
-    r"(a) $1^{st}$ Order Subsets, $1^{st}$ Order Mesh",
-    r"(b) $2^{nd}$ Order Subsets, $1^{st}$ Order Mesh",
-    r"(c) $1^{st}$ Order Subsets, $2^{nd}$ Order Mesh",
-    r"(d) $2^{nd}$ Order Subsets, $2^{nd}$ Order Mesh",
-]
-
-_COLOURS = ["r", "b", "g", "orange", "purple", "k", "brown"]
-_MARKERS = ["o", "^", "s", "v", "D", "P"]
+_STATISTIC_NAMES = {"std": "Standard deviation", "mean": "Mean", "rms": "RMS"}
 
 
-def _x_series(solution, component):
-    pm = np.asarray(solution.pm)     # (image_no, 12)
-    if component == 12:
-        # pm[i, 0] = angle (radians) at step i for WarpMode::Rotation
-        return np.degrees(pm[1:, 0])
-    elif component == 13:
-        return np.abs(pm[1:, 3])
-    else:
-        return np.abs(pm[1:, component])
+def _validation_error_label(quantity):
+    """Label of the error in ``quantity`` (measured minus true)."""
+    if quantity == "rotation":
+        return r"error in rotation, $\theta$ ($deg$)"
+    if quantity == "displacement_magnitude":
+        return r"displacement error, $|\Delta u|$ ($px$)"
+    return "error in " + _quantity_label(quantity)
 
 
-def _std_error_series(field_data, component):
-    applied  = np.asarray(field_data.applied)   # (n_frames, n_particles, 12)
-    observed = np.asarray(field_data.observed)
-    if component >= 12:
-        l2 = np.sqrt(np.sum((applied[:, :, :2] - observed[:, :, :2]) ** 2, axis=2))
-        return np.std(l2, axis=1)
-    err = applied[:, :, component] - observed[:, :, component]
-    return np.std(err, axis=1)
+def error_validation(validation, quantity, statistic="std", measure="true", label=None,
+                     log_axes=True, style="scatter", xlim=None, ylim=None,
+                     ax=None, show=True, block=True, save=None, **kwargs):
+    """Plot ``statistic`` of the error (measured minus true) in ``quantity``
+    against the nominal applied value, one point per image after the first.
 
+    ``quantity``: ``u``, ``v``, ``displacement_magnitude`` (the size of the
+    displacement error), ``eps_xx``, ``eps_yy``, ``eps_xy``, ``eps_vol``,
+    ``gamma_max`` or ``rotation`` (deg); measured from image 0 or the
+    previous image as the solve's ``basis`` says, strains in ``measure``.
+    ``statistic``: ``"std"``, ``"mean"`` or ``"rms"`` over the particles
+    (less the solve's ``exclude_worst``). The x-axis is the Speckle's
+    nominal applied value (its label says which).
 
-def _mean_error_series(field_data):
-    applied  = np.asarray(field_data.applied)
-    observed = np.asarray(field_data.observed)
-    diff = applied[:, :, :2] - observed[:, :, :2]
-    l2 = np.sqrt(np.sum(diff ** 2, axis=2))
-    return np.mean(l2, axis=1)
-
-
-def standard_error_validation(solution, component, observing=None,
-                               scale="log", plot="scatter",
-                               xlim=None, ylim=None,
-                               prev_series=None, prev_series_label=None,
-                               ax=None, show=True, block=True, save=None, **kwargs):
-    owned = ax is None
-    if ax is None:
-        fig, ax = plt.subplots()
-    else:
-        fig = ax.get_figure()
-    x = _x_series(solution, component)
-    for idx, fd in enumerate(solution.fields):
-        y = _std_error_series(fd, component if observing is None else observing)
-        colour = _COLOURS[idx % len(_COLOURS)]
-        marker = _MARKERS[idx % len(_MARKERS)]
-        label  = solution.labels[idx] if idx < len(solution.labels) else str(idx)
-        if plot == "scatter":
-            ax.scatter(x, y, color=colour, marker=marker, label=label, **kwargs)
-        else:
-            ax.plot(x, y, color=colour, label=label, **kwargs)
-    if prev_series is not None:
-        ax.plot(prev_series[:,0], prev_series[:,1], color="gray", linestyle="--",
-                label=prev_series_label or "previous")
-    ax.set_xscale(scale)
-    ax.set_yscale("log")
-    ax.set_xlim(xlim)
-    ax.set_ylim(ylim)
-    ax.set_xlabel(_WARP_LABELS[component] if component < len(_WARP_LABELS) else "")
-    if observing is not None:
-        ax.set_ylabel(r"Error, $\Delta$" + _WARP_LABELS[observing])
-    else:
-        ax.set_ylabel(r"Standard error, $\rho_{px}$ ($px$)")
-    ax.legend(loc="upper left")
-    ax.grid(True, which="both", linestyle=":", alpha=0.5)
-    _show_save_close(fig, show, block, save, owned=owned)
-    return fig, ax
-
-
-def mean_error_validation(solution, component,
-                          scale="log", plot="scatter",
-                          xlim=None, ylim=None,
-                          prev_series=None, prev_series_label=None,
-                          ax=None, show=True, block=True, save=None, **kwargs):
-    owned = ax is None
-    if ax is None:
-        fig, ax = plt.subplots()
-    else:
-        fig = ax.get_figure()
-    x = _x_series(solution, component)
-    for idx, fd in enumerate(solution.fields):
-        y = _mean_error_series(fd)
-        colour = _COLOURS[idx % len(_COLOURS)]
-        marker = _MARKERS[idx % len(_MARKERS)]
-        label  = solution.labels[idx] if idx < len(solution.labels) else str(idx)
-        if plot == "scatter":
-            ax.scatter(x, y, color=colour, marker=marker, label=label, **kwargs)
-        else:
-            ax.plot(x, y, color=colour, marker=marker, label=label, **kwargs)
-    if prev_series is not None:
-        ax.plot(x, prev_series, color="gray", linestyle="--",
-                label=prev_series_label or "previous")
-    ax.set_xscale(scale)
-    ax.set_yscale(scale)
-    ax.set_xlim(xlim)
-    ax.set_ylim(ylim)
-    ax.set_xlabel(_WARP_LABELS[component] if component < len(_WARP_LABELS) else "")
-    ax.set_ylabel("Mean L2 displacement error ($px$)")
-    ax.legend(loc="upper left")
-    ax.grid(True, which="both", linestyle=":", alpha=0.5)
-    _show_save_close(fig, show, block, save, owned=owned)
-    return fig, ax
-
-
-def noise_standard_error_validation(solution, component, observing=None,
-                                     scale="log", plot="scatter",
-                                     xlim=None, ylim=None,
-                                     axes=None, show=True, block=True, save=None, **kwargs):
-    owned = axes is None
-    if axes is None:
-        fig, axes = plt.subplots(2, 2, figsize=(12, 8))
-    else:
-        fig = axes.flat[0].get_figure()
-    x = _x_series(solution, component)
-    for panel_idx, ax in enumerate(axes.flat):
-        for sub_idx in range(len(solution.fields)):
-            if sub_idx // 4 != panel_idx:
-                continue
-            fd = solution.fields[sub_idx]
-            y  = _std_error_series(fd, component if observing is None else observing)
-            colour = _COLOURS[sub_idx % len(_COLOURS)]
-            marker = _MARKERS[sub_idx % len(_MARKERS)]
-            label  = solution.labels[sub_idx] if sub_idx < len(solution.labels) else str(sub_idx)
-            if plot == "scatter":
-                ax.scatter(x, y, color=colour, marker=marker, label=label, **kwargs)
-            else:
-                ax.plot(x, y, color=colour, marker=marker, label=label, **kwargs)
-        ax.set_xscale(scale)
-        ax.set_yscale(scale)
-        ax.set_xlim(xlim)
-        ax.set_ylim(ylim)
-        if panel_idx < len(_NOISE_AXES_TITLES):
-            ax.set_title(_NOISE_AXES_TITLES[panel_idx])
-        ax.set_xlabel(_WARP_LABELS[component] if component < len(_WARP_LABELS) else "")
-        ax.set_ylabel("Standard error")
-        ax.grid(True, which="both", linestyle=":", alpha=0.5)
-    axes[1, 1].legend(loc="upper left")
-    plt.tight_layout()
-    _show_save_close(fig, show, block, save, owned=owned)
-    return fig, axes
-
-
-def noise_mean_error_validation(solution, component,
-                                 scale="log", plot="scatter",
-                                 xlim=None, ylim=None,
-                                 axes=None, show=True, block=True, save=None, **kwargs):
-    owned = axes is None
-    if axes is None:
-        fig, axes = plt.subplots(2, 2, figsize=(12, 8))
-    else:
-        fig = axes.flat[0].get_figure()
-    x = _x_series(solution, component)
-    for panel_idx, ax in enumerate(axes.flat):
-        for sub_idx in range(len(solution.fields)):
-            if sub_idx // 4 != panel_idx:
-                continue
-            fd = solution.fields[sub_idx]
-            y  = _mean_error_series(fd)
-            colour = _COLOURS[sub_idx % len(_COLOURS)]
-            marker = _MARKERS[sub_idx % len(_MARKERS)]
-            label  = solution.labels[sub_idx] if sub_idx < len(solution.labels) else str(sub_idx)
-            if plot == "scatter":
-                ax.scatter(x, y, color=colour, marker=marker, label=label, **kwargs)
-            else:
-                ax.plot(x, y, color=colour, marker=marker, label=label, **kwargs)
-        ax.set_xscale(scale)
-        ax.set_yscale(scale)
-        ax.set_xlim(xlim)
-        ax.set_ylim(ylim)
-        if panel_idx < len(_NOISE_AXES_TITLES):
-            ax.set_title(_NOISE_AXES_TITLES[panel_idx])
-        ax.set_xlabel(_WARP_LABELS[component] if component < len(_WARP_LABELS) else "")
-        ax.set_ylabel("Mean L2 displacement error ($px$)")
-        ax.grid(True, which="both", linestyle=":", alpha=0.5)
-    axes[1, 1].legend(loc="upper left")
-    plt.tight_layout()
-    _show_save_close(fig, show, block, save, owned=owned)
-    return fig, axes
-
-
-def strain_error_validation(solution,
-                             scale="log", plot="scatter",
-                             xlim=None, ylim=None,
-                             axes=None, show=True, block=True, save=None, **kwargs):
-    owned = axes is None
-    if axes is None:
-        fig, axes = plt.subplots(3, 1, figsize=(8, 12))
-    else:
-        fig = axes[0].get_figure()
-    mult = np.asarray(solution.mult)[1:]  # (n_frames,) x-axis
-
-    for idx, fd in enumerate(solution.fields):
-        applied  = np.asarray(fd.applied)
-        observed = np.asarray(fd.observed)
-        colour = _COLOURS[idx % len(_COLOURS)]
-        marker = _MARKERS[idx % len(_MARKERS)]
-        label  = solution.labels[idx] if idx < len(solution.labels) else str(idx)
-
-        diff_disp = applied[:, :, :2] - observed[:, :, :2]
-        l2 = np.sqrt(np.sum(diff_disp ** 2, axis=2))
-        y0 = np.std(l2, axis=1)
-
-        err3 = applied[:, :, 3] - observed[:, :, 3]
-        err4 = applied[:, :, 4] - observed[:, :, 4]
-        y1 = np.std(0.5 * (err3 + err4), axis=1)
-
-        def det_err(w):
-            return (1.0 + w[:, :, 2]) * (1.0 + w[:, :, 5]) - w[:, :, 3] * w[:, :, 4]
-        vol_err = det_err(applied) - det_err(observed)
-        y2 = np.std(vol_err, axis=1)
-
-        for ax, y in zip(axes, [y0, y1, y2]):
-            if plot == "scatter":
-                ax.scatter(mult, y, color=colour, marker=marker, label=label, **kwargs)
-            else:
-                ax.plot(mult, y, color=colour, marker=marker, label=label, **kwargs)
-
-    for ax in axes:
-        ax.set_xscale(scale)
-        ax.set_yscale(scale)
-        ax.set_xlim(xlim)
-        ax.set_ylim(ylim)
-        ax.grid(True, which="both", linestyle=":", alpha=0.5)
-    axes[0].set_ylabel("Std L2 displacement error ($px$)")
-    axes[1].set_ylabel(r"Std shear strain error ($-$)")
-    axes[2].set_ylabel(r"Std volumetric strain error ($-$)")
-    axes[2].set_xlabel("Warp multiplier")
-    axes[0].legend(loc="upper left")
-    plt.tight_layout()
-    _show_save_close(fig, show, block, save, owned=owned)
-    return fig, axes
-
-
-def spatial_error_validation(solution, field_index, time_index, quantity="R",
-                              imshow=True, colorbar=True,
-                              ticks=None, alpha=0.5, levels=None,
-                              xlim=None, ylim=None,
-                              ax=None, show=True, block=True, save=None, **kwargs):
-    fd = solution.fields[field_index]
-    applied  = np.asarray(fd.applied)   # (n_frames, n_particles, 12)
-    observed = np.asarray(fd.observed)
-    coords   = np.asarray(fd.coordinates)  # (n_frames+1, n_particles, 2)
-
-    # Particle positions at time_index (clamped to available frames)
-    t = min(time_index, coords.shape[0] - 1)
-    xy = coords[t]  # (n_particles, 2)
-    x_pos = xy[:, 0]
-    y_pos = xy[:, 1]
-
-    frame = min(time_index, applied.shape[0] - 1)
-    if quantity == "u":
-        err = applied[frame, :, 0] - observed[frame, :, 0]
-    elif quantity == "v":
-        err = applied[frame, :, 1] - observed[frame, :, 1]
-    else:  # "R" — L2 displacement error
-        du = applied[frame, :, 0] - observed[frame, :, 0]
-        dv = applied[frame, :, 1] - observed[frame, :, 1]
-        err = np.sqrt(du**2 + dv**2)
+    Pass ``ax=`` to add this validation as another series: colours come from
+    the axes' colour cycle (override with ``color=``/``marker=``), the series
+    is labelled ``label`` (default: the validation's ``label``), and the
+    legend is redrawn to list every series. ``style``: ``"scatter"`` or
+    ``"line"``.
+    """
+    _require_solved(validation)
+    if style not in ("scatter", "line"):
+        raise ValueError(f"style must be 'scatter' or 'line', got {style!r}")
+    y = np.asarray(validation._error(quantity, statistic, measure))[1:]
+    x, xlabel = validation._nominal()
+    x = np.asarray(x)[1:]
+    if label is None:
+        label = validation.label
 
     owned = ax is None
     if ax is None:
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-    if imshow:
-        img_path = fd.image_0_path
-        _imshow_or_blank(ax, img_path)
-
-    triang = tri.Triangulation(x_pos, y_pos)
-    contour_kwargs = {}
-    if levels is not None:
-        contour_kwargs["levels"] = levels
-    contour_kwargs.update(kwargs)
-    cf = ax.tricontourf(triang, err, alpha=alpha, **contour_kwargs)
-    if colorbar:
-        cb = fig.colorbar(cf, ax=ax)
-        if ticks is not None:
-            cb.set_ticks(ticks)
+    if style == "scatter":
+        ax.scatter(x, y, label=label, **kwargs)
+    else:
+        kwargs.setdefault("marker", "o")
+        ax.plot(x, y, label=label, **kwargs)
+    if log_axes:
+        ax.set_xscale("log")
+        ax.set_yscale("log")
     if xlim is not None:
         ax.set_xlim(xlim)
     if ylim is not None:
         ax.set_ylim(ylim)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(f"{_STATISTIC_NAMES.get(statistic, statistic)} of {_validation_error_label(quantity)}")
+    handles, labels = ax.get_legend_handles_labels()
+    if any(lab and not lab.startswith("_") for lab in labels):
+        ax.legend()
+    ax.grid(True, which="both", linestyle=":", alpha=0.5)
+    _show_save_close(fig, show, block, save, owned=owned)
+    return fig, ax
+
+
+def contour_validation(validation, quantity, image_index, measure="true",
+                       ax=None, show=True, block=True, save=None, **kwargs):
+    """Filled contour of every particle's error (measured minus true) in
+    ``quantity`` at ``image_index``, drawn at the initial particle positions
+    over the first image, as ``Field.contour``. Quantities, ``measure`` and
+    the basis as :func:`error_validation`; every particle is shown, including
+    those ``exclude_worst`` leaves out of the statistics.
+    """
+    _require_solved(validation)
+    errors = np.asarray(validation._errors(quantity, measure))
+    if not -errors.shape[1] <= image_index < errors.shape[1]:
+        raise ValueError(f"image_index {image_index} out of range ({errors.shape[1]} images)")
+    values = errors[:, image_index]
+    coords = np.asarray(validation.positions)[:, 0, :]
+    triangles = np.asarray(validation._contour_triangles())
+
+    owned = ax is None
+    if ax is None:
+        fig, ax = plt.subplots()
+    else:
+        fig = ax.get_figure()
+    _imshow_or_blank(ax, getattr(validation, "_first_image_path", None))
+    if len(triangles) > 0:
+        cf = ax.tricontourf(tri.Triangulation(coords[:, 0], coords[:, 1], triangles), values, **kwargs)
+    else:
+        cf = ax.scatter(coords[:, 0], coords[:, 1], c=values, **kwargs)
+    cbar = fig.colorbar(cf, ax=ax)
+    lab = _validation_error_label(quantity)
+    cbar.set_label(lab[0].upper() + lab[1:])
+    plt.tight_layout()
     _show_save_close(fig, show, block, save, owned=owned)
     return fig, ax
 
@@ -1436,7 +1127,7 @@ def spatial_error_validation(solution, field_index, time_index, quantity="R",
 # ---------------------------------------------------------------------------
 
 def inspect_calibration(calibration, image_index=0, ax=None, show=True, block=True, save=None):
-    """One calibration image with its detected ChArUco corners overlaid."""
+    """One accepted calibration photo with its detected board corners."""
     _require_solved(calibration)
     import cv2
 
@@ -1445,12 +1136,13 @@ def inspect_calibration(calibration, image_index=0, ax=None, show=True, block=Tr
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-
-    path = calibration._accepted_images[image_index]
-    frame = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB)
-    ax.imshow(frame)
-    corners = calibration._all_corners[image_index]
-    ax.scatter(corners[:, :, 0], corners[:, :, 1], color="r", s=12)
+    paths = calibration.accepted_images
+    if not 0 <= image_index < len(paths):
+        raise ValueError(f"image_index {image_index} out of range ({len(paths)} accepted images)")
+    path = paths[image_index]
+    ax.imshow(cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB))
+    corners = calibration._corners[image_index]
+    ax.scatter(corners[:, 0], corners[:, 1], color="r", s=12)
     ax.set_title(path)
     ax.set_axis_off()
     plt.tight_layout()
@@ -1458,8 +1150,9 @@ def inspect_calibration(calibration, image_index=0, ax=None, show=True, block=Tr
     return fig, ax
 
 
-def visualise_calibration(calibration, ax=None, show=True, block=True, save=None):
-    """Detected ChArUco corners across every accepted image — a coverage map."""
+def coverage_calibration(calibration, ax=None, show=True, block=True, save=None):
+    """Detected board corners of every accepted photo on one image frame:
+    where in the field of view the lens model is supported."""
     _require_solved(calibration)
 
     owned = ax is None
@@ -1467,115 +1160,150 @@ def visualise_calibration(calibration, ax=None, show=True, block=True, save=None
         fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-
-    for corners in calibration._all_corners:
-        ax.scatter(corners[:, :, 0], corners[:, :, 1], color="r", s=6, alpha=0.6)
-    h, w = calibration._imsize
+    for corners in calibration._corners:
+        ax.scatter(corners[:, 0], corners[:, 1], color="r", s=6, alpha=0.6)
+    h, w = calibration.image_size
     ax.set_xlim(0, w)
     ax.set_ylim(h, 0)  # row-down image convention
     ax.set_aspect("equal")
-    ax.set_title("Detected ChArUco corners — all accepted images")
+    ax.set_title("Detected board corners, all accepted photos")
     plt.tight_layout()
     _show_save_close(fig, show, block, save, owned=owned)
     return fig, ax
 
 
-def _calibration_quantity_label(quantity):
-    return {
-        "R": r"Resultant, $R$ ($px$)",
-        "u": r"Horizontal displacement, $u$ ($px$)",
-        "v": r"Vertical displacement, $v$ ($px$)",
-    }[quantity]
+_CALIBRATION_QUANTITIES = {
+    "distortion_u": (r"Lens distortion, $u$ ($px$)", "_distortion", 0),
+    "distortion_v": (r"Lens distortion, $v$ ($px$)", "_distortion", 1),
+    "distortion_magnitude": (r"Lens distortion magnitude ($px$)", "_distortion", None),
+    "reprojection_error_u": (r"Reprojection error, $u$ ($px$)", "_reprojection_error", 0),
+    "reprojection_error_v": (r"Reprojection error, $v$ ($px$)", "_reprojection_error", 1),
+    "reprojection_error_magnitude": (r"Reprojection error magnitude ($px$)", "_reprojection_error", None),
+}
 
 
-def contour_calibration(calibration, quantity="R", points=True, colorbar=True, ticks=None,
-                         alpha=0.75, levels=None, axis=True, xlim=None, ylim=None,
-                         ax=None, show=True, block=True, save=None):
-    """Per-corner undistortion-magnitude map — how much the lens model warps
-    each detected board corner, independent of the extrinsic pose/reprojection."""
+def contour_calibration(calibration, quantity="reprojection_error_magnitude", points=True, colorbar=True,
+                        ticks=None, alpha=0.75, levels=None, axis=True, xlim=None, ylim=None,
+                        ax=None, show=True, block=True, save=None):
+    """A per-corner quantity contoured over the image frame, all accepted
+    photos together. ``quantity``: ``distortion_u``, ``distortion_v``,
+    ``distortion_magnitude`` (how far the lens model moves each detected
+    corner from where a distortion-free lens would put it, independent of
+    the board's pose), or ``reprojection_error_u``, ``reprojection_error_v``,
+    ``reprojection_error_magnitude`` (the fitted model's reprojection of each
+    corner minus its detection)."""
     _require_solved(calibration)
-    valid = {"u", "v", "R"}
-    if quantity not in valid:
-        raise ValueError(f"quantity must be one of {sorted(valid)!r}, got {quantity!r}")
-    import cv2
-
-    image_points = np.concatenate(calibration._all_corners, axis=0).reshape(-1, 2)
-    undistorted = cv2.undistortImagePoints(
-        image_points, calibration._intmat, calibration._dist
-    ).reshape(-1, 2)
-    delta = image_points - undistorted
-    if quantity == "R":
-        values = np.sqrt(np.sum(delta**2, axis=1))
-    elif quantity == "u":
-        values = delta[:, 0]
-    else:
-        values = delta[:, 1]
+    if quantity not in _CALIBRATION_QUANTITIES:
+        raise ValueError(f"quantity must be one of {sorted(_CALIBRATION_QUANTITIES)!r}, got {quantity!r}")
+    label, source, column = _CALIBRATION_QUANTITIES[quantity]
+    delta = np.asarray(getattr(calibration, source)())
+    values = np.hypot(delta[:, 0], delta[:, 1]) if column is None else delta[:, column]
+    image_points = np.concatenate(calibration._corners, axis=0)
 
     owned = ax is None
     if ax is None:
-        fig, ax = plt.subplots(num="Distortion magnitude")
+        fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
     cf = ax.tricontourf(image_points[:, 0], image_points[:, 1], values,
-                         alpha=alpha, levels=levels, extend="both")
+                        alpha=alpha, levels=levels, extend="both")
     if points:
         ax.scatter(image_points[:, 0], image_points[:, 1], color="k", s=4)
     if not axis:
         ax.set_axis_off()
     ax.set_aspect("equal")
-    h, w = calibration._imsize
+    h, w = calibration.image_size
     ax.set_xlim(xlim if xlim is not None else (0, w))
     ax.set_ylim(ylim if ylim is not None else (h, 0))
     if colorbar:
-        fig.colorbar(cf, ax=ax, label=_calibration_quantity_label(quantity), ticks=ticks)
+        fig.colorbar(cf, ax=ax, label=label, ticks=ticks)
     plt.tight_layout()
     _show_save_close(fig, show, block, save, owned=owned)
     return fig, ax
 
 
-def error_calibration(calibration, quantity="R", points=True, colorbar=True, ticks=None,
-                       alpha=0.75, levels=None, axis=True, xlim=None, ylim=None,
-                       ax=None, show=True, block=True, save=None):
-    """Reprojection error map — detected corners vs. the solved camera model's
-    own reprojection of the corresponding board points, per accepted image."""
-    _require_solved(calibration)
-    valid = {"u", "v", "R"}
-    if quantity not in valid:
-        raise ValueError(f"quantity must be one of {sorted(valid)!r}, got {quantity!r}")
-
-    reimgpnts = np.concatenate(calibration._reimgpnts, axis=0)
-    imgpnts = np.concatenate(
-        [c.reshape(-1, 2) for c in calibration._all_corners], axis=0
-    )
-    delta = reimgpnts - imgpnts
-    if quantity == "R":
-        error = np.sqrt(np.sum(delta**2, axis=1))
-    elif quantity == "u":
-        error = delta[:, 0]
-    else:
-        error = delta[:, 1]
+def board_calibration(calibration, ax=None, show=True, block=True, save=None):
+    """The ChArUco board the calibration expects (works before solve), to
+    check the settings against the printed board."""
+    import cv2
 
     owned = ax is None
     if ax is None:
-        fig, ax = plt.subplots(num="Reprojection error")
+        fig, ax = plt.subplots()
     else:
         fig = ax.get_figure()
-    cf = ax.tricontourf(imgpnts[:, 0], imgpnts[:, 1], error, alpha=alpha, levels=levels, extend="both")
-    if points:
-        start = 0
-        for path, corners in zip(calibration._accepted_images, calibration._all_corners):
-            n = corners.reshape(-1, 2).shape[0]
-            ax.scatter(imgpnts[start:start + n, 0], imgpnts[start:start + n, 1], label=path, s=8)
-            start += n
-        ax.legend(fontsize=6)
-    if not axis:
-        ax.set_axis_off()
-    ax.set_aspect("equal")
-    h, w = calibration._imsize
-    ax.set_xlim(xlim if xlim is not None else (0, w))
-    ax.set_ylim(ylim if ylim is not None else (h, 0))
-    if colorbar:
-        fig.colorbar(cf, ax=ax, label=_calibration_quantity_label(quantity), ticks=ticks)
+    square = 40  # px per square
+    image = calibration._board().generateImage((calibration.board_columns * square,
+                                                calibration.board_rows * square))
+    ax.imshow(image, cmap="gray", interpolation="nearest")
+    ax.set_title(f"{calibration.board_columns} x {calibration.board_rows} squares of "
+                 f"{calibration.square_length:g} {calibration.units}, markers "
+                 f"{calibration.marker_length:g} {calibration.units}, {calibration.aruco_dictionary}")
+    ax.set_axis_off()
     plt.tight_layout()
     _show_save_close(fig, show, block, save, owned=owned)
     return fig, ax
+
+
+__all__ = [
+    "inspect_subset",
+    "inspect_mesh",
+    "inspect_sequence",
+    "inspect_particle",
+    "inspect_field",
+    "convergence_subset",
+    "convergence_mesh",
+    "contour_sequence",
+    "convergence_sequence",
+    "contour_mesh",
+    "history_particle",
+    "history_field",
+    "trace_particle",
+    "trace_field",
+    "contour_field",
+    "error_validation",
+    "contour_validation",
+    "inspect_calibration",
+    "coverage_calibration",
+    "contour_calibration",
+    "board_calibration",
+]
+
+
+# ---------------------------------------------------------------------------
+# Unrecognised arguments
+# ---------------------------------------------------------------------------
+
+# Extra keyword arguments are passed on to matplotlib, which rejects unknown
+# ones with a message about one of its own classes (or, for contours, only
+# warns). Both are reported as one error naming the plot's own arguments.
+_UNKNOWN = re.compile(r"(?:(\w+)\.set\(\) got an unexpected keyword argument|"
+                      r"kwargs were not used by (contour)):? '(\w+)'")
+
+
+def _unrecognised(func, match):
+    own = [p.name for p in inspect.signature(func).parameters.values()
+           if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
+    artist = match.group(1) or match.group(2)
+    return TypeError(f"{func.__name__}(): argument {match.group(3)!r} not recognised. "
+                     f"Recognised arguments: {', '.join(own)}, and the keyword arguments "
+                     f"of matplotlib's {artist}.")
+
+
+def _check_arguments(func):
+    @functools.wraps(func)
+    def checked(*args, **kwargs):
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("error", message="The following kwargs were not used by contour")
+                return func(*args, **kwargs)
+        except (AttributeError, TypeError, UserWarning) as e:
+            m = _UNKNOWN.search(str(e))
+            if m and m.group(3) in kwargs:
+                raise _unrecognised(func, m) from None
+            raise
+    return checked
+
+
+for _name in __all__:
+    globals()[_name] = _check_arguments(globals()[_name])

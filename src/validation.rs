@@ -1,246 +1,367 @@
-//! DIC validation: compare observed warp fields against applied (ground-truth)
-//! warp fields and remove outlier particles.
+//! DIC validation: compare a solved field against the displacement a
+//! [`Speckle`] applied.
+//!
+//! The comparison is made like for like: each measured particle gets a
+//! "true" twin whose increments are the Speckle's exact displacement over the
+//! same image pairs (same reference images), so both go through the same
+//! strain code and any difference is DIC error alone.
 
 use std::sync::Arc;
 
-use ndarray::{s, Array1, Array2, Array3, ArrayView3};
+use ndarray::{Array1, Array2, Array3, Array4};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::{field::FieldSolution, speckle::Speckle, Error};
+use crate::{
+    displacement::Displacements,
+    field::{FieldQuantity, FieldSolution, QuantitySpec},
+    particle::{ParticleSolution, StrainMeasure},
+    speckle::Speckle,
+    Error,
+};
 
 // ---------------------------------------------------------------------------
-// ValidationResult
+// Settings
 // ---------------------------------------------------------------------------
 
-/// `applied` and `observed` are `(frames, particles, 12)` in the warp order
-/// `[u, v, u_x, v_x, u_y, v_y, ...]`, both in the particle's own measure: a
-/// particle accumulates its normal slots logarithmically (`ln(1 + u_x)`,
-/// `ln(1 + v_y)`) and the rest additively, so the applied warp's slots 2 and 5
-/// are taken to `ln(1 + .)` before the two are compared.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationResult {
-    pub applied:  Array3<f64>,
-    pub observed: Array3<f64>,
+/// What each image's values are measured from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Basis {
+    /// From image 0.
+    Total,
+    /// From the previous image.
+    Step,
 }
 
-/// An applied warp `(n, 12)` in the particle's accumulation measure: slots 2
-/// and 5 (`u_x`, `v_y`) become `ln(1 + .)`, as `Particle` accumulates them.
-fn particle_measure(mut w: Array2<f64>) -> Array2<f64> {
-    for k in [2, 5] {
-        w.column_mut(k).mapv_inplace(|x| x.ln_1p());
+impl Basis {
+    pub const ALL: [Self; 2] = [Self::Total, Self::Step];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::Step => "step",
+        }
     }
-    w
 }
 
-// ---------------------------------------------------------------------------
-// ValidationFieldData / ValidationSolution
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationFieldData {
-    pub result:       ValidationResult,
-    pub coordinates:  Array3<f64>,         // (n_frames+1, n_particles, 2)
-    pub image_0_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationSolution {
-    pub fields: Vec<ValidationFieldData>,
-    pub labels: Vec<String>,
-    pub pm:     Array2<f64>,   // (image_no, 12)
-    pub mult:   Array1<f64>,   // (image_no,)
-}
-
-// ---------------------------------------------------------------------------
-// Validation struct
-// ---------------------------------------------------------------------------
-
-pub struct Validation {
-    speckle:         Arc<Speckle>,
-    field_solutions: Vec<FieldSolution>,
-    labels:          Vec<String>,
-}
-
-impl Validation {
-    pub fn new(
-        speckle: Arc<Speckle>,
-        field_solutions: Vec<FieldSolution>,
-        labels: Vec<String>,
-    ) -> Result<Self, Error> {
-        if field_solutions.len() != labels.len() {
-            return Err(Error::InvalidInput(format!(
-                "field_solutions length {} != labels length {}",
-                field_solutions.len(), labels.len()
-            )));
-        }
-        Ok(Self { speckle, field_solutions, labels })
-    }
-
-    pub fn solve(&self, cumulative: bool, skim: Option<usize>) -> Result<ValidationSolution, Error> {
-        let n_images = self.speckle.image_no;
-        let n_frames = n_images.saturating_sub(1);
-
-        // Build pm (image_no, 12) and mult (image_no,)
-        let mut pm   = Array2::<f64>::zeros((n_images, 12));
-        let mut mult = Array1::<f64>::zeros(n_images);
-        for i in 0..n_images {
-            // mult tracks the progression variable (deformation scale or noise scale);
-            // pm tracks the actual deformation state at each image.
-            mult[i] = self.speckle.scale_mult_at(i);
-            let dm = self.speckle.deform_mult_at(i);
-            for k in 0..12usize {
-                pm[[i, k]] = self.speckle.comp[k] * dm;
-            }
-        }
-
-        let mut fields = Vec::with_capacity(self.field_solutions.len());
-
-        for field_sol in &self.field_solutions {
-            let n_particles = field_sol.particles.len();
-            let n_warp = if n_particles > 0 {
-                field_sol.particles[0].warps.ncols()
-            } else {
-                12
-            };
-
-            let mut applied  = Array3::<f64>::zeros((n_frames, n_particles, 12));
-            let mut observed = Array3::<f64>::zeros((n_frames, n_particles, 12));
-
-            // Initial particle coordinates for warp evaluation
-            let init_coords = field_sol.initial_coordinates.view();
-
-            // Applied: ground-truth warp from Speckle, in the particle's measure
-            if cumulative {
-                for i in 1..=n_frames {
-                    let w = particle_measure(self.speckle.warp(i, init_coords)?);
-                    applied.slice_mut(s![i - 1, .., ..]).assign(&w);
-                }
-            } else {
-                // warp(0) = zero-warp (reference image)
-                let mut prev = particle_measure(self.speckle.warp(0, init_coords)?);
-                for i in 1..=n_frames {
-                    let curr = particle_measure(self.speckle.warp(i, init_coords)?);
-                    let diff = &curr - &prev;
-                    applied.slice_mut(s![i - 1, .., ..]).assign(&diff);
-                    prev = curr;
-                }
-            }
-
-            // Observed: copy particle warp paths; zero-pad if order-1 (6-wide)
-            // cumulative=true  → observed[m] = warps[m+1]             (cumulative from image 0)
-            // cumulative=false → observed[m] = warps[m+1] - warps[m]  (frame-to-frame increment)
-            let copy_cols = n_warp.min(12);
-            for j in 0..n_particles {
-                let all_warps = field_sol.particles[j].warps.view();
-                let max_rows = all_warps.nrows().saturating_sub(1).min(n_frames);
-                for row in 0..max_rows {
-                    for col in 0..copy_cols {
-                        observed[[row, j, col]] = if cumulative {
-                            all_warps[[row + 1, col]]
-                        } else {
-                            all_warps[[row + 1, col]] - all_warps[[row, col]]
-                        };
-                    }
-                }
-            }
-
-            // Skim outliers
-            let result = if let Some(k) = skim {
-                if k > 0 {
-                    anomalies(applied.view(), observed.view(), k)?
-                } else {
-                    ValidationResult { applied, observed }
-                }
-            } else {
-                ValidationResult { applied, observed }
-            };
-
-            // Coordinates: (n_frames+1, n_particles, 2)
-            let mut coordinates = Array3::<f64>::zeros((n_frames + 1, n_particles, 2));
-            for j in 0..n_particles {
-                let p_coords = &field_sol.particles[j].coordinates;
-                let rows = p_coords.nrows().min(n_frames + 1);
-                for row in 0..rows {
-                    coordinates[[row, j, 0]] = p_coords[[row, 0]];
-                    coordinates[[row, j, 1]] = p_coords[[row, 1]];
-                }
-            }
-
-            let image_0_path = field_sol.image_0_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned());
-
-            fields.push(ValidationFieldData { result, coordinates, image_0_path });
-        }
-
-        Ok(ValidationSolution {
-            fields,
-            labels: self.labels.clone(),
-            pm,
-            mult,
+impl std::str::FromStr for Basis {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        Self::ALL.into_iter().find(|b| b.name() == s).ok_or_else(|| {
+            Error::InvalidInput(format!("basis must be 'total' or 'step', got {s:?}"))
         })
     }
 }
 
-// ---------------------------------------------------------------------------
-// anomalies — pure-array outlier removal
-// ---------------------------------------------------------------------------
+/// How [`Validation::error`] summarises the particles' errors in one image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Statistic {
+    /// Standard deviation (population).
+    Std,
+    Mean,
+    /// Root mean square.
+    Rms,
+}
 
-pub fn anomalies(
-    applied: ArrayView3<f64>,
-    observed: ArrayView3<f64>,
-    skim: usize,
-) -> Result<ValidationResult, Error> {
-    let (n_frames, n_particles, n_warp) = {
-        let s = applied.shape();
-        (s[0], s[1], s[2])
-    };
-    if observed.shape() != applied.shape() {
-        return Err(Error::InvalidInput(format!(
-            "applied shape {:?} != observed shape {:?}",
-            applied.shape(),
-            observed.shape()
-        )));
-    }
-    if skim >= n_particles {
-        return Err(Error::InvalidInput(format!(
-            "skim ({skim}) must be less than n_particles ({n_particles})"
-        )));
-    }
+impl Statistic {
+    pub const ALL: [Self; 3] = [Self::Std, Self::Mean, Self::Rms];
 
-    let n_kept = n_particles - skim;
-    let mut out_applied  = Array3::<f64>::zeros((n_frames, n_kept, n_warp));
-    let mut out_observed = Array3::<f64>::zeros((n_frames, n_kept, n_warp));
-
-    for i in 0..n_frames {
-        let mut errors: Vec<(f64, usize)> = (0..n_particles)
-            .map(|j| {
-                let du = applied[[i, j, 0]] - observed[[i, j, 0]];
-                let dv = applied[[i, j, 1]] - observed[[i, j, 1]];
-                ((du * du + dv * dv).sqrt(), j)
-            })
-            .collect();
-
-        errors.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let outlier_indices: std::collections::HashSet<usize> =
-            errors[..skim].iter().map(|&(_, j)| j).collect();
-
-        let mut row = 0;
-        for j in 0..n_particles {
-            if !outlier_indices.contains(&j) {
-                out_applied.slice_mut(ndarray::s![i, row, ..])
-                    .assign(&applied.slice(ndarray::s![i, j, ..]));
-                out_observed.slice_mut(ndarray::s![i, row, ..])
-                    .assign(&observed.slice(ndarray::s![i, j, ..]));
-                row += 1;
-            }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Std => "std",
+            Self::Mean => "mean",
+            Self::Rms => "rms",
         }
     }
 
-    Ok(ValidationResult {
-        applied:  out_applied,
-        observed: out_observed,
-    })
+    fn of(self, x: &[f64]) -> f64 {
+        if x.is_empty() {
+            return f64::NAN;
+        }
+        let n = x.len() as f64;
+        let mean = x.iter().sum::<f64>() / n;
+        match self {
+            Self::Mean => mean,
+            Self::Std => (x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt(),
+            Self::Rms => (x.iter().map(|v| v * v).sum::<f64>() / n).sqrt(),
+        }
+    }
+}
+
+impl std::str::FromStr for Statistic {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        Self::ALL.into_iter().find(|t| t.name() == s).ok_or_else(|| {
+            Error::InvalidInput(format!("statistic must be 'std', 'mean' or 'rms', got {s:?}"))
+        })
+    }
+}
+
+/// A quantity Validation compares: a field quantity or the rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationQuantity {
+    Field(FieldQuantity),
+    /// Rigid rotation of the material, deg (anticlockwise in image axes).
+    Rotation,
+}
+
+impl ValidationQuantity {
+    pub const NAMES: [&'static str; 9] = [
+        "u", "v", "displacement_magnitude", "eps_xx", "eps_yy", "eps_xy", "eps_vol", "gamma_max", "rotation",
+    ];
+}
+
+impl std::str::FromStr for ValidationQuantity {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        if !Self::NAMES.contains(&s) {
+            return Err(Error::InvalidInput(format!("quantity must be one of {:?}, got {s:?}", Self::NAMES)));
+        }
+        if s == "rotation" {
+            return Ok(Self::Rotation);
+        }
+        Ok(Self::Field(s.parse()?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Solution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationSolution {
+    pub basis: Basis,
+    pub exclude_worst: usize,
+    /// Each measured particle's true twin (see the module docs).
+    pub truth: Vec<Arc<ParticleSolution>>,
+    /// `(n_images, n_particles)`: whether the particle counts in that
+    /// image's statistic (`exclude_worst` drops the rest).
+    pub kept: Array2<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+pub struct Validation {
+    speckle: Arc<Speckle>,
+    field: FieldSolution,
+    label: Option<String>,
+    solution: Option<ValidationSolution>,
+}
+
+/// `[F11, F12, F21, F22]` row → `F_a F_b⁻¹`.
+fn relative(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let det = b[0] * b[3] - b[1] * b[2];
+    let inv = [b[3] / det, -b[1] / det, -b[2] / det, b[0] / det];
+    [
+        a[0] * inv[0] + a[1] * inv[2],
+        a[0] * inv[1] + a[1] * inv[3],
+        a[2] * inv[0] + a[3] * inv[2],
+        a[2] * inv[1] + a[3] * inv[3],
+    ]
+}
+
+fn row4(f: &Array2<f64>, k: usize) -> [f64; 4] {
+    [f[[k, 0]], f[[k, 1]], f[[k, 2]], f[[k, 3]]]
+}
+
+/// The image each row of a `basis` series is measured from.
+fn base_row(basis: Basis, k: usize) -> usize {
+    match basis {
+        Basis::Total => 0,
+        Basis::Step => k.saturating_sub(1),
+    }
+}
+
+impl Validation {
+    /// Errors if the field was calibrated (the Speckle's truth is in
+    /// pixels) or does not have one image per Speckle image.
+    pub fn new(speckle: Arc<Speckle>, field: FieldSolution, label: Option<String>) -> Result<Self, Error> {
+        if field.calibrated {
+            return Err(Error::InvalidInput(
+                "the field is calibrated, but the Speckle's displacement is in pixels: solve the Field without calibration".into(),
+            ));
+        }
+        if field.inc_no() != speckle.image_no {
+            return Err(Error::InvalidInput(format!(
+                "the field has {} images but the Speckle has {}", field.inc_no(), speckle.image_no
+            )));
+        }
+        Ok(Self { speckle, field, label, solution: None })
+    }
+
+    pub fn label(&self) -> Option<&str> { self.label.as_deref() }
+    pub fn speckle(&self) -> &Arc<Speckle> { &self.speckle }
+    pub fn field(&self) -> &FieldSolution { &self.field }
+    pub fn n_images(&self) -> usize { self.field.inc_no() }
+    pub fn n_particles(&self) -> usize { self.field.particles.len() }
+    pub fn solution(&self) -> Option<&ValidationSolution> { self.solution.as_ref() }
+
+    fn solved(&self) -> Result<&ValidationSolution, Error> {
+        self.solution.as_ref().ok_or_else(|| Error::NotSolved("Validation".into()))
+    }
+
+    /// Build the true twins and, in each image, drop the `exclude_worst`
+    /// particles with the largest displacement error in `basis`.
+    pub fn solve(&mut self, basis: Basis, exclude_worst: usize) -> Result<(), Error> {
+        let n_p = self.n_particles();
+        if exclude_worst > 0 && exclude_worst >= n_p {
+            return Err(Error::InvalidInput(format!(
+                "exclude_worst ({exclude_worst}) must be less than the number of particles ({n_p})"
+            )));
+        }
+        let truth = self.truth()?;
+        let n = self.n_images();
+        let mut kept = Array2::from_elem((n, n_p), true);
+        self.solution = Some(ValidationSolution { basis, exclude_worst, truth, kept: kept.clone() });
+        if exclude_worst > 0 {
+            let err = self.errors(ValidationQuantity::Field(FieldQuantity::R), StrainMeasure::True)?;
+            for k in 1..n {
+                let mut order: Vec<usize> = (0..n_p).collect();
+                order.sort_by(|&a, &b| err[[b, k]].partial_cmp(&err[[a, k]]).unwrap_or(std::cmp::Ordering::Equal));
+                for &j in &order[..exclude_worst] {
+                    kept[[k, j]] = false;
+                }
+            }
+            self.solution.as_mut().unwrap().kept = kept;
+        }
+        Ok(())
+    }
+
+    /// Each particle's twin: the Speckle's displacement over the particle's
+    /// own image pairs, measured from its own reference images.
+    fn truth(&self) -> Result<Vec<Arc<ParticleSolution>>, Error> {
+        let n = self.n_images();
+        let x0 = Array2::from_shape_fn((self.n_particles(), 2), |(j, c)| self.field.particles[j].coordinate_0[c]);
+        let applied: Vec<Displacements> = (0..n)
+            .map(|i| self.speckle.displacements(i, x0.view()))
+            .collect::<Result<_, _>>()?;
+        Ok(self.field.particles
+            .par_iter()
+            .enumerate()
+            .map(|(j, p)| {
+                let f = |i: usize| {
+                    let g = &applied[i].gradients;
+                    [1.0 + g[[j, 0, 0]], g[[j, 0, 1]], g[[j, 1, 0]], 1.0 + g[[j, 1, 1]]]
+                };
+                let mut inc = Displacements::zeros(n, 1);
+                for (k, r) in p.reference_rows().into_iter().enumerate().skip(1) {
+                    for c in 0..2 {
+                        inc.displacements[[k, c]] = applied[k].displacements[[j, c]] - applied[r].displacements[[j, c]];
+                    }
+                    let h = relative(f(k), f(r));
+                    inc.gradients[[k, 0, 0]] = h[0] - 1.0;
+                    inc.gradients[[k, 0, 1]] = h[1];
+                    inc.gradients[[k, 1, 0]] = h[2];
+                    inc.gradients[[k, 1, 1]] = h[3] - 1.0;
+                }
+                Arc::new(ParticleSolution { displacement_increments: inc, ..(**p).clone() })
+            })
+            .collect())
+    }
+
+    fn particles(&self, truth: bool) -> Result<&[Arc<ParticleSolution>], Error> {
+        let sol = self.solved()?;
+        Ok(if truth { &sol.truth } else { &self.field.particles })
+    }
+
+    /// Displacements `(n_particles, n_images, 2)` in the solve's basis.
+    pub fn displacements(&self, truth: bool) -> Result<Array3<f64>, Error> {
+        let basis = self.solved()?.basis;
+        let per: Vec<Array2<f64>> = self.particles(truth)?.par_iter().map(|p| p.displacements()).collect();
+        Ok(Array3::from_shape_fn((per.len(), self.n_images(), 2), |(j, k, c)| {
+            per[j][[k, c]] - per[j][[base_row(basis, k), c]]
+        }))
+    }
+
+    /// Displacement gradients `(n_particles, n_images, 2, 2)` in the solve's
+    /// basis: `F_k F_b⁻¹ − I`, `b` image 0 or the previous image.
+    pub fn displacement_gradients(&self, truth: bool) -> Result<Array4<f64>, Error> {
+        let basis = self.solved()?.basis;
+        let per: Vec<Array2<f64>> = self.particles(truth)?.par_iter().map(|p| p.deformation_gradients()).collect();
+        let n = self.n_images();
+        let mut out = Array4::<f64>::zeros((per.len(), n, 2, 2));
+        for (j, f) in per.iter().enumerate() {
+            for k in 0..n {
+                let h = relative(row4(f, k), row4(f, base_row(basis, k)));
+                out[[j, k, 0, 0]] = h[0] - 1.0;
+                out[[j, k, 0, 1]] = h[1];
+                out[[j, k, 1, 0]] = h[2];
+                out[[j, k, 1, 1]] = h[3] - 1.0;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Measured positions `(n_particles, n_images, 2)`.
+    pub fn positions(&self) -> Array3<f64> {
+        self.field.positions()
+    }
+
+    /// `q` in `measure` and the solve's basis, `(n_particles, n_images)`
+    /// (0 in image 0).
+    pub fn values(&self, q: ValidationQuantity, measure: StrainMeasure, truth: bool) -> Result<Array2<f64>, Error> {
+        let basis = self.solved()?.basis;
+        let n = self.n_images();
+        let rows: Vec<Array1<f64>> = self.particles(truth)?
+            .par_iter()
+            .map(|p| -> Result<Array1<f64>, Error> {
+                match q {
+                    ValidationQuantity::Rotation => {
+                        let f = p.deformation_gradients();
+                        let theta = |k: usize| (f[[k, 2]] - f[[k, 1]]).atan2(f[[k, 0]] + f[[k, 3]]);
+                        Ok((0..n).map(|k| (theta(k) - theta(base_row(basis, k))).to_degrees()).collect())
+                    }
+                    ValidationQuantity::Field(base) => {
+                        let spec = QuantitySpec { base, accumulated: false, rate: false };
+                        match basis {
+                            Basis::Total => Ok(p.history_values(spec, measure, None)?.1),
+                            Basis::Step => {
+                                let s = p.step_values(spec, measure, None)?;
+                                Ok(std::iter::once(0.0).chain(s.iter().copied()).collect())
+                            }
+                        }
+                    }
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Array2::from_shape_fn((rows.len(), n), |(j, k)| rows[j][k]))
+    }
+
+    /// Measured minus true, `(n_particles, n_images)`. For
+    /// `displacement_magnitude`, the size of the displacement error vector.
+    pub fn errors(&self, q: ValidationQuantity, measure: StrainMeasure) -> Result<Array2<f64>, Error> {
+        if q == ValidationQuantity::Field(FieldQuantity::R) {
+            let (m, t) = (self.displacements(false)?, self.displacements(true)?);
+            return Ok(Array2::from_shape_fn((m.shape()[0], m.shape()[1]), |(j, k)| {
+                (m[[j, k, 0]] - t[[j, k, 0]]).hypot(m[[j, k, 1]] - t[[j, k, 1]])
+            }));
+        }
+        Ok(self.values(q, measure, false)? - self.values(q, measure, true)?)
+    }
+
+    /// `statistic` of the error over the kept particles, per image `(n_images,)`.
+    pub fn error(&self, q: ValidationQuantity, statistic: Statistic, measure: StrainMeasure) -> Result<Array1<f64>, Error> {
+        let kept = &self.solved()?.kept;
+        let err = self.errors(q, measure)?;
+        Ok((0..self.n_images())
+            .map(|k| {
+                let x: Vec<f64> = (0..self.n_particles()).filter(|&j| kept[[k, j]]).map(|j| err[[j, k]]).collect();
+                statistic.of(&x)
+            })
+            .collect())
+    }
+
+    /// Every particle's error in image `image_index`, `(n_particles,)`.
+    pub fn error_map(&self, q: ValidationQuantity, measure: StrainMeasure, image_index: usize) -> Result<Array1<f64>, Error> {
+        if image_index >= self.n_images() {
+            return Err(Error::InvalidInput(format!(
+                "image_index {image_index} out of range ({} images)", self.n_images()
+            )));
+        }
+        Ok(self.errors(q, measure)?.column(image_index).to_owned())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -250,352 +371,214 @@ pub fn anomalies(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        field::FieldSolution,
-        particle::ParticleSolution,
-        speckle::{Progression, ScaleType, Speckle, WarpMode},
-    };
-    use ndarray::{array, Array1, Array2};
+    use crate::speckle::{Progression, ScaleType, WarpMode};
 
-    // ---- anomalies tests (unchanged) ----
-
-    #[test]
-    fn test_anomalies_skim_zero() {
-        let a = Array3::<f64>::zeros((2, 5, 12));
-        let o = Array3::<f64>::zeros((2, 5, 12));
-        let result = anomalies(a.view(), o.view(), 0).unwrap();
-        assert_eq!(result.applied.shape(), &[2, 5, 12]);
-        assert_eq!(result.observed.shape(), &[2, 5, 12]);
-    }
-
-    #[test]
-    fn test_anomalies_removes_outlier() {
-        let mut applied  = Array3::<f64>::zeros((1, 5, 12));
-        let observed = Array3::<f64>::zeros((1, 5, 12));
-        applied[[0, 3, 0]] = 10.0;
-        let result = anomalies(applied.view(), observed.view(), 1).unwrap();
-        assert_eq!(result.applied.shape(), &[1, 4, 12]);
-        for j in 0..4 {
-            assert_eq!(result.applied[[0, j, 0]], 0.0);
-        }
-    }
-
-    #[test]
-    fn test_anomalies_removes_top_k() {
-        let mut applied  = Array3::<f64>::zeros((1, 5, 12));
-        let observed = Array3::<f64>::zeros((1, 5, 12));
-        applied[[0, 1, 0]] = 5.0;
-        applied[[0, 4, 1]] = 8.0;
-        let result = anomalies(applied.view(), observed.view(), 2).unwrap();
-        assert_eq!(result.applied.shape(), &[1, 3, 12]);
-        for j in 0..3 {
-            assert_eq!(result.applied[[0, j, 0]], 0.0);
-            assert_eq!(result.applied[[0, j, 1]], 0.0);
-        }
-    }
-
-    #[test]
-    fn test_anomalies_multiframe() {
-        let mut applied  = Array3::<f64>::zeros((2, 4, 12));
-        let observed = Array3::<f64>::zeros((2, 4, 12));
-        applied[[0, 2, 0]] = 9.0;
-        applied[[1, 0, 0]] = 9.0;
-        let result = anomalies(applied.view(), observed.view(), 1).unwrap();
-        assert_eq!(result.applied.shape(), &[2, 3, 12]);
-        for j in 0..3 { assert_eq!(result.applied[[0, j, 0]], 0.0); }
-        for j in 0..3 { assert_eq!(result.applied[[1, j, 0]], 0.0); }
-    }
-
-    #[test]
-    fn test_anomalies_skim_too_large() {
-        let a = Array3::<f64>::zeros((1, 3, 12));
-        let o = Array3::<f64>::zeros((1, 3, 12));
-        assert!(matches!(anomalies(a.view(), o.view(), 3), Err(Error::InvalidInput(_))));
-    }
-
-    #[test]
-    fn test_anomalies_shape_mismatch() {
-        let a = Array3::<f64>::zeros((1, 3, 12));
-        let o = Array3::<f64>::zeros((1, 4, 12));
-        assert!(matches!(anomalies(a.view(), o.view(), 1), Err(Error::InvalidInput(_))));
-    }
-
-    #[test]
-    fn test_anomalies_values_exact() {
-        let mut applied  = Array3::<f64>::zeros((1, 3, 12));
-        let mut observed = Array3::<f64>::zeros((1, 3, 12));
-        applied[[0, 0, 0]]  = 1.23456789012345;
-        observed[[0, 0, 1]] = 9.87654321098765;
-        applied[[0, 2, 0]]  = 100.0;
-        let result = anomalies(applied.view(), observed.view(), 1).unwrap();
-        assert!((result.applied[[0, 0, 0]] - 1.23456789012345).abs() < 1e-12);
-        assert!((result.observed[[0, 0, 1]] - 9.87654321098765).abs() < 1e-12);
-    }
-
-    // ---- Validation::solve tests ----
-
-    fn make_speckle_translation(u: f64, image_no: usize) -> Speckle {
-        let mut comp = [0.0f64; 12];
-        comp[0] = u;
+    fn speckle(comp: [f64; 12], mode: WarpMode, image_no: usize) -> Speckle {
         Speckle::new(
-            "/tmp".into(), "vs".into(), ".jpg".into(),
-            (200, 200),
-            1.0, 10,
-            false,
-            Progression::Deformation,
-            comp, [100.0, 100.0],
-            0.0, 0.0,
-            WarpMode::None,
+            "/tmp".into(), "vs".into(), ".png".into(), (200, 200), 1.0, 10,
+            Progression::Deformation, comp, [100.0, 100.0], 0.0, 0.0, mode,
             image_no, ScaleType::Lin,
         ).unwrap()
     }
 
-    fn make_particle_sol(n_frames: usize, u: f64) -> ParticleSolution {
-        // warps: (n_frames+1, 12); row 0 = reference (zeros), rows 1..= are cumulative
-        let mut warps = Array2::<f64>::zeros((n_frames + 1, 12));
-        let mut coords = Array2::<f64>::zeros((n_frames + 1, 2));
-        coords[[0, 0]] = 100.0;
-        coords[[0, 1]] = 100.0;
-        for i in 1..=(n_frames) {
-            warps[[i, 0]] = u * i as f64; // cumulative u = u*i
-            coords[[i, 0]] = 100.0 + u * i as f64;
-            coords[[i, 1]] = 100.0;
-        }
+    fn particle(x: [f64; 2], warps: Array2<f64>, register: Vec<usize>) -> ParticleSolution {
         ParticleSolution {
-            coordinates: coords,
-            warps,
-            incs: Array2::zeros((n_frames + 1, 12)),
-            volumes: Array1::ones(n_frames + 1),
-            strains: Array2::zeros((n_frames + 1, 6)),
-            strain_incs: Array2::zeros((n_frames, 6)),
-            vol_strains: Array1::zeros(n_frames + 1),
-            reference_update_register: vec![],
+            coordinate_0: x,
+            volume_0: 1.0,
+            displacement_increments: Displacements::from_warps(warps.view()),
+            reference_update_register: register,
+            track: true,
             image_0_path: None,
             calibrated: false,
+            calibration: None,
             config: None,
-            principal_strains: None,
-            gamma_max_grad: None,
             time: None,
         }
     }
 
-    fn make_field_sol(n_frames: usize, u: f64, n_particles: usize) -> FieldSolution {
-        let particles: Vec<Arc<ParticleSolution>> =
-            (0..n_particles).map(|_| Arc::new(make_particle_sol(n_frames, u))).collect();
-        let mut init_coords = Array2::<f64>::zeros((n_particles, 2));
-        for j in 0..n_particles {
-            init_coords[[j, 0]] = 100.0;
-            init_coords[[j, 1]] = 100.0;
-        }
+    fn field(particles: Vec<ParticleSolution>) -> FieldSolution {
+        let n = particles[0].inc_no();
+        let init = Array2::from_shape_fn((particles.len(), 2), |(j, c)| particles[j].coordinate_0[c]);
         FieldSolution {
-            particles,
-            initial_coordinates: init_coords,
-            vol_totals: Array1::ones(n_frames + 1),
+            particles: particles.into_iter().map(Arc::new).collect(),
+            initial_coordinates: init,
+            vol_totals: Array1::ones(n),
             reference_update_register: vec![],
             image_0_path: None,
             calibrated: false,
+            calibration: None,
             depth: 1.0,
-            track: false,
+            track: true,
             region: None,
             time: None,
+            boundary_positions: None,
+            exclusion_positions: vec![],
         }
     }
 
+    /// A field measured perfectly: the twins of itself, so every error is 0.
+    fn perfect(s: &Speckle, xs: &[[f64; 2]], register: Vec<usize>) -> FieldSolution {
+        let v = Validation { speckle: Arc::new(s.clone()), field: field(xs.iter().map(|&x| {
+            particle(x, Array2::zeros((s.image_no, 6)), register.clone())
+        }).collect()), label: None, solution: None };
+        let truth = v.truth().unwrap();
+        field(truth.iter().map(|p| (**p).clone()).collect())
+    }
+
+    const QUANTITIES: [&str; 9] = ValidationQuantity::NAMES;
+
     #[test]
-    fn test_validation_solve_cumulative_applied_matches_observed() {
-        // Speckle: pure u-translation, comp[0]=1.0, image_no=4 (3 frames), ScaleType::Lin
-        // scale_mult_at(i) = i/3, so applied[i-1,j,0] = warp(i)[j,0] = 1.0 * (i/3)
-        // Particle warps row i = cumulative u = i/3
-        let image_no = 4usize;
-        let n_frames = image_no - 1;
-        let u = 1.0_f64;
-        let speckle = make_speckle_translation(u, image_no);
-
-        // Build ParticleSolution with warps[i,0] = u * scale_mult_at(i) for i in 1..=n_frames
-        let mut particles: Vec<Arc<ParticleSolution>> = Vec::new();
-        for _ in 0..2 {
-            let mut warps = Array2::<f64>::zeros((n_frames + 1, 12));
-            let mut coords = Array2::<f64>::zeros((n_frames + 1, 2));
-            coords[[0, 0]] = 100.0; coords[[0, 1]] = 100.0;
-            for i in 1..=n_frames {
-                // ScaleType::Lin, image_no=4: scale_mult_at(i) = i/3
-                let m = i as f64 / 3.0;
-                warps[[i, 0]] = u * m;
-                coords[[i, 0]] = 100.0 + u * m;
-                coords[[i, 1]] = 100.0;
-            }
-            particles.push(Arc::new(ParticleSolution {
-                coordinates: coords,
-                warps,
-                incs: Array2::zeros((n_frames + 1, 12)),
-                volumes: Array1::ones(n_frames + 1),
-                strains: Array2::zeros((n_frames + 1, 6)),
-                strain_incs: Array2::zeros((n_frames, 6)),
-                vol_strains: Array1::zeros(n_frames + 1),
-                reference_update_register: vec![],
-                image_0_path: None,
-                calibrated: false,
-                config: None,
-                principal_strains: None,
-                gamma_max_grad: None,
-                time: None,
-            }));
-        }
-
-        let mut init_coords = Array2::<f64>::zeros((2, 2));
-        init_coords[[0, 0]] = 100.0; init_coords[[0, 1]] = 100.0;
-        init_coords[[1, 0]] = 100.0; init_coords[[1, 1]] = 100.0;
-        let field_sol = FieldSolution {
-            particles,
-            initial_coordinates: init_coords,
-            vol_totals: Array1::ones(n_frames + 1),
-            reference_update_register: vec![],
-            image_0_path: None,
-            calibrated: false,
-            depth: 1.0,
-            track: false,
-            region: None,
-            time: None,
-        };
-
-        let validation = Validation::new(
-            Arc::new(speckle),
-            vec![field_sol],
-            vec!["test".to_string()],
-        ).unwrap();
-
-        let sol = validation.solve(true, None).unwrap();
-        let fd = &sol.fields[0];
-
-        // applied[i,j,0] should ≈ observed[i,j,0] (both = mult[i+1])
-        for i in 0..n_frames {
-            for j in 0..2 {
-                let diff = (fd.result.applied[[i, j, 0]] - fd.result.observed[[i, j, 0]]).abs();
-                assert!(diff < 1e-8, "frame {i} particle {j} diff={diff}");
+    fn perfect_field_has_zero_error_everywhere() {
+        // stretch + shear, measured sequentially and leapfrog with a
+        // reference update: every quantity, measure, basis and statistic is 0
+        let mut comp = [0.0; 12];
+        comp[0] = 2.0;
+        comp[2] = 0.1;
+        comp[4] = 0.05;
+        comp[5] = -0.04;
+        let s = speckle(comp, WarpMode::None, 5);
+        let xs = [[80.0, 90.0], [120.0, 100.0], [100.0, 130.0], [60.0, 140.0]];
+        for register in [vec![], vec![0, 1, 2, 3], vec![2]] {
+            let mut v = Validation::new(Arc::new(s.clone()), perfect(&s, &xs, register), None).unwrap();
+            for basis in Basis::ALL {
+                v.solve(basis, 0).unwrap();
+                for q in QUANTITIES {
+                    for m in StrainMeasure::ALL {
+                        for st in Statistic::ALL {
+                            let e = v.error(q.parse().unwrap(), st, m).unwrap();
+                            assert!(e.iter().all(|x| x.abs() < 1e-12), "{q} {m:?} {basis:?} {st:?}: {e}");
+                        }
+                    }
+                }
             }
         }
     }
 
     #[test]
-    fn test_validation_applied_is_in_the_particle_measure() {
-        // Stretch u_x = 0.3 and shear u_y = 0.2 at full deformation, linear over
-        // 4 images (mult = i/3). A particle accumulates ln(1 + u_x) and plain
-        // u_y, so applied slot 2 is ln(1 + 0.3 i/3) and slot 4 is 0.2 i/3.
-        let image_no = 4usize;
-        let n_frames = image_no - 1;
-        let mut comp = [0.0f64; 12];
+    fn truth_follows_the_reference_images() {
+        // leapfrog (no updates) vs sequential: the twins' totals agree, and
+        // the true measure's u_x accumulates ln(1 + increment) along the pairs
+        let mut comp = [0.0; 12];
         comp[2] = 0.3;
+        let s = speckle(comp, WarpMode::None, 4);
+        let lf = perfect(&s, &[[100.0, 100.0]], vec![]);
+        let sq = perfect(&s, &[[100.0, 100.0]], vec![0, 1, 2]);
+        for f in [&lf, &sq] {
+            let mut v = Validation::new(Arc::new(s.clone()), f.clone(), None).unwrap();
+            v.solve(Basis::Total, 0).unwrap();
+            let h = v.displacement_gradients(true).unwrap();
+            for k in 0..4 {
+                assert!((h[[0, k, 0, 0]] - 0.1 * k as f64).abs() < 1e-12);
+            }
+        }
+        let d = &sq.particles[0].displacement_increments.gradients;
+        assert!((d[[2, 0, 0]] - (1.2 / 1.1 - 1.0)).abs() < 1e-12, "sequential increment is relative to image 1");
+        let d = &lf.particles[0].displacement_increments.gradients;
+        assert!((d[[2, 0, 0]] - 0.2).abs() < 1e-12, "leapfrog increment is relative to image 0");
+    }
+
+    #[test]
+    fn step_basis_is_from_the_previous_image() {
+        let mut comp = [0.0; 12];
+        comp[0] = 3.0;
+        let s = speckle(comp, WarpMode::None, 4);
+        let f = field(vec![particle([100.0, 100.0], Array2::zeros((4, 6)), vec![])]);
+        let mut v = Validation::new(Arc::new(s), f, None).unwrap();
+        v.solve(Basis::Step, 0).unwrap();
+        let u = v.values("u".parse().unwrap(), StrainMeasure::True, true).unwrap();
+        assert_eq!(u.row(0).to_vec(), vec![0.0, 1.0, 1.0, 1.0]);
+        // measured nothing: the error is minus the truth
+        let e = v.error("u".parse().unwrap(), Statistic::Mean, StrainMeasure::True).unwrap();
+        assert!((e[2] + 1.0).abs() < 1e-12);
+        v.solve(Basis::Total, 0).unwrap();
+        let e = v.error("displacement_magnitude".parse().unwrap(), Statistic::Rms, StrainMeasure::True).unwrap();
+        assert!((e[3] - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rotation_is_in_degrees() {
+        let mut comp = [0.0; 12];
+        comp[0] = 0.3_f64.to_radians() * 3.0;
+        let s = speckle(comp, WarpMode::Rotation, 4);
+        let f = perfect(&s, &[[120.0, 80.0]], vec![]);
+        let mut v = Validation::new(Arc::new(s), f, None).unwrap();
+        v.solve(Basis::Step, 0).unwrap();
+        let r = v.values(ValidationQuantity::Rotation, StrainMeasure::True, true).unwrap();
+        for k in 1..4 {
+            assert!((r[[0, k]] - 0.3).abs() < 1e-9, "{}", r[[0, k]]);
+        }
+    }
+
+    #[test]
+    fn exclude_worst_drops_each_images_worst() {
+        let mut comp = [0.0; 12];
+        comp[0] = 3.0;
+        let s = speckle(comp, WarpMode::None, 3);
+        let mut ps: Vec<ParticleSolution> = (0..4).map(|j| {
+            particle([100.0 + j as f64, 100.0], Array2::zeros((3, 6)), vec![])
+        }).collect();
+        // perfect except particle 1 in image 1 and particle 3 in image 2
+        let truth = |k: usize| 1.5 * k as f64;
+        for (j, p) in ps.iter_mut().enumerate() {
+            for k in 1..3 {
+                let bad = (j == 1 && k == 1) || (j == 3 && k == 2);
+                p.displacement_increments.displacements[[k, 0]] = truth(k) + if bad { 5.0 } else { 0.0 };
+            }
+        }
+        let mut v = Validation::new(Arc::new(s), field(ps), None).unwrap();
+        v.solve(Basis::Total, 1).unwrap();
+        let kept = &v.solution().unwrap().kept;
+        assert!(!kept[[1, 1]] && !kept[[2, 3]]);
+        assert_eq!(kept.iter().filter(|k| !**k).count(), 2);
+        let e = v.error("u".parse().unwrap(), Statistic::Rms, StrainMeasure::True).unwrap();
+        assert!(e.iter().all(|x| x.abs() < 1e-12), "{e}");
+        assert!(v.solve(Basis::Total, 4).is_err());
+    }
+
+    #[test]
+    fn rejects_mismatched_field() {
+        let s = speckle([0.0; 12], WarpMode::None, 4);
+        let f = field(vec![particle([100.0, 100.0], Array2::zeros((3, 6)), vec![])]);
+        assert!(Validation::new(Arc::new(s.clone()), f, None).is_err());
+        let mut f = field(vec![particle([100.0, 100.0], Array2::zeros((4, 6)), vec![])]);
+        f.calibrated = true;
+        assert!(Validation::new(Arc::new(s.clone()), f, None).is_err());
+        let f = field(vec![particle([100.0, 100.0], Array2::zeros((4, 6)), vec![])]);
+        let v = Validation::new(Arc::new(s), f, None).unwrap();
+        assert!(v.displacements(true).is_err(), "not solved");
+        assert!("jacobian".parse::<ValidationQuantity>().is_err());
+        assert!("median".parse::<Statistic>().is_err());
+    }
+
+    #[test]
+    fn nominal_values_per_deformation() {
+        let mut comp = [0.0; 12];
         comp[4] = 0.2;
-        let speckle = Speckle::new(
-            "/tmp".into(), "vs".into(), ".jpg".into(), (200, 200), 1.0, 10, false,
-            Progression::Deformation, comp, [100.0, 100.0], 0.0, 0.0, WarpMode::None,
-            image_no, ScaleType::Lin,
-        ).unwrap();
-        let validation = Validation::new(
-            Arc::new(speckle), vec![make_field_sol(n_frames, 0.0, 1)], vec!["m".to_string()],
-        ).unwrap();
-        let cum = validation.solve(true, None).unwrap();
-        let inc = validation.solve(false, None).unwrap();
-        for i in 1..=n_frames {
-            let m = i as f64 / 3.0;
-            let a = &cum.fields[0].result.applied;
-            assert!((a[[i - 1, 0, 2]] - (0.3 * m).ln_1p()).abs() < 1e-12, "cumulative u_x, frame {i}");
-            assert!((a[[i - 1, 0, 4]] - 0.2 * m).abs() < 1e-12, "cumulative u_y, frame {i}");
-            let d = &inc.fields[0].result.applied;
-            let m0 = (i - 1) as f64 / 3.0;
-            assert!((d[[i - 1, 0, 2]] - ((0.3 * m).ln_1p() - (0.3 * m0).ln_1p())).abs() < 1e-12,
-                    "incremental u_x, frame {i}");
-        }
-    }
-
-    #[test]
-    fn test_validation_solve_noncumulative_applied() {
-        // Non-cumulative: applied[i] = warp(i+1) - warp(i)
-        // With linear mult 0..1 over 4 images: mult[i] = i/3
-        // warp(i)[j,0] = comp[0] * i/3 = u * i/3
-        // applied[i-1] = u*(i/3 - (i-1)/3) = u/3
-        let image_no = 4usize;
-        let n_frames = image_no - 1;
-        let u = 3.0_f64;
-        let speckle = make_speckle_translation(u, image_no);
-        let field_sol = make_field_sol(n_frames, 0.0, 2);
-
-        let validation = Validation::new(
-            Arc::new(speckle),
-            vec![field_sol],
-            vec!["nc".to_string()],
-        ).unwrap();
-
-        let sol = validation.solve(false, None).unwrap();
-        let fd = &sol.fields[0];
-
-        // Each frame increment = u/3 = 1.0
-        for i in 0..n_frames {
-            for j in 0..2 {
-                let a = fd.result.applied[[i, j, 0]];
-                assert!((a - 1.0).abs() < 1e-8, "frame {i} applied={a}");
-            }
-        }
-    }
-
-    #[test]
-    fn test_validation_solve_noncumulative_observed_is_incremental() {
-        // cumulative=false: observed[m] = warps[m+1] - warps[m] (incremental),
-        // not warps[m+1] (cumulative). For a perfect-DIC simulation, applied ≈ observed.
-        // With linear speckle u=3, 4 images: applied[m,j,0] = u/3 = 1.0 per frame.
-        // make_particle_sol sets warps[i,0] = u*i so observed[m,j,0] = u*1 = u (WRONG old code)
-        // or u*(m+1) - u*m = u/n … wait — make_particle_sol uses u=1.0 → step=1.0 per frame.
-        // Use u=1.0 to match speckle increment exactly: speckle step = 1/3, particle step = 1.
-        // Instead, set up where particle step matches speckle step.
-        let image_no = 4usize;
-        let n_frames = image_no - 1; // 3
-        let u = 3.0_f64; // speckle: total displacement = u, step = u/(image_no-1) = 1.0
-        let speckle = make_speckle_translation(u, image_no);
-        // particle warps[i,0] = 1.0 * i (cumulative 1.0 per frame, matching speckle)
-        let field_sol = make_field_sol(n_frames, 1.0, 2);
-
-        let validation = Validation::new(
-            Arc::new(speckle),
-            vec![field_sol],
-            vec!["nc_obs".to_string()],
-        ).unwrap();
-
-        let sol = validation.solve(false, None).unwrap();
-        let fd = &sol.fields[0];
-
-        // observed[m,j,0] must be incremental: warps[m+1,0] - warps[m,0] = 1.0
-        for i in 0..n_frames {
-            for j in 0..2 {
-                let obs = fd.result.observed[[i, j, 0]];
-                assert!((obs - 1.0).abs() < 1e-8,
-                    "frame {i} particle {j} observed={obs}, expected 1.0 (incremental)");
-                // applied and observed should match (near-zero error)
-                let app = fd.result.applied[[i, j, 0]];
-                assert!((app - obs).abs() < 1e-8,
-                    "frame {i} particle {j} applied={app} != observed={obs}");
-            }
-        }
-    }
-
-    #[test]
-    fn test_validation_solve_solution_shapes() {
-        let image_no = 3usize;
-        let n_frames = image_no - 1;
-        let speckle = make_speckle_translation(1.0, image_no);
-        let field_sol = make_field_sol(n_frames, 0.5, 4);
-
-        let validation = Validation::new(
-            Arc::new(speckle),
-            vec![field_sol],
-            vec!["shapes".to_string()],
-        ).unwrap();
-
-        let sol = validation.solve(true, None).unwrap();
-        assert_eq!(sol.pm.shape(), &[image_no, 12]);
-        assert_eq!(sol.mult.shape(), &[image_no]);
-        let fd = &sol.fields[0];
-        assert_eq!(fd.result.applied.shape(), &[n_frames, 4, 12]);
-        assert_eq!(fd.result.observed.shape(), &[n_frames, 4, 12]);
-        assert_eq!(fd.coordinates.shape(), &[n_frames + 1, 4, 2]);
+        let s = speckle(comp, WarpMode::ShearBand { option: crate::speckle::ShearBandOption::Sin, width: 20.0 }, 3);
+        let (v, label) = s.nominal_values();
+        assert_eq!(v, vec![0.0, 0.1, 0.2]);
+        assert!(label.contains("shear strain"));
+        let mut comp = [0.0; 12];
+        comp[0] = 3.0;
+        comp[1] = 4.0;
+        let (v, label) = speckle(comp, WarpMode::None, 3).nominal_values();
+        assert_eq!(v, vec![0.0, 2.5, 5.0]);
+        assert!(label.contains("px"));
+        comp[3] = -0.02;
+        assert_eq!(speckle(comp, WarpMode::None, 3).nominal_values().0, vec![0.0, 0.01, 0.02]);
+        let mut comp = [0.0; 12];
+        comp[0] = 1.0_f64.to_radians();
+        let (v, _) = speckle(comp, WarpMode::Rotation, 3).nominal_values();
+        assert!((v[2] - 1.0).abs() < 1e-12);
+        let mut s = speckle([0.0; 12], WarpMode::None, 3);
+        s.progression = Progression::Noise;
+        s.noise_pos = 0.5;
+        let (v, label) = s.nominal_values();
+        assert_eq!(v, vec![0.0, 0.25, 0.5]);
+        assert!(label.starts_with("Position"));
+        s.noise_int = 0.02;
+        let (v, label) = s.nominal_values();
+        assert_eq!(v, vec![0.0, 0.01, 0.02]);
+        assert!(label.contains("position noise also applied"));
     }
 }

@@ -24,10 +24,8 @@ sequence = gp.load(str(OUTPUT / "sequence.pyv"))
 # 1. Place the particles
 # ---------------------------------------------------------------------------
 print("=== 1. Placing particles ===")
-m0 = sequence.mesh_solution_at(0)
-coords, volumes = gp.field_distribute_particles(nodes=m0.nodes, elements=m0.elements, depth=1.0)
-print(f"{len(volumes)} particles, one per triangle of the first mesh")
-field = gp.Field(sequence, track=True, depth=1.0, coordinates=coords, volumes=volumes)
+field = gp.Field(sequence, description="lagrangian", depth=1.0)
+print(f"{field.n_particles} particles, one per triangle of the first mesh")
 
 # ---------------------------------------------------------------------------
 # 2. Solve
@@ -36,18 +34,18 @@ print("\n=== 2. Solving ===")
 field.solve()
 print(field)
 p0 = field.particle_at(0)
-print(f"  particle 0 ends with shear strain eps_xy = {p0.strains[-1, 5]:.5f}")
+print(f"  particle 0 ends with shear strain eps_xy = {p0.strain()[-1, 2]:.5f}")
 
 field.inspect()  # Where the particles are.
 print("\nMaximum shear strain (gamma_max) over the whole test - uniform here,")
 print("as the whole image was sheared evenly:")
 field.contour("gamma_max")
-print("The same over one step (image 2 to 3), as a rate in /s:")
-field.contour("gamma_max", increment=2, mode="sequential", rate=True)
-print("Volumetric strain (ep_vol): about zero, as shear does not change area:")
-field.contour("ep_vol")
-field.history(particle_index=0, quantity="strains")  # One particle's strains against time.
-field.trace(quantity="warps", component=0)  # All paths, coloured by u.
+print("The same over one step (image 1 to 2), as a rate in /s:")
+field.contour("gamma_max_rate", image_range=(1, 3))
+print("Volumetric strain (eps_vol): about zero, as shear does not change area:")
+field.contour("eps_vol")
+field.history(["eps_xx", "eps_yy", "eps_xy"], particle_index=0)  # One particle's strains against time.
+field.trace("u")  # All paths, each step coloured by its horizontal displacement.
 
 # ---------------------------------------------------------------------------
 # 3. Save and reload

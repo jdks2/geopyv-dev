@@ -84,7 +84,7 @@ pub(crate) struct ScreenInput<'a> {
     pub nodes: &'a Array2<f64>,
     pub neighbours: &'a [Vec<usize>],
     /// Moving warps `(N, ≥ 6)`; only the order-1 part is used.
-    pub p: &'a Array2<f64>,
+    pub warps: &'a Array2<f64>,
     pub usable: &'a [bool],
     pub local_mask: &'a LocalMask,
     pub global_mask: Option<ArrayView2<'a, u8>>,
@@ -194,7 +194,7 @@ fn build_node(
     let (s, p_still) = match (inp.still, still_index) {
         (Some(still), Some(index)) => {
             let k = index.nearest(coord);
-            let sp = &still.solution.p;
+            let sp = &still.solution.warps;
             let pk: Vec<f64> = (0..6).map(|c| sp[[k, c]]).collect();
             let d = [coord[0] - still.solution.nodes[[k, 0]], coord[1] - still.solution.nodes[[k, 1]]];
             let pc = shift_warp(&pk, d);
@@ -432,7 +432,7 @@ pub(crate) fn seed_patch_sigma(inp: &ScreenInput) -> Option<f64> {
         let coord = [inp.nodes[[i, 0]], inp.nodes[[i, 1]]];
         let Ok(sub) = Subset::new(coord, inp.local_mask, inp.global_mask, Arc::clone(inp.f_img), Arc::clone(inp.g_img), 1)
         else { continue };
-        let p: Vec<f64> = (0..6).map(|k| inp.p[[i, k]]).collect();
+        let p: Vec<f64> = (0..6).map(|k| inp.warps[[i, k]]).collect();
         let Ok(e) = sub.residual_with(&p) else { continue };
         ss += e.iter().map(|v| v * v).sum::<f64>() * sub.delta_f * sub.delta_f / 2.0;
         dof += e.len() as f64 - 6.0;
@@ -549,8 +549,8 @@ pub(crate) fn screen(inp: &ScreenInput) -> Result<ScreenOutput, Error> {
                     let t4 = bvb(&ba, &vac, &bc);
                     let s: [[f64; 2]; 2] = std::array::from_fn(|r| std::array::from_fn(|cc| t1[r][cc] + t2[r][cc] - t3[r][cc] - t4[r][cc]));
                     let s = [[s[0][0], 0.5 * (s[0][1] + s[1][0])], [0.5 * (s[0][1] + s[1][0]), s[1][1]]];
-                    let pi: Vec<f64> = (0..6).map(|q| inp.p[[i, q]]).collect();
-                    let pj: Vec<f64> = (0..6).map(|q| inp.p[[j, q]]).collect();
+                    let pi: Vec<f64> = (0..6).map(|q| inp.warps[[i, q]]).collect();
+                    let pj: Vec<f64> = (0..6).map(|q| inp.warps[[j, q]]).collect();
                     let e = mismatch(&pi, &pj, dd);
                     let mahal = solve_dense(vec![s[0][0], s[0][1], s[1][0], s[1][1]], 2, &e)
                         .map_or(f64::NAN, |x| e[0] * x[0] + e[1] * x[1]);

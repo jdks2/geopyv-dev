@@ -14,6 +14,7 @@ mod colormap;
 mod draw;
 mod field_tab;
 mod field_view;
+mod help;
 mod image_viewer;
 mod main_window;
 mod mesh_tab;

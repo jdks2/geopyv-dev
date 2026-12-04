@@ -28,7 +28,7 @@ pub enum Error {
     InvalidMagic,
 
     /// `.pyv` file has a format version that this library cannot read.
-    #[error("unsupported .pyv format version {0}; expected 1 or 2")]
+    #[error("unsupported .pyv format version {0:#04x}: this geopyv-dev reads only its own format (0x1b); files from earlier versions must be re-solved")]
     UnsupportedVersion(u8),
 
     /// Solve-dependent data was requested before `solve()` was called.

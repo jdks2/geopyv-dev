@@ -1,4 +1,4 @@
-"""Adaptive masking (solver_options={"masking": "adaptive"}) on Mesh and Sequence.
+"""Adaptive masking (subset_adaptivity=True) on Mesh and Sequence.
 
 Synthetic images through gp.Speckle: a rigid translation over three frames, so
 frames 0 -> 1 form a still pair (rigid motion is allowed) and nothing should
@@ -19,29 +19,23 @@ _SEED = [150.0, 150.0]
 @pytest.fixture(scope="module")
 def frames(tmp_path_factory):
     d = tmp_path_factory.mktemp("adaptive")
-    comp = [0.0] * 12
-    comp[0] = 1.0
-    sp = _core.Speckle(
-        image_cfg={"image_dir": str(d), "name": "frame", "image_size": (300, 300), "file_format": ".png"},
-        speckle_cfg={"speckle_size": 3.0, "speckle_number": 4000},
-        progression="deformation",
-        deformation_cfg={"comp": comp},
-        noise_cfg=(0.0, 0.01),            # intensity noise, fraction of full scale (~2 grey levels)
-        scale_cfg={"scale": "lin", "n": 3},
-    )
+    sp = gp.Speckle(str(d), "frame", 3, material=gp.speckle.material.Synthetic(3.0, 4000),
+                    deformation=gp.speckle.deformation.Uniform(displacement=(1.0, 0.0)),
+                    image_size=(300, 300),
+                    intensity_noise=0.01)          # fraction of full scale (~2 grey levels)
     sp.solve(seed=1)
     paths = sorted(str(p) for p in d.glob("frame_*.png"))
     assert len(paths) == 3
     return d, paths
 
 
-def _mesh(f, g, noise=None):
-    return gp.Mesh(_BOUNDARY, 40, gp.Image(filepath=f), gp.Image(filepath=g), time=(0, 1), noise=noise)
+def _mesh(f, g, still_pair=None):
+    return gp.Mesh(_BOUNDARY, 40, gp.Image(path=f), gp.Image(path=g), time=(0, 1), still_pair=still_pair)
 
 
 def _solve(m, masking="adaptive", **kw):
-    m.solve(gp.Mask(mask_type="local", shape="circle", size=15), _SEED, tolerance=0.5,
-            solver_options={"masking": masking}, **kw)
+    m.solve(gp.Mask(mask_type="local", shape="circle", size=15), _SEED, min_c_zncc=0.5,
+            subset_adaptivity=masking == "adaptive", **kw)
 
 
 def test_mesh_defaults_to_three_node_elements(frames):
@@ -53,19 +47,19 @@ def test_uniform_solve_has_no_record(frames):
     _, p = frames
     m = _mesh(p[0], p[2])
     _solve(m, "uniform")
-    assert m.seams is None
+    assert m._seams is None
 
 
 def test_adaptive_with_still_pair(frames):
     _, p = frames
     still = _mesh(p[0], p[1])
     _solve(still, "uniform")
-    m = _mesh(p[0], p[2], noise=still)
+    m = _mesh(p[0], p[2], still_pair=still)
     _solve(m)
-    s = m.seams
-    n = len(m.nodes)
+    s = m._seams
+    n = len(m.positions)
     assert s["noise_source"] == "still pair"
-    assert np.asarray(m.p).shape == (n, 12)
+    assert np.asarray(m._warps).shape == (n, 12)        # adaptive meshes hold order-2 subsets too
     assert np.asarray(s["sent"]).shape == (n,) and np.asarray(s["still_mismatch"]).shape == (n,)
     assert np.all(np.isfinite(np.asarray(m.displacements)))
 
@@ -75,22 +69,21 @@ def test_adaptive_forces_subset_order_one(frames):
     m = _mesh(p[0], p[2])
     with pytest.warns(UserWarning, match="subset_order=1"):
         _solve(m, subset_order=2)
-    assert m.seams is not None
+    assert m._seams is not None
 
 
-def test_masking_rejects_unknown_values(frames):
+def test_old_masking_argument_rejected(frames):
     _, p = frames
     m = _mesh(p[0], p[2])
-    for bad in ("zonal", "bogus"):
-        with pytest.raises(ValueError):
-            _solve(m, bad)
+    with pytest.raises(TypeError):
+        m.solve(gp.Mask(mask_type="local", shape="circle", size=15), _SEED, masking="adaptive")
 
 
 def test_seed_patch_noise_without_still_pair(frames):
     _, p = frames
     m = _mesh(p[0], p[2])
     _solve(m)
-    src = m.seams["noise_source"]
+    src = m._seams["noise_source"]
     assert src.startswith("seed patch")
     sigma = float(src.split("(")[1].split()[0])
     assert 1.0 < sigma < 3.5, src          # images carry ~2 grey levels
@@ -102,46 +95,47 @@ def test_plot_errors_without_adaptive_solve(frames):
     _, p = frames
     m = _mesh(p[0], p[2])
     _solve(m, "uniform")
-    for q in ("noise", "still_mismatch", "correction"):
-        with pytest.raises(ValueError, match="adaptive"):
+    for q in ("_noise", "_still_mismatch", "_correction"):
+        with pytest.raises(ValueError, match="subset_adaptivity"):
             m.contour(q, show=False)
-    with pytest.raises(ValueError, match="adaptive"):
+    with pytest.raises(ValueError, match="subset_adaptivity"):
         m.inspect(seams="actions", show=False)
     m2 = _mesh(p[0], p[2])
     _solve(m2)                       # seed-patch noise: no still pair
     with pytest.raises(ValueError, match="still pair"):
-        m2.contour("still_mismatch", show=False)
-    m2.contour("noise", show=False)
+        m2.contour("_still_mismatch", show=False)
+    m2.contour("_noise", show=False)
     m2.inspect(seams="scores", show=False)
 
 
 def test_subset_adaptive_and_order_two_rebuilt(frames):
     _, p = frames
-    f, g = gp.Image(filepath=p[0]), gp.Image(filepath=p[2])
+    f, g = gp.Image(path=p[0]), gp.Image(path=p[2])
     m = gp.Mask(mask_type="local", shape="circle", size=15)
     s = gp.Subset([150.0, 150.0], m, f, g, time=(0, 1))
-    s.solve(max_norm=1e-5, tolerance=0.0)
-    assert s.seams is None
+    s.solve(max_update_norm=1e-5, min_c_zncc=0.0)
+    assert s._seams is None and s.subset_adaptivity is False
     s = gp.Subset([150.0, 150.0], m, f, g, subset_order=2, time=(0, 1))
     with pytest.warns(UserWarning, match="subset_order=1"):
-        s.solve(max_norm=1e-5, tolerance=0.0, solver_options={"masking": "adaptive"})
-    assert s.seams is not None
+        s.solve(max_update_norm=1e-5, min_c_zncc=0.0, subset_adaptivity=True)
+    assert s._seams is not None and s.subset_adaptivity is True
+    assert s.subset_order == 1
     import matplotlib
     matplotlib.use("Agg")
     s.inspect(seams=True, show=False)
-    with pytest.raises(ValueError):
-        s.solve(solver_options={"preconditioning": "RG"})
+    with pytest.raises(TypeError):
+        s.solve(preconditioning="RG")
 
 
 def test_sequence_uses_frames_zero_one_for_noise(frames):
     d, _ = frames
     seq = gp.Sequence(str(d), _BOUNDARY, 40, time=1.0)
-    seq.solve(local_mask=gp.Mask(mask_type="local", shape="circle", size=15), seed_coord=_SEED,
-              tolerance=0.5, solver_options={"masking": "adaptive"})
-    ms = seq.mesh_solutions
+    seq.solve(local_mask=gp.Mask(mask_type="local", shape="circle", size=15), seed_position=_SEED,
+              min_c_zncc=0.5, subset_adaptivity=True)
+    ms = [seq.mesh_at(i) for i in range(seq.n_pairs)]
     assert len(ms) == 2
-    assert ms[0].seams is None                      # the still pair: noise only
-    assert ms[1].seams["noise_source"] == "still pair"
+    assert ms[0]._seams is None                      # the still pair: noise only
+    assert ms[1]._seams["noise_source"] == "still pair"
 
 
 # ---------------------------------------------------------------------------
@@ -169,11 +163,11 @@ def test_golden_band_sequence():
     matplotlib.use("Agg")
     gold = np.load(_GOLDEN)
     boundary = np.array([[301.0, 301.0], [1701.0, 301.0], [1701.0, 1701.0], [301.0, 1701.0]])
-    seq = gp.Sequence(_IMG, gp.PathRegion(nodes=boundary, hard=False), 8000, time=1.0)
-    seq.solve(local_mask=gp.Mask(mask_type="local", shape="circle", size=40), seed_coord=[1651.0, 1651.0],
-              tolerance=0.75, solver_options={"masking": "adaptive"})
-    mesh = seq.mesh_solutions[1]
-    s = mesh.seams
+    seq = gp.Sequence(_IMG, gp.PathRegion(boundary, region_mask_subsets=False), 8000, time=1.0)
+    seq.solve(local_mask=gp.Mask(mask_type="local", shape="circle", size=40), seed_position=[1651.0, 1651.0],
+              min_c_zncc=0.75, subset_adaptivity=True)
+    mesh = seq.mesh_at(1)
+    s = mesh._seams
     assert len(s["sent"]) == int(gold["n"])
     assert np.array_equal(np.flatnonzero(s["flagged"]), gold["flagged"])
     assert np.array_equal(np.flatnonzero(s["sent"]), gold["sent"])
@@ -185,9 +179,9 @@ def test_golden_band_sequence():
     for k, want in zip(gold["action_names"], gold["action_counts"]):
         assert abs(counts[k] - int(want)) <= 5, (k, counts[k], int(want))
     # The plots run on a real adaptive solve.
-    for q in ("noise", "still_mismatch", "correction"):
+    for q in ("_noise", "_still_mismatch", "_correction"):
         mesh.contour(q, show=False)
     mesh.inspect(seams="actions", sent=True, show=False)
     mesh.inspect(seams="scores", show=False)
     k = int(np.flatnonzero([a == "cut" for a in s["action"]])[0])
-    mesh.inspect(subset_idx=k, show=False)
+    mesh.inspect(subset_index=k, show=False)

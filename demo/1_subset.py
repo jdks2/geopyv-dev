@@ -21,8 +21,8 @@ IMAGES = HERE / "images" / "shear"
 OUTPUT = HERE / "output"
 OUTPUT.mkdir(exist_ok=True)
 
-f_img = gp.Image(filepath=str(IMAGES / "shear_0.png"))  # reference
-g_img = gp.Image(filepath=str(IMAGES / "shear_4.png"))  # target
+f_img = gp.Image(path=str(IMAGES / "shear_0.png"))  # reference
+g_img = gp.Image(path=str(IMAGES / "shear_4.png"))  # target
 local_mask = gp.Mask(mask_type="local", shape="circle", size=30)
 
 # ---------------------------------------------------------------------------
@@ -30,16 +30,15 @@ local_mask = gp.Mask(mask_type="local", shape="circle", size=30)
 # ---------------------------------------------------------------------------
 print("=== 1. Building a subset ===")
 subset = gp.Subset(
-    coord=[400.0, 650.0],  # Centre [x, y] in the reference image, px (x right, y down).
+    position=[400.0, 650.0],  # Centre [x, y] in the reference image, px (x right, y down).
     local_mask=local_mask,  # Its shape and size (here a circle of radius 30 px).
-    f_img=f_img,  # Reference image.
-    g_img=g_img,  # Target image.
+    reference_image=f_img,
+    target_image=g_img,
     subset_order=1,  # 1: the patch may stretch and shear uniformly; 2: also bend.
 )
 print(subset)
 print("Before solving, check the template has enough texture to be found again:")
-print(f"  sigma_intensity = {subset.sigma_intensity:.1f}  (brightness spread; above ~15 is healthy)")
-print(f"  SSSIG           = {subset.sssig:.2e}  (strength of brightness gradients; above ~1e5 is healthy)")
+print(f"  pixel_intensity_std = {subset.pixel_intensity_std:.1f}  (brightness spread; above ~15 is healthy)")
 subset.inspect()  # The template on the reference image.
 
 # ---------------------------------------------------------------------------
@@ -47,17 +46,18 @@ subset.inspect()  # The template on the reference image.
 # ---------------------------------------------------------------------------
 print("\n=== 2. Solving ===")
 print("The solver starts from a guess (no motion) and improves the warp step by")
-print("step until the change is below max_norm or max_iterations is reached.")
+print("step until the update is below max_update_norm or max_iterations is reached.")
 subset.solve(
     solver="icgn",  # "icgn" (fast, the usual choice) or "fagn".
-    max_norm=1e-3,  # Stop when the warp changes by less than this.
+    max_update_norm=1e-5,  # Stop when an update is smaller than this.
     max_iterations=50,
-    tolerance=0.75,  # Lowest C_ZNCC accepted as a match.
+    min_c_zncc=0.75,  # Lowest C_ZNCC accepted as a match.
 )
 print(subset)
-p = subset.p
-print(f"  displacement u, v: {p[0]:.3f}, {p[1]:.3f} px")
-print(f"  gradients du/dx, dv/dx, du/dy, dv/dy: {p[2]:.4f}, {p[3]:.4f}, {p[4]:.4f}, {p[5]:.4f}")
+u, v = subset.displacement
+g = subset.displacement_gradient  # g[i][j] = du_i/dx_j
+print(f"  displacement u, v: {u:.3f}, {v:.3f} px")
+print(f"  gradients du/dx, du/dy, dv/dx, dv/dy: {g[0][0]:.4f}, {g[0][1]:.4f}, {g[1][0]:.4f}, {g[1][1]:.4f}")
 print(f"  C_ZNCC:            {subset.c_zncc:.5f}")
 print(f"  iterations:        {subset.iterations} (converged: {subset.converged})")
 print("The images were sheared with du/dy = dv/dx = 0.01 about the centre (500, 500),")

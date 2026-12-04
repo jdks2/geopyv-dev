@@ -15,7 +15,7 @@ With these, image positions convert to millimetres on the specimen face.
 Take at least 10 photographs of the board, tilted and moved about, through
 the viewing window at the test's focus, aperture and zoom, and do not touch
 the camera settings afterwards. One photograph with the board flat on the
-specimen face sets the object coordinates (ext_id).
+specimen face sets the object coordinates (object_plane_image_index).
 
 Needs OpenCV: pip install "geopyv_dev[calibration]". images/calibration/
 holds example board photographs; replace them with your own.
@@ -40,45 +40,50 @@ if not CALIBRATION.is_dir() or not any(CALIBRATION.iterdir()):
 # ---------------------------------------------------------------------------
 print("=== 1. The board ===")
 cal = gp.Calibration(
-    calibration_dir=str(CALIBRATION),
-    common_name="",  # Use images whose names start with this ("" = all).
-    file_format=".jpg",
-    # Squares across, squares down, square side, marker side. The lengths set
-    # the units of every calibrated result - here millimetres.
-    board_parameters=(29, 18, 10, 8),
+    str(CALIBRATION),
+    "",  # Use images whose names start with this ("" = all).
+    board_columns=29,  # Squares across.
+    board_rows=18,  # Squares down.
+    square_length=10,  # Side of a chessboard square ...
+    marker_length=8,  # ... and of a marker, in `units`.
+    units="mm",  # The unit of the two lengths and of every calibrated result.
+    extension=".jpg",  # These example photos are JPEG (a warning says so); PNG is the default.
 )
+cal.board()  # The board these settings describe: compare it with the printed one.
 
 # ---------------------------------------------------------------------------
 # 2. Solve
 # ---------------------------------------------------------------------------
 print("=== 2. Solving (finding the board in every image, then fitting the camera) ===")
 cal.solve(
-    ext_id=None,  # Number in the name of the board-on-specimen photo (None: the last used).
-    binary_threshold=110,  # Grey level to binarise at before finding markers (None: off).
-    acceptance_threshold=50,  # Images with fewer corners found are left out.
+    object_plane_image_index=None,  # Position among the accepted photos of the board-on-specimen one (None: the last).
+    binarisation_threshold=110,  # Grey level to binarise at before finding markers (None: off).
+    min_corners=50,  # Images with fewer corners found are left out.
 )
-k = cal.params.intmat
+camera = cal.camera_model  # The result: lens + the specimen-face plane, in mm.
+k = camera.intrinsic_matrix
+print(f"  photos used:    {len(cal.accepted_images)}")
 print(f"  focal length:   {k[0, 0]:.0f}, {k[1, 1]:.0f} px")
 print(f"  image centre:   {k[0, 2]:.0f}, {k[1, 2]:.0f} px")
-print(f"  lens distortion k1, k2, p1, p2, k3: {np.round(cal.params.dist, 4)}")
+print(f"  lens distortion k1, k2, p1, p2, k3: {np.round(camera.distortion_coefficients, 4)}")
 
 cal.inspect(image_index=0)  # The corners found in one image.
-cal.visualise()  # Corners from every image: they should cover the whole frame.
-cal.contour(quantity="R")  # How far the lens moves each corner, px.
-cal.error(quantity="R")  # Found corner vs. where the camera model puts it: should be small.
+cal.coverage()  # Corners from every image: they should cover the whole frame.
+cal.contour("distortion_magnitude")  # How far the lens moves each corner, px.
+cal.contour("reprojection_error_magnitude")  # Found corner vs. where the model puts it: should be small.
 
 # ---------------------------------------------------------------------------
 # 3. Use it
 # ---------------------------------------------------------------------------
 print("\n=== 3. Pixels to millimetres ===")
 img_pts = np.array([[500.0, 500.0], [1500.0, 1000.0]])
-obj_pts = cal.params.i2o(img_pts)  # image -> object (mm); o2i goes back.
+obj_pts = camera.image_to_object(img_pts)  # image -> object (mm); object_to_image goes back.
 for a, b in zip(img_pts, obj_pts):
     print(f"  pixel ({a[0]:.0f}, {a[1]:.0f}) -> ({b[0]:.2f}, {b[1]:.2f}) mm")
-print(f"  round trip error: {np.abs(cal.params.o2i(obj_pts) - img_pts).max():.1e} px")
-print("A Field solved with field.solve(calibration=cal.params) has its positions")
-print('and displacements in mm; mesh.contour("u", calibration=cal.params) plots')
-print("a mesh's displacements in mm.")
+print(f"  round trip error: {np.abs(camera.object_to_image(obj_pts) - img_pts).max():.1e} px")
+print("A Field solved with field.solve(calibration=cal) has its positions and")
+print('displacements in mm; mesh.contour("u", calibration=cal) plots a mesh\'s')
+print("displacements in mm.")
 
 path = OUTPUT / "calibration.pyv"
 cal.save(str(path))

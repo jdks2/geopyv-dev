@@ -1,10 +1,10 @@
 """Build the adaptive-masking figures for docs/tutorials/03_mesh.rst:
 
-- ``adaptive_neighbour_check.png``: the still-pair screen. A node's own warp
+- ``adaptive_neighbour_check.png``: the still-pair screen. A subset's own displacement and gradient
   predicts its neighbour's displacement; the tolerance circle is what noise
   alone allows. (a) Uniform ground: the neighbour lands inside. (b) A band
   between them: it lands outside, so both go on to the tests.
-- ``adaptive_flow.png``: what happens to one node, from the screen through the
+- ``adaptive_flow.png``: what happens to one subset, from the screen through the
   tests, the corrections and the move of cut subsets — reflects src/screen.rs, src/seam.rs and
   Mesh::adaptive_masking.
 """
@@ -56,9 +56,9 @@ def build_neighbour_check():
         ax.axis("off")
         ax.set_title(title, fontsize=TEXT_SIZE + 2)
     handles = [plt.Line2D([], [], color="k", lw=1.6, label="A's measured displacement"),
-               plt.Line2D([], [], color="#555555", lw=1.2, ls="--", label="B's displacement predicted from A's warp"),
+               plt.Line2D([], [], color="#555555", lw=1.2, ls="--", label="B's displacement predicted from A's displacement and gradient"),
                plt.Line2D([], [], color="#4a6fa5", marker="o", ls="", mfc="#e7f3ff", ms=10,
-                          label="tolerance: what noise alone allows (from frames 0–1)"),
+                          label="tolerance: what noise alone allows (from images 0–1)"),
                plt.Line2D([], [], color=GOOD_COLOR, lw=1.8, label="B's measured displacement")]
     fig.legend(handles=handles, loc="lower center", ncol=2, fontsize=TEXT_SIZE + 1, frameon=False,
                bbox_to_anchor=(0.5, -0.06))
@@ -75,11 +75,11 @@ def build_flow():
     fig.patch.set_facecolor("white")
     cx = 5.0
 
-    box(ax, (cx, 25), 6.8, 1.0, "Plain order-1 solve of every node (Mesh::solve as usual)")
+    box(ax, (cx, 25), 6.8, 1.0, "Plain order-1 solve of every subset (Mesh.solve as usual)")
     box(ax, (cx, 23.1), 6.8, 1.9,
-        "Screen: for each pair of neighbours, does A's warp predict B?\n"
+        "Screen: for each pair of neighbours, does A's displacement and\ngradient predict B?\n"
         "mismatch beyond the noise tolerance (noise from the still pair,\n"
-        "frames 0–1, or a patch around the seed) and beyond 0.01 px of\n"
+        "images 0–1, or a patch around the seed) and beyond 0.01 px of\n"
         "under-fit → flag both; then keep ⅓ / add ⅔ of neighbours")
     d_sent = diamond(ax, (cx, 20.6), 4.6, 1.6, "Sent on?")
     box(ax, (8.7, 20.6), 2.2, 0.9, "keep the\nplain solve", color="#e7f3ff")
@@ -93,13 +93,13 @@ def build_flow():
     jx = cx - 1.0
     box(ax, (jx, 13.4), 5.2, 1.2, "Cut: mask the far side of the line\n(3 px gap) and re-solve")
     box(ax, (jx, 11.1), 5.2, 1.9,
-        "Move node and subset to the middle of\nthe pixels it keeps (as far as the mesh\nallows; along the edge on a boundary,\nnot at a corner) and re-solve there",
+        "Move the subset to the middle of\nthe pixels it keeps (as far as the mesh\nallows; along the edge on a boundary,\nnot at a corner) and re-solve there",
         color=LOOP_COLOR)
     box(ax, (jx, 8.4), 5.2, 1.9,
         "Pass 2, tests on the moved subset:\nsecond cut (narrow band, keeps \u2265 15 %;\nthen move and re-solve again),\norder 2 on the cut subset, or nothing")
     box(ax, (cx, 5.6), 6.8, 1.3,
-        "Mesh updated: final warps (12 columns), moved node positions;\n"
-        "mesh.seams keeps the plain solve and every node's record", color="#e7f3ff")
+        "Mesh updated: final results (second gradients where order 2),\n"
+        "moved subset positions; the plain solve is kept for inspect()", color="#e7f3ff")
 
     arrow(ax, (cx, 24.5), (cx, 24.05))
     arrow(ax, (cx, 22.15), (cx, 21.4))
@@ -115,7 +115,7 @@ def build_flow():
     arrow(ax, (jx, 12.8), (jx, 12.05))
     arrow(ax, (jx, 10.15), (jx, 9.35))
     arrow(ax, (jx, 7.45), (jx, 6.25))
-    ax.set_title("Adaptive masking — solver_options={'masking': 'adaptive'}", fontsize=11, pad=14)
+    ax.set_title("Adaptive masking — subset_adaptivity=True", fontsize=11, pad=14)
     return fig
 
 

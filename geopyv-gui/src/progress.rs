@@ -45,7 +45,7 @@ impl<'a, F: Fn(f32, &str) + Sync> GuiProgress<'a, F> {
         let msg = if label.is_empty() {
             format!("Solving subset {done}/{n}\u{2026}")
         } else {
-            format!("Frame {}/{n_pairs} ({label}): subset {done}/{n}\u{2026}", pair + 1)
+            format!("Pair {}/{n_pairs} ({label}): subset {done}/{n}\u{2026}", pair + 1)
         };
         (self.report)(self.start + (self.end - self.start) * frac, &msg);
     }

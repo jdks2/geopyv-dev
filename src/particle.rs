@@ -5,8 +5,8 @@
 //!
 //! # Architecture
 //!
-//! - Pure-math free functions (`local_coordinates`, `shape_function`,
-//!   `warp_increment`, `element_locator`, `strain_def`) are exposed `pub` so
+//! - Pure-math free functions (`barycentric_coordinates`,
+//!   `displacement_increment`, `locate_element`, `accumulated_strains`) are exposed `pub` so
 //!   they can be called by [`crate::field`] and tested in unit tests.
 //! - [`Particle`] owns the accumulated state arrays; [`ParticleConfig`] holds
 //!   solve parameters.
@@ -33,9 +33,10 @@ use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    calibration::CalibrationParams,
+    calibration::CameraModel,
+    displacement::{Displacements, PointDisplacement},
     masks::MaskShape,
-    mesh::MeshSolution,
+    mesh::{shape_functions, MeshSolution},
     sequence::SequenceSolution,
     Error,
 };
@@ -132,7 +133,7 @@ impl ParticleSource {
 /// determinant (= 2 × signed area of the triangle).  `zeta >= 0 && eta >= 0
 /// && theta >= 0` iff `coordinate` is inside (or on the boundary of) the
 /// triangle.
-pub fn local_coordinates(
+pub fn barycentric_coordinates(
     coordinate: [f64; 2],
     element_nodes: ArrayView2<f64>,
 ) -> (f64, f64, f64, f64) {
@@ -183,64 +184,7 @@ fn det3(
         + a02 * (a10 * a21 - a11 * a20)
 }
 
-/// Evaluate element shape functions and their derivatives.
-///
-/// Replicates `Particle._shape_function`.
-///
-/// # Returns
-/// * `n`   — shape values, length 3 (order-1) or 6 (order-2)
-/// * `dn`  — `(2, 3 or 6)` first derivatives w.r.t. (zeta, eta)
-/// * `d2n` — `Some((3, 6))` second derivatives (order-2 only), else `None`
-pub fn shape_function(
-    mesh_order: u8,
-    zeta: f64,
-    eta: f64,
-    theta: f64,
-) -> (Array1<f64>, Array2<f64>, Option<Array2<f64>>) {
-    if mesh_order == 1 {
-        let n = Array1::from_vec(vec![zeta, eta, theta]);
-        #[rustfmt::skip]
-        let dn = Array2::from_shape_vec(
-            (2, 3),
-            vec![1.0, 0.0, -1.0, 0.0, 1.0, -1.0],
-        ).unwrap();
-        (n, dn, None)
-    } else {
-        let n = Array1::from_vec(vec![
-            zeta  * (2.0 * zeta  - 1.0),
-            eta   * (2.0 * eta   - 1.0),
-            theta * (2.0 * theta - 1.0),
-            4.0 * zeta * eta,
-            4.0 * eta  * theta,
-            4.0 * theta * zeta,
-        ]);
-        #[rustfmt::skip]
-        let dn = Array2::from_shape_vec(
-            (2, 6),
-            vec![
-                4.0*zeta - 1.0,  0.0,             1.0 - 4.0*theta,
-                4.0*eta,         -4.0*eta,         4.0*(theta - zeta),
-                0.0,             4.0*eta - 1.0,   1.0 - 4.0*theta,
-                4.0*zeta,        4.0*(theta - eta), -4.0*zeta,
-            ],
-        ).unwrap();
-        #[rustfmt::skip]
-        let d2n = Array2::from_shape_vec(
-            (3, 6),
-            vec![
-                4.0, 0.0, 4.0, 0.0,  0.0, -8.0,
-                0.0, 0.0, 4.0, 4.0, -4.0, -4.0,
-                0.0, 4.0, 4.0, 0.0, -8.0,  0.0,
-            ],
-        ).unwrap();
-        (n, dn, Some(d2n))
-    }
-}
-
-/// Compute the warp increment for a particle at `coordinate`.
-///
-/// Replicates `Particle._warp_increment` (without the plotting-coordinates
-/// side-effect).
+/// The [`displacement_increment`] in the warp layout.
 ///
 /// # Arguments
 /// * `coordinate`     — current particle position [x, y]
@@ -251,7 +195,7 @@ pub fn shape_function(
 /// # Returns
 /// Warp increment vector of length `6 * mesh_order`:
 /// `[u, v, du/dx, dv/dx, du/dy, dv/dy, (6 higher-order terms for order-2)]`
-pub fn warp_increment(
+fn shape_function_warp(
     coordinate: [f64; 2],
     element_nodes: ArrayView2<f64>,
     element_disps: ArrayView2<f64>,
@@ -260,8 +204,8 @@ pub fn warp_increment(
     let p_len = 6 * mesh_order as usize;
     let mut warp_inc = Array1::<f64>::zeros(p_len);
 
-    let (zeta, eta, theta, det_denom) = local_coordinates(coordinate, element_nodes);
-    let (n, dn, d2n_opt) = shape_function(mesh_order, zeta, eta, theta);
+    let (zeta, eta, theta, det_denom) = barycentric_coordinates(coordinate, element_nodes);
+    let (n, dn, d2n_opt) = shape_functions(mesh_order, zeta, eta, theta);
 
     // Interpolated displacement: warp_inc[0:2] = N @ u
     let disp = n.dot(&element_disps);   // (6or3,) dot (6or3, 2) → (2,)
@@ -311,6 +255,50 @@ pub fn warp_increment(
     warp_inc
 }
 
+/// The displacement increment at `coordinate` from the node displacements of
+/// its element, through the element shape functions (the `mesh` strain
+/// method). Replicates `Particle._warp_increment` (without the
+/// plotting-coordinates side-effect).
+///
+/// * `element_nodes` — `(3 or 6, 2)` node positions for the element
+/// * `element_disps` — `(3 or 6, 2)` node displacements for the element
+/// * `mesh_order`    — 1 or 2 (2 adds the second gradient)
+pub fn displacement_increment(
+    coordinate: [f64; 2],
+    element_nodes: ArrayView2<f64>,
+    element_disps: ArrayView2<f64>,
+    mesh_order: u8,
+) -> PointDisplacement {
+    PointDisplacement::from_warp(shape_function_warp(coordinate, element_nodes, element_disps, mesh_order).view())
+}
+
+/// The displacement increment at `coordinate` from the meshless (IRLS-robust
+/// MLS) fit to the node displacements; see `meshless_warp`. Affine only: the
+/// second gradient is zero for `order == 2`.
+pub fn meshless_displacement_increment(
+    coordinate: [f64; 2],
+    nodes: ArrayView2<f64>,
+    warps: ArrayView2<f64>,
+    c_zncc: ArrayView1<f64>,
+    params: &MeshlessParams,
+    order: u8,
+) -> PointDisplacement {
+    let w = meshless_warp(coordinate, nodes, warps, c_zncc, params, 6 * order as usize);
+    PointDisplacement::from_warp(w.view())
+}
+
+/// The displacement increment at `coordinate` from the subsets that hold and
+/// keep it (the `overlapping_subsets` strain method); see `subsets_warp`.
+pub fn subsets_displacement_increment(coordinate: [f64; 2], mesh: &MeshSolution, order: u8) -> PointDisplacement {
+    PointDisplacement::from_warp(subsets_warp(coordinate, mesh, 6 * order as usize).view())
+}
+
+/// The displacement increment at `coordinate` from the subsets of its element
+/// (the `element_subsets` strain method); see `element_subsets_warp`.
+pub fn element_subsets_displacement_increment(coordinate: [f64; 2], mesh: &MeshSolution, order: u8) -> PointDisplacement {
+    PointDisplacement::from_warp(element_subsets_warp(coordinate, mesh, 6 * order as usize).view())
+}
+
 /// Invert a 2×2 matrix analytically.
 fn inv2x2(m: ArrayView2<f64>) -> Array2<f64> {
     let det = m[[0, 0]] * m[[1, 1]] - m[[0, 1]] * m[[1, 0]];
@@ -343,7 +331,7 @@ fn build_k_x_inv(dz: ArrayView2<f64>) -> Array2<f64> {
 // ---------------------------------------------------------------------------
 
 /// Fit-quality / neighbourhood-selection parameters for the meshless strain
-/// estimator (see [`meshless_warp_increment`]).
+/// estimator (see [`meshless_displacement_increment`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshlessParams {
     /// Neighbourhood search radius (pixels).
@@ -378,13 +366,13 @@ impl Default for MeshlessParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StrainMethod {
     /// Locate the containing mesh element and differentiate its shape
-    /// functions ([`warp_increment`]). Kept for comparison purposes.
+    /// functions ([`displacement_increment`]). Kept for comparison purposes.
     Mesh,
     /// Gather nearby mesh nodes (subsets) directly and fit a robust local
-    /// affine displacement field ([`meshless_warp_increment`]), ignoring
+    /// affine displacement field ([`meshless_displacement_increment`]), ignoring
     /// mesh element connectivity entirely.
     Meshless(MeshlessParams),
-    /// Average the warps of the subsets themselves ([`subsets_warp_increment`]):
+    /// Average the warps of the subsets themselves ([`subsets_displacement_increment`]):
     /// every subset whose template holds the point and whose cut lines
     /// (adaptive masking) leave it on the subset's own side, each evaluated
     /// at the point. Nothing is blended across a cut, and each subset's own
@@ -428,10 +416,10 @@ impl Default for StrainMethod {
 ///
 /// # Returns
 /// Warp increment vector of length `out_len` (`6 * mesh_order`), in the
-/// same layout as [`warp_increment`]: `[u, v, du/dx, dv/dx, du/dy, dv/dy,
+/// same layout as [`displacement_increment`]: `[u, v, du/dx, dv/dx, du/dy, dv/dy,
 /// 0, ..., 0]` — higher-order (order-2) terms are always zero, since the
 /// local fit is affine-only.
-pub fn meshless_warp_increment(
+fn meshless_warp(
     coordinate: [f64; 2],
     nodes: ArrayView2<f64>,
     p: ArrayView2<f64>,
@@ -520,16 +508,16 @@ pub fn meshless_warp_increment(
 /// centre as a fraction of its template radius (half-diagonal for a
 /// square). With no such subset the nearest subset's warp at the point is
 /// used. A mesh without template sizes (files from before they were
-/// stored) falls back to [`meshless_warp_increment`] with default
+/// stored) falls back to [`meshless_displacement_increment`] with default
 /// parameters.
 ///
 /// # Returns
-/// Warp increment of length `out_len`, laid out as [`warp_increment`]'s:
+/// Warp increment of length `out_len`, laid out as [`displacement_increment`]'s:
 /// `[u, v, du/dx, dv/dx, du/dy, dv/dy, 0, ..., 0]`.
-pub fn subsets_warp_increment(coordinate: [f64; 2], mesh: &MeshSolution, out_len: usize) -> Array1<f64> {
+fn subsets_warp(coordinate: [f64; 2], mesh: &MeshSolution, out_len: usize) -> Array1<f64> {
     let Some(rules) = SubsetRules::of(mesh) else {
-        return meshless_warp_increment(
-            coordinate, mesh.nodes.view(), mesh.p.view(), mesh.c_zncc.view(), &MeshlessParams::default(), out_len,
+        return meshless_warp(
+            coordinate, mesh.nodes.view(), mesh.warps.view(), mesh.c_zncc.view(), &MeshlessParams::default(), out_len,
         );
     };
     let v = rules.average(coordinate, mesh).unwrap_or_else(|| {
@@ -539,7 +527,7 @@ pub fn subsets_warp_increment(coordinate: [f64; 2], mesh: &MeshSolution, out_len
                 d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal)
             })
             .unwrap_or(0);
-        warp_at(mesh.p.row(nearest), coordinate[0] - mesh.nodes[[nearest, 0]], coordinate[1] - mesh.nodes[[nearest, 1]])
+        warp_at(mesh.warps.row(nearest), coordinate[0] - mesh.nodes[[nearest, 0]], coordinate[1] - mesh.nodes[[nearest, 1]])
     });
     padded(v, out_len)
 }
@@ -550,23 +538,23 @@ pub fn subsets_warp_increment(coordinate: [f64; 2], mesh: &MeshSolution, out_len
 /// Each element node's subset warp is evaluated at the point and weighted by
 /// the element's shape function there. A node is left out when its template
 /// does not hold the point or a cut line puts the point on its far side (the
-/// same rules as [`subsets_warp_increment`]), and the weights are shared out
+/// same rules as [`subsets_displacement_increment`]), and the weights are shared out
 /// again among the rest. An order-2 element uses its quadratic weights when no
 /// node is left out; otherwise the straight-line weights of the quarter of
 /// the element holding the point (quadratic weights go negative and cannot be
 /// shared out). With no qualifying element node: the average of all subsets
 /// that hold and keep the point; failing that, the nearest subset that keeps
 /// it. Gradients are the same weighted average of the subsets' own gradients.
-/// A mesh without template sizes falls back to [`subsets_warp_increment`].
+/// A mesh without template sizes falls back to [`subsets_displacement_increment`].
 ///
 /// # Returns
-/// Warp increment of length `out_len`, laid out as [`warp_increment`]'s:
+/// Warp increment of length `out_len`, laid out as [`displacement_increment`]'s:
 /// `[u, v, du/dx, dv/dx, du/dy, dv/dy, 0, ..., 0]`.
-pub fn element_warps_increment(coordinate: [f64; 2], mesh: &MeshSolution, out_len: usize) -> Array1<f64> {
+fn element_subsets_warp(coordinate: [f64; 2], mesh: &MeshSolution, out_len: usize) -> Array1<f64> {
     let Some(rules) = SubsetRules::of(mesh) else {
-        return subsets_warp_increment(coordinate, mesh, out_len);
+        return subsets_warp(coordinate, mesh, out_len);
     };
-    let (tri, _) = element_locator(coordinate, &mesh.nodes, &mesh.elements, &mesh.centroids);
+    let (tri, _) = locate_element(coordinate, &mesh.nodes, &mesh.elements, &mesh.centroids);
     let elem: Vec<usize> = mesh.elements.row(tri).to_vec();
     let x = |i: usize| [mesh.nodes[[i, 0]], mesh.nodes[[i, 1]]];
     let ok: Vec<bool> = elem
@@ -577,11 +565,11 @@ pub fn element_warps_increment(coordinate: [f64; 2], mesh: &MeshSolution, out_le
         })
         .collect();
     let corners = Array2::from_shape_fn((3, 2), |(k, j)| x(elem[k])[j]);
-    let (z, e, t, _) = local_coordinates(coordinate, corners.view());
+    let (z, e, t, _) = barycentric_coordinates(coordinate, corners.view());
     let mut w: Vec<f64> = if elem.len() == 3 {
         vec![z, e, t]
     } else if ok.iter().all(|&b| b) {
-        shape_function(2, z, e, t).0.to_vec()
+        shape_functions(2, z, e, t).0.to_vec()
     } else {
         // quarter of the order-2 element holding the point (corners 0, 1, 2;
         // mid-sides 3: 0-1, 4: 1-2, 5: 2-0), straight-line weights within it
@@ -589,7 +577,7 @@ pub fn element_warps_increment(coordinate: [f64; 2], mesh: &MeshSolution, out_le
         let sub = if z >= 0.5 { 0 } else if e >= 0.5 { 1 } else if t >= 0.5 { 2 } else { 3 };
         let loc = SUB[sub];
         let c = Array2::from_shape_fn((3, 2), |(k, j)| x(elem[loc[k]])[j]);
-        let (zz, ee, tt, _) = local_coordinates(coordinate, c.view());
+        let (zz, ee, tt, _) = barycentric_coordinates(coordinate, c.view());
         let mut w = vec![0.0; 6];
         for (k, wk) in loc.iter().zip([zz, ee, tt]) {
             w[*k] = wk;
@@ -606,7 +594,7 @@ pub fn element_warps_increment(coordinate: [f64; 2], mesh: &MeshSolution, out_le
         let mut acc = [0.0f64; 6];
         for (&i, &wk) in elem.iter().zip(&w) {
             if wk != 0.0 {
-                let wi = warp_at(mesh.p.row(i), coordinate[0] - x(i)[0], coordinate[1] - x(i)[1]);
+                let wi = warp_at(mesh.warps.row(i), coordinate[0] - x(i)[0], coordinate[1] - x(i)[1]);
                 for k in 0..6 {
                     acc[k] += wk * wi[k];
                 }
@@ -673,7 +661,7 @@ impl<'a> SubsetRules<'a> {
             if w <= 0.0 {
                 continue;
             }
-            let v = warp_at(mesh.p.row(i), dx, dy);
+            let v = warp_at(mesh.warps.row(i), dx, dy);
             for k in 0..6 {
                 acc[k] += w * v[k];
             }
@@ -698,7 +686,7 @@ impl<'a> SubsetRules<'a> {
             })
             .unwrap_or(order[0]);
         let (dx, dy) = off(i);
-        warp_at(mesh.p.row(i), dx, dy)
+        warp_at(mesh.warps.row(i), dx, dy)
     }
 }
 
@@ -712,8 +700,8 @@ fn padded(v: [f64; 6], out_len: usize) -> Array1<f64> {
 }
 /// `[u, v, du/dx, dv/dx, du/dy, dv/dy]` of a subset warp `p` (order 1, or
 /// order 2 when it has 12 terms) at offset `(dx, dy)` from its centre.
-pub(crate) fn warp_at(p: ArrayView1<f64>, dx: f64, dy: f64) -> [f64; 6] {
-    let q = |k: usize| if k < p.len() { p[k] } else { 0.0 };
+pub(crate) fn warp_at(warp: ArrayView1<f64>, dx: f64, dy: f64) -> [f64; 6] {
+    let q = |k: usize| if k < warp.len() { warp[k] } else { 0.0 };
     let (uxx, vxx, uxy, vxy, uyy, vyy) = (q(6), q(7), q(8), q(9), q(10), q(11));
     [
         q(0) + q(2) * dx + q(4) * dy + 0.5 * uxx * dx * dx + uxy * dx * dy + 0.5 * uyy * dy * dy,
@@ -727,7 +715,7 @@ pub(crate) fn warp_at(p: ArrayView1<f64>, dx: f64, dy: f64) -> [f64; 6] {
 
 /// Robust local-affine estimate of a scalar field's value and spatial
 /// gradient at `coordinate`, from scattered `(points, values)` pairs --
-/// the single-channel analogue of [`meshless_warp_increment`]'s two-channel
+/// the single-channel analogue of [`meshless_displacement_increment`]'s two-channel
 /// `(u, v)` fit, reusing the identical Gaussian-kernel-weighted, IRLS
 /// Tukey-biweight-reweighted mechanism (same `params.radius` bandwidth
 /// convention, same `params.max_iterations`/`params.tukey_c`). Used to
@@ -735,7 +723,7 @@ pub(crate) fn warp_at(p: ArrayView1<f64>, dx: f64, dy: f64) -> [f64; 6] {
 /// directly from *other particles'* own positions and already-computed
 /// values -- no new query grid, no pixel data.
 ///
-/// Unlike [`meshless_warp_increment`], there is no `quality_gate`
+/// Unlike [`meshless_displacement_increment`], there is no `quality_gate`
 /// filtering here: a scalar field sample (e.g. a particle's own `gamma_max`)
 /// doesn't carry a `c_zncc` of its own the way a mesh node's warp does, so
 /// that concept doesn't apply to this fit.
@@ -744,7 +732,7 @@ pub(crate) fn warp_at(p: ArrayView1<f64>, dx: f64, dy: f64) -> [f64; 6] {
 /// nearest point's own value (gradient `[0.0, 0.0]`) when fewer than
 /// `params.min_neighbours` candidates fall within `params.radius`, or the
 /// weighted design matrix is singular -- mirrors
-/// [`meshless_warp_increment`]'s own fallback policy exactly.
+/// [`meshless_displacement_increment`]'s own fallback policy exactly.
 pub fn meshless_scalar_gradient(
     coordinate: [f64; 2],
     points: ArrayView2<f64>,
@@ -920,7 +908,7 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
-/// Fallback for [`meshless_warp_increment`]: the nearest node's own `p` row,
+/// Fallback for [`meshless_displacement_increment`]: the nearest node's own `p` row,
 /// copied directly (zero-padded to `out_len`). Prefers quality-gated nodes;
 /// if the gate rejects every node, falls back to the plain nearest node.
 fn nearest_node_warp(
@@ -965,7 +953,7 @@ fn nearest_node_warp(
 /// the point (adrift case).
 /// Returns `(element_index, adrift)`.  `adrift` is `true` when the coordinate
 /// falls outside all mesh elements and the nearest centroid was used as fallback.
-pub fn element_locator(
+pub fn locate_element(
     coordinate: [f64; 2],
     nodes: &Array2<f64>,
     elements: &Array2<usize>,
@@ -1008,16 +996,18 @@ fn point_in_triangle(
             nodes[[i2, 0]], nodes[[i2, 1]],
         ],
     ).unwrap();
-    let (z, e, t, _) = local_coordinates(coordinate, corners.view());
+    let (z, e, t, _) = barycentric_coordinates(coordinate, corners.view());
     z >= 0.0 && e >= 0.0 && t >= 0.0
 }
 
-/// Compute strains and strain increments from accumulated warp vectors.
+/// Compute strains and strain increments from the accumulated displacement
+/// gradients (normal terms accumulated logarithmically, see
+/// [`ParticleSolution::accumulated_displacements`]).
 ///
 /// Replicates `Particle._strain_def`.
 ///
 /// # Arguments
-/// * `warps`      — `(inc_no, 6*mesh_order)` accumulated warp state
+/// * `accumulated` — the accumulated state, one point per image
 /// * `factor`     — volumetric correction: `1.0` removes full isotropic part,
 ///                  `0.0` leaves increments unchanged
 /// * `true_incs`  — if `false`, linearise the first two strain increments
@@ -1026,19 +1016,20 @@ fn point_in_triangle(
 /// `(strains, strain_incs)` where
 /// * `strains`     has shape `(inc_no, 6)`
 /// * `strain_incs` has shape `(inc_no-1, 6)`
-pub fn strain_def(
-    warps: &Array2<f64>,
+pub fn accumulated_strains(
+    accumulated: &Displacements,
     factor: f64,
     true_incs: bool,
 ) -> (Array2<f64>, Array2<f64>) {
-    let inc_no = warps.nrows();
+    let inc_no = accumulated.len();
+    let g = &accumulated.gradients;
     let mut strains = Array2::<f64>::zeros((inc_no, 6));
 
-    // Sign convention: compression positive (opposite to DIC warp sign)
+    // Sign convention: compression positive (opposite to the DIC sign)
     for i in 0..inc_no {
-        strains[[i, 5]] = -(warps[[i, 3]] + warps[[i, 4]]) / 2.0; // shear
-        strains[[i, 0]] = -warps[[i, 2]];                          // eps_xx
-        strains[[i, 1]] = -warps[[i, 5]];                          // eps_yy
+        strains[[i, 5]] = -(g[[i, 1, 0]] + g[[i, 0, 1]]) / 2.0; // shear: -(dv/dx + du/dy)/2
+        strains[[i, 0]] = -g[[i, 0, 0]];                         // eps_xx
+        strains[[i, 1]] = -g[[i, 1, 1]];                         // eps_yy
     }
 
     // strain_incs = diff(strains, axis=0)
@@ -1084,7 +1075,7 @@ pub fn strain_def(
 /// Compute volumetric strains from a volumes array.
 ///
 /// Replicates `self._vol_strains = (self._volumes - self._volumes[0]) / self._volumes[0]`.
-pub fn vol_strains(volumes: &Array1<f64>) -> Array1<f64> {
+pub fn volumetric_strains(volumes: &Array1<f64>) -> Array1<f64> {
     let v0 = volumes[0];
     volumes.mapv(|v| (v - v0) / v0)
 }
@@ -1104,7 +1095,7 @@ pub(crate) fn principal_2x2(exx: f64, eyy: f64, exy: f64) -> (f64, f64, f64) {
 
 /// Principal strains, max shear magnitude, and principal-plane orientation
 /// derived from `strains`' populated tensor columns (`0` = eps_xx, `1` =
-/// eps_yy, `5` = tensorial mean shear -- see [`strain_def`]'s sign
+/// eps_yy, `5` = tensorial mean shear -- see [`accumulated_strains`]'s sign
 /// convention comment, which this inherits unchanged since it operates on
 /// the already-computed `strains` array, not on raw warps).
 ///
@@ -1135,7 +1126,7 @@ pub fn principal_strains(strains: &Array2<f64>) -> Array2<f64> {
 /// Configuration for [`Particle::solve`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParticleConfig {
-    /// Volumetric correction factor applied in `strain_def`:
+    /// Volumetric correction factor applied in `accumulated_strains`:
     /// `1.0` → full isotropic removal, `0.0` → no correction.
     pub factor: f64,
     /// Use true (logarithmic) strain increments.
@@ -1153,59 +1144,298 @@ impl Default for ParticleConfig {
     }
 }
 
-/// Output of [`Particle::finalize`].
+/// Output of [`Particle::finalize`]: only what was measured. Positions,
+/// warps, volumes, deformation gradients and every strain measure are
+/// derived from it on request (see [`ParticleSolution::strain`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParticleSolution {
-    /// Particle positions `(inc_no, 2)`.
-    pub coordinates: Array2<f64>,
-    /// Accumulated warp vectors `(inc_no, 6*mesh_order)`.
-    pub warps: Array2<f64>,
-    /// Warp increments `(inc_no, 6*mesh_order)`.
-    pub incs: Array2<f64>,
-    /// Volumes `(inc_no,)`.
-    pub volumes: Array1<f64>,
-    /// Strains `(inc_no, 6)`.
-    pub strains: Array2<f64>,
-    /// Strain increments `(inc_no-1, 6)`.
-    pub strain_incs: Array2<f64>,
-    /// Volumetric strains `(inc_no,)`.
-    pub vol_strains: Array1<f64>,
+    /// Starting position `[x, y]` (object space when `calibrated`).
+    pub coordinate_0: [f64; 2],
+    /// Starting volume.
+    pub volume_0: f64,
+    /// Displacement increments, one point per image: point `k >= 1` is the
+    /// pair that produced image `k`, measured against `k`'s reference image
+    /// (gradients clipped to ±0.99); point 0 is the initial state.
+    pub displacement_increments: Displacements,
     /// Increment indices at which the reference mesh was updated.
     pub reference_update_register: Vec<usize>,
+    /// Whether the particle moved with the material (Lagrangian).
+    pub track: bool,
     /// Path of the initial (reference) image.
-    #[serde(default)]
     pub image_0_path: Option<PathBuf>,
     /// Whether calibration was applied during solve.
-    #[serde(default)]
     pub calibrated: bool,
+    /// The camera model the solve used, when calibrated: positions,
+    /// displacements and volumes are then in its object units. `None` for
+    /// calibrated files saved before it was stored (schema v21).
+    pub calibration: Option<CameraModel>,
     /// Strain-computation settings used to produce this solution.
-    #[serde(default)]
     pub config: Option<ParticleConfig>,
-    /// Mohr/principal strains per increment: `[ep1, ep2, gamma_max, theta_p]`,
-    /// shape `(inc_no, 4)` -- see [`principal_strains`]. Computed once here,
-    /// at solve time, rather than on demand at plot time (that used to mean
-    /// re-deriving it from `strains` every call). `None` only for solutions
-    /// predating this field.
-    #[serde(default)]
-    pub principal_strains: Option<Array2<f64>>,
-    /// Spatial gradient of `gamma_max` per increment: `[dgamma/dx,
-    /// dgamma/dy]`, shape `(inc_no, 2)` -- see [`crate::field::Field::solve`]'s
-    /// post-finalize gradient pass. `None` for solutions predating this
-    /// field, for a `Particle` solved standalone (not via `Field`, so it has
-    /// no neighbours to estimate a spatial gradient from), or when solved
-    /// with an explicit `StrainMethod::Mesh` (under `StrainMethod::Subsets`
-    /// it uses the default `MeshlessParams`, the only radius in play) -- a
-    /// spatial gradient has no
-    /// meshless neighbourhood radius to be driven by in that case, and this
-    /// deliberately does NOT fall back to an independent default radius
-    /// (that was exactly the earlier bug: two silently-mismatchable radii
-    /// for what should be one signal).
-    #[serde(default)]
-    pub gamma_max_grad: Option<Array2<f64>>,
     /// Time of each row (image), seconds, `(inc_no,)` — see
     /// [`crate::timing`]. `None` when the source images had no times.
-    #[serde(default)]
     pub time: Option<Vec<f64>>,
+}
+
+/// Which finite-strain measure [`ParticleSolution::strain`] returns. All use
+/// the package sign convention: compression positive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StrainMeasure {
+    /// Logarithmic strain summed over the increments (normals add as
+    /// `ln(1 + increment)`, shear adds linearly), with the solve's `factor`
+    /// and `true_incs`; `ε_vol = −ln J`.
+    #[default]
+    True,
+    /// Small-strain tensor `sym(F − I)`; `ε_vol = ε_xx + ε_yy`.
+    Small,
+    /// `½(FᵀF − I)`; `ε_vol` its trace.
+    GreenLagrange,
+    /// Lagrangian logarithmic strain `ln U = ½ ln(FᵀF)`; `ε_vol = −ln J`.
+    Hencky,
+}
+
+impl StrainMeasure {
+    pub const ALL: [Self; 4] = [Self::True, Self::Small, Self::GreenLagrange, Self::Hencky];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::True => "true",
+            Self::Small => "small",
+            Self::GreenLagrange => "green_lagrange",
+            Self::Hencky => "hencky",
+        }
+    }
+}
+
+impl std::str::FromStr for StrainMeasure {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        Self::ALL.into_iter().find(|m| m.name() == s).ok_or_else(|| {
+            let names: Vec<_> = Self::ALL.iter().map(|m| m.name()).collect();
+            Error::InvalidInput(format!("measure must be one of {names:?}, got {s:?}"))
+        })
+    }
+}
+
+/// The components [`ParticleSolution::strain`] returns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StrainFrame {
+    /// `[ε_xx, ε_yy, ε_xy, ε_vol]`, `ε_xy` the tensor (half engineering) shear.
+    #[default]
+    Cartesian,
+    /// `[ε_1, ε_2, γ_max, θ_p, ε_vol]`: eigenvalues (`ε_1 ≥ ε_2`) of the
+    /// Cartesian tensor, `γ_max = ε_1 − ε_2`, `θ_p` the angle of `ε_1` from x.
+    Principal,
+}
+
+impl StrainFrame {
+    pub const ALL: [Self; 2] = [Self::Cartesian, Self::Principal];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cartesian => "cartesian",
+            Self::Principal => "principal",
+        }
+    }
+
+    /// Columns returned in this frame.
+    pub fn width(self) -> usize {
+        match self {
+            Self::Cartesian => 4,
+            Self::Principal => 5,
+        }
+    }
+}
+
+impl std::str::FromStr for StrainFrame {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        Self::ALL.into_iter().find(|f| f.name() == s).ok_or_else(|| {
+            let names: Vec<_> = Self::ALL.iter().map(|f| f.name()).collect();
+            Error::InvalidInput(format!("frame must be one of {names:?}, got {s:?}"))
+        })
+    }
+}
+
+/// Symmetric 2×2 `[[a, b], [b, c]]` → `f` applied to its eigenvalues,
+/// returned as `[a', c', b']`.
+fn sym_apply(a: f64, b: f64, c: f64, f: impl Fn(f64) -> f64) -> [f64; 3] {
+    let mean = 0.5 * (a + c);
+    let r = (0.5 * (a - c)).hypot(b);
+    let (l1, l2) = (mean + r, mean - r);
+    if r < 1e-15 * mean.abs().max(1.0) {
+        let v = f(mean);
+        return [v, v, 0.0];
+    }
+    // Eigenvector of l1: (cos t, sin t).
+    let t = 0.5 * (2.0 * b).atan2(a - c);
+    let (ct, st) = (t.cos(), t.sin());
+    let (f1, f2) = (f(l1), f(l2));
+    [f1 * ct * ct + f2 * st * st, f1 * st * st + f2 * ct * ct, (f1 - f2) * ct * st]
+}
+
+impl ParticleSolution {
+    /// Number of rows (images).
+    pub fn inc_no(&self) -> usize { self.displacement_increments.len() }
+
+    pub fn mesh_order(&self) -> u8 { self.displacement_increments.order() }
+
+    /// The reference row each row was measured against (row 0: itself).
+    pub fn reference_rows(&self) -> Vec<usize> {
+        let n = self.inc_no();
+        let mut out = vec![0; n];
+        let mut ri = 0;
+        for m in 0..n.saturating_sub(1) {
+            if self.reference_update_register.contains(&m) {
+                ri = m;
+            }
+            out[m + 1] = ri;
+        }
+        out
+    }
+
+    /// The accumulated state relative to image 0, one point per image: each
+    /// increment added onto its reference's, the normal gradients
+    /// (`du/dx`, `dv/dy`) as `ln(1 + increment)`, every other term linearly.
+    /// Its displacements are the particle's displacements; its gradients
+    /// are the accumulated displacement gradients the "true" strain uses.
+    pub fn accumulated_displacements(&self) -> Displacements {
+        let inc = &self.displacement_increments;
+        let mut a = Displacements::zeros(inc.len(), inc.order());
+        a.set(0, &inc.get(0));
+        for (k, ri) in self.reference_rows().into_iter().enumerate().skip(1) {
+            for i in 0..2 {
+                a.displacements[[k, i]] = a.displacements[[ri, i]] + inc.displacements[[k, i]];
+                for j in 0..2 {
+                    let d = inc.gradients[[k, i, j]];
+                    a.gradients[[k, i, j]] = a.gradients[[ri, i, j]] + if i == j { d.ln_1p() } else { d };
+                }
+            }
+            if let (Some(h), Some(dh)) = (a.second_gradients.as_mut(), inc.second_gradients.as_ref()) {
+                for i in 0..2 {
+                    for j in 0..2 {
+                        for l in 0..2 {
+                            h[[k, i, j, l]] = h[[ri, i, j, l]] + dh[[k, i, j, l]];
+                        }
+                    }
+                }
+            }
+        }
+        a
+    }
+
+    /// Displacements `(inc_no, 2)` relative to image 0.
+    pub fn displacements(&self) -> Array2<f64> {
+        self.accumulated_displacements().displacements
+    }
+
+    /// Positions `(inc_no, 2)`: moved with the displacement when `track`,
+    /// fixed at `coordinate_0` otherwise.
+    pub fn coordinates(&self) -> Array2<f64> {
+        let w = self.displacements();
+        let s = if self.track { 1.0 } else { 0.0 };
+        Array2::from_shape_fn((self.inc_no(), 2), |(k, j)| {
+            self.coordinate_0[j] + s * (w[[k, j]] - w[[0, j]])
+        })
+    }
+
+    /// [`Self::coordinates`] in image pixels, for drawing over the image:
+    /// a calibrated particle's object positions projected back through its
+    /// camera model.
+    pub fn image_coordinates(&self) -> Array2<f64> {
+        match (&self.calibration, self.calibrated) {
+            (Some(c), true) => c.object_to_image(self.coordinates().view()),
+            _ => self.coordinates(),
+        }
+    }
+
+    /// Deformation gradients relative to image 0, `(inc_no, 4)` as
+    /// `[F11, F12, F21, F22]` (`F = I + ∂u/∂X`): each pair's increment
+    /// composed onto its reference's, `F_k = (I + H_k) F_ref(k)`.
+    pub fn deformation_gradients(&self) -> Array2<f64> {
+        let n = self.inc_no();
+        let mut f = Array2::<f64>::zeros((n, 4));
+        let g = &self.displacement_increments.gradients;
+        let step = |k: usize| [1.0 + g[[k, 0, 0]], g[[k, 0, 1]], g[[k, 1, 0]], 1.0 + g[[k, 1, 1]]];
+        f.row_mut(0).assign(&Array1::from(step(0).to_vec()));
+        for (k, ri) in self.reference_rows().into_iter().enumerate().skip(1) {
+            let a = step(k);
+            let b = [f[[ri, 0]], f[[ri, 1]], f[[ri, 2]], f[[ri, 3]]];
+            f[[k, 0]] = a[0] * b[0] + a[1] * b[2];
+            f[[k, 1]] = a[0] * b[1] + a[1] * b[3];
+            f[[k, 2]] = a[2] * b[0] + a[3] * b[2];
+            f[[k, 3]] = a[2] * b[1] + a[3] * b[3];
+        }
+        f
+    }
+
+    /// Volumes `(inc_no,)`: `volume_0 · J / J_0` (`J_0 = 1` unless an
+    /// initial warp was given).
+    pub fn volumes(&self) -> Array1<f64> {
+        let f = self.deformation_gradients();
+        let j: Vec<f64> = f.rows().into_iter().map(|r| r[0] * r[3] - r[1] * r[2]).collect();
+        j.iter().map(|&jk| self.volume_0 * jk / j[0]).collect()
+    }
+
+    /// Strain in `measure`, `(inc_no, k)`, in `frame`'s components
+    /// (see [`StrainFrame`]). Every frame ends with `ε_vol`.
+    pub fn strain(&self, measure: StrainMeasure, frame: StrainFrame) -> Array2<f64> {
+        let n = self.inc_no();
+        let f = self.deformation_gradients();
+        // Cartesian [xx, yy, xy, vol], compression positive.
+        let mut cart = Array2::<f64>::zeros((n, 4));
+        match measure {
+            StrainMeasure::True => {
+                let cfg = self.config.clone().unwrap_or_default();
+                let (s, _) = accumulated_strains(&self.accumulated_displacements(), cfg.factor, cfg.true_incs);
+                for k in 0..n {
+                    let j = f[[k, 0]] * f[[k, 3]] - f[[k, 1]] * f[[k, 2]];
+                    cart[[k, 0]] = s[[k, 0]];
+                    cart[[k, 1]] = s[[k, 1]];
+                    cart[[k, 2]] = s[[k, 5]];
+                    cart[[k, 3]] = -j.ln();
+                }
+            }
+            StrainMeasure::Small => {
+                for k in 0..n {
+                    cart[[k, 0]] = 1.0 - f[[k, 0]];
+                    cart[[k, 1]] = 1.0 - f[[k, 3]];
+                    cart[[k, 2]] = -0.5 * (f[[k, 1]] + f[[k, 2]]);
+                    cart[[k, 3]] = cart[[k, 0]] + cart[[k, 1]];
+                }
+            }
+            StrainMeasure::GreenLagrange | StrainMeasure::Hencky => {
+                for k in 0..n {
+                    let (f11, f12, f21, f22) = (f[[k, 0]], f[[k, 1]], f[[k, 2]], f[[k, 3]]);
+                    // C = FᵀF
+                    let (c11, c12, c22) = (f11 * f11 + f21 * f21, f11 * f12 + f21 * f22, f12 * f12 + f22 * f22);
+                    let e = if measure == StrainMeasure::GreenLagrange {
+                        [0.5 * (c11 - 1.0), 0.5 * (c22 - 1.0), 0.5 * c12]
+                    } else {
+                        sym_apply(c11, c12, c22, |l| 0.5 * l.ln())
+                    };
+                    cart[[k, 0]] = -e[0];
+                    cart[[k, 1]] = -e[1];
+                    cart[[k, 2]] = -e[2];
+                    cart[[k, 3]] = cart[[k, 0]] + cart[[k, 1]];
+                }
+            }
+        }
+        match frame {
+            StrainFrame::Cartesian => cart,
+            StrainFrame::Principal => {
+                let mut out = Array2::<f64>::zeros((n, 5));
+                for k in 0..n {
+                    let (ep1, ep2, theta) = principal_2x2(cart[[k, 0]], cart[[k, 1]], cart[[k, 2]]);
+                    out[[k, 0]] = ep1;
+                    out[[k, 1]] = ep2;
+                    out[[k, 2]] = ep1 - ep2;
+                    out[[k, 3]] = theta;
+                    out[[k, 4]] = cart[[k, 3]];
+                }
+                out
+            }
+        }
+    }
 }
 
 /// Lagrangian / Eulerian particle tracking and strain-path computation.
@@ -1217,8 +1447,10 @@ pub struct Particle {
 
     // --- Accumulated state arrays ---
     pub coordinates: Array2<f64>,
-    pub warps: Array2<f64>,
-    pub incs: Array2<f64>,
+    /// See [`ParticleSolution::accumulated_displacements`].
+    pub accumulated_displacements: Displacements,
+    /// See [`ParticleSolution::displacement_increments`].
+    pub displacement_increments: Displacements,
     pub volumes: Array1<f64>,
 
     // --- Reference tracking ---
@@ -1248,11 +1480,9 @@ impl Particle {
         let inc_no = source.inc_no();
         let mesh_order = source.mesh_order();
         let p_len = 6 * mesh_order as usize;
-        let mut warps = Array2::<f64>::zeros((inc_no, p_len));
-        let copy_len = initial_warp.len().min(p_len);
-        for i in 0..copy_len {
-            warps[[0, i]] = initial_warp[i];
-        }
+        let mut accumulated_displacements = Displacements::zeros(inc_no, mesh_order);
+        let initial: Vec<f64> = initial_warp.iter().copied().take(p_len).collect();
+        accumulated_displacements.set(0, &PointDisplacement::from_warp(ndarray::ArrayView1::from(&initial)));
         let mut coordinates = Array2::<f64>::zeros((inc_no, 2));
         coordinates[[0, 0]] = coordinate[0];
         coordinates[[0, 1]] = coordinate[1];
@@ -1263,8 +1493,8 @@ impl Particle {
             source,
             track,
             coordinates,
-            warps,
-            incs: Array2::zeros((inc_no, p_len)),
+            accumulated_displacements,
+            displacement_increments: Displacements::zeros(inc_no, mesh_order),
             volumes,
             reference_index: 0,
             reference_update_register: Vec::new(),
@@ -1290,15 +1520,15 @@ impl Particle {
     /// populated from the solution.  Mesh data is not available (`source` is
     /// set to [`ParticleSource::Loaded`]).
     pub fn from_solution(sol: ParticleSolution) -> Self {
-        let inc_no = sol.coordinates.nrows();
-        let mesh_order = if sol.warps.ncols() > 0 { (sol.warps.ncols() / 6) as u8 } else { 1 };
+        let inc_no = sol.inc_no();
+        let mesh_order = sol.mesh_order();
         Particle {
             source: ParticleSource::Loaded { inc_no, mesh_order },
-            track: true,
-            coordinates: sol.coordinates.clone(),
-            warps: sol.warps.clone(),
-            incs: sol.incs.clone(),
-            volumes: sol.volumes.clone(),
+            track: sol.track,
+            coordinates: sol.coordinates(),
+            accumulated_displacements: sol.accumulated_displacements(),
+            displacement_increments: sol.displacement_increments.clone(),
+            volumes: sol.volumes(),
             reference_index: 0,
             reference_update_register: sol.reference_update_register.clone(),
             _adrift: false,
@@ -1317,93 +1547,54 @@ impl Particle {
     /// The caller is responsible for loading (or borrowing) the correct mesh for
     /// increment `m` — this decouples loading from solving and enables the
     /// saved-by-reference path where only one mesh file is live at a time.
-    pub fn solve_increment(&mut self, m: usize, mesh: &MeshSolution, cfg: &ParticleConfig, calibration: Option<&CalibrationParams>) -> bool {
+    pub fn solve_increment(&mut self, m: usize, mesh: &MeshSolution, cfg: &ParticleConfig, calibration: Option<&CameraModel>) -> bool {
         let ref_update = self.source.ref_update_at(m);
         self.update_reference_index(m, ref_update);
 
-        let warp_inc = if let StrainMethod::Subsets = &cfg.strain_method {
-            // Image-space only, as the meshless path (calibration not supported yet).
-            let coord = [
-                self.coordinates[[self.reference_index, 0]],
-                self.coordinates[[self.reference_index, 1]],
-            ];
-            subsets_warp_increment(coord, mesh, self.incs.ncols())
-        } else if let StrainMethod::ElementWarps = &cfg.strain_method {
-            // Image-space only, as the subset and meshless paths.
-            let coord = [
-                self.coordinates[[self.reference_index, 0]],
-                self.coordinates[[self.reference_index, 1]],
-            ];
-            element_warps_increment(coord, mesh, self.incs.ncols())
-        } else if let StrainMethod::Meshless(params) = &cfg.strain_method {
-            // Calibration is not supported on the meshless path yet (v1):
-            // it always operates on image-space coordinates directly.
-            let coord = [
-                self.coordinates[[self.reference_index, 0]],
-                self.coordinates[[self.reference_index, 1]],
-            ];
-            meshless_warp_increment(
+        // Every method measures in the image; positions stay in px so the
+        // particle can be located on the next mesh.
+        let coord = [
+            self.coordinates[[self.reference_index, 0]],
+            self.coordinates[[self.reference_index, 1]],
+        ];
+        let order = self.displacement_increments.order();
+        let inc = match &cfg.strain_method {
+            StrainMethod::Subsets => subsets_displacement_increment(coord, mesh, order),
+            StrainMethod::ElementWarps => element_subsets_displacement_increment(coord, mesh, order),
+            StrainMethod::Meshless(params) => meshless_displacement_increment(
                 coord,
                 mesh.nodes.view(),
-                mesh.p.view(),
+                mesh.warps.view(),
                 mesh.c_zncc.view(),
                 params,
-                self.incs.ncols(),
-            )
-        } else if let Some(params) = calibration {
-            // coord is in object space (maintained throughout calibrated solve).
-            let coord_obj = [
-                self.coordinates[[self.reference_index, 0]],
-                self.coordinates[[self.reference_index, 1]],
-            ];
+                order,
+            ),
+            StrainMethod::Mesh => {
+                let (tri_idx, adrift) = locate_element(coord, &mesh.nodes, &mesh.elements, &mesh.centroids);
+                self._adrift = adrift;
 
-            // Map back to image space for element_locator (mesh data is image-space).
-            let coord_img_arr = params.o2i(ndarray::array![[coord_obj[0], coord_obj[1]]].view());
-            let coord_img = [coord_img_arr[[0, 0]], coord_img_arr[[0, 1]]];
+                let elem = mesh.elements.row(tri_idx);
+                let ncols = mesh.elements.ncols();
+                let mut e_nodes = Array2::<f64>::zeros((ncols, 2));
+                let mut e_disps = Array2::<f64>::zeros((ncols, 2));
+                for (k, &ni) in elem.iter().enumerate() {
+                    e_nodes[[k, 0]] = mesh.nodes[[ni, 0]];
+                    e_nodes[[k, 1]] = mesh.nodes[[ni, 1]];
+                    e_disps[[k, 0]] = mesh.displacements[[ni, 0]];
+                    e_disps[[k, 1]] = mesh.displacements[[ni, 1]];
+                }
 
-            let (tri_idx, adrift) = element_locator(coord_img, &mesh.nodes, &mesh.elements, &mesh.centroids);
-            self._adrift = adrift;
-
-            let elem = mesh.elements.row(tri_idx);
-            let ncols = mesh.elements.ncols();
-            let mut e_nodes_img = Array2::<f64>::zeros((ncols, 2));
-            let mut e_displaced_img = Array2::<f64>::zeros((ncols, 2));
-            for (k, &ni) in elem.iter().enumerate() {
-                e_nodes_img[[k, 0]] = mesh.nodes[[ni, 0]];
-                e_nodes_img[[k, 1]] = mesh.nodes[[ni, 1]];
-                e_displaced_img[[k, 0]] = mesh.nodes[[ni, 0]] + mesh.displacements[[ni, 0]];
-                e_displaced_img[[k, 1]] = mesh.nodes[[ni, 1]] + mesh.displacements[[ni, 1]];
+                displacement_increment(coord, e_nodes.view(), e_disps.view(), mesh.mesh_order)
             }
-
-            // Convert element nodes and displaced counterparts to object space (6–12 i2o calls).
-            let e_nodes_obj = params.i2o(e_nodes_img.view());
-            let e_displaced_obj = params.i2o(e_displaced_img.view());
-            let e_disps_obj = e_displaced_obj - &e_nodes_obj;
-
-            warp_increment(coord_obj, e_nodes_obj.view(), e_disps_obj.view(), mesh.mesh_order)
-        } else {
-            let coord = [
-                self.coordinates[[self.reference_index, 0]],
-                self.coordinates[[self.reference_index, 1]],
-            ];
-            let (tri_idx, adrift) = element_locator(coord, &mesh.nodes, &mesh.elements, &mesh.centroids);
-            self._adrift = adrift;
-
-            let elem = mesh.elements.row(tri_idx);
-            let ncols = mesh.elements.ncols();
-            let mut e_nodes = Array2::<f64>::zeros((ncols, 2));
-            let mut e_disps = Array2::<f64>::zeros((ncols, 2));
-            for (k, &ni) in elem.iter().enumerate() {
-                e_nodes[[k, 0]] = mesh.nodes[[ni, 0]];
-                e_nodes[[k, 1]] = mesh.nodes[[ni, 1]];
-                e_disps[[k, 0]] = mesh.displacements[[ni, 0]];
-                e_disps[[k, 1]] = mesh.displacements[[ni, 1]];
-            }
-
-            warp_increment(coord, e_nodes.view(), e_disps.view(), mesh.mesh_order)
+        };
+        let img_disp = inc.displacement;
+        // Calibrated: the increment is stored in object units (first order).
+        let inc = match calibration {
+            Some(params) => params.object_displacement(coord, &inc),
+            None => inc,
         };
 
-        self.apply_warp_increment(m, warp_inc)
+        self.apply_increment(m, inc, img_disp)
     }
 
     /// Updates `self.reference_index` (and records it) when the source
@@ -1418,53 +1609,61 @@ impl Particle {
         }
     }
 
-    /// Everything downstream of having a `warp_inc` vector
-    /// `[u, v, du/dx, dv/dx, du/dy, dv/dy, ...]`: strain clipping, storing
-    /// the increment, updating the tracked coordinate, logarithmic warp
-    /// accumulation, and the Jacobian-based volume update. Pure refactor of
-    /// what was previously the tail of `solve_increment` — no behavioural
-    /// change (verified by the existing `solve_increment` tests still
-    /// passing unchanged).
-    fn apply_warp_increment(&mut self, m: usize, mut warp_inc: Array1<f64>) -> bool {
-        // Clip strain components to [-0.99, 0.99] (matches Python)
-        for i in 2..warp_inc.len() {
-            warp_inc[i] = warp_inc[i].clamp(-0.99, 0.99);
+    /// Everything downstream of having the increment: gradient clipping,
+    /// storing the increment, updating the tracked coordinate, accumulating
+    /// (normal gradients logarithmically), and the Jacobian-based volume
+    /// update. `img_disp` is the increment's displacement in px, which moves
+    /// the tracked image position (equal to `inc.displacement` when
+    /// uncalibrated).
+    fn apply_increment(&mut self, m: usize, mut inc: PointDisplacement, img_disp: [f64; 2]) -> bool {
+        // Clip gradient (and second-gradient) terms to [-0.99, 0.99] (matches Python)
+        for row in inc.gradient.iter_mut() {
+            for g in row.iter_mut() {
+                *g = g.clamp(-0.99, 0.99);
+            }
+        }
+        if let Some(h) = inc.second_gradient.as_mut() {
+            for g in h.iter_mut().flatten().flatten() {
+                *g = g.clamp(-0.99, 0.99);
+            }
         }
 
         // Store increment
-        for j in 0..self.incs.ncols() {
-            self.incs[[m + 1, j]] = warp_inc[j];
-        }
+        self.displacement_increments.set(m + 1, &inc);
 
         // --- Update coordinate ---
-        let dx = warp_inc[0] * if self.track { 1.0 } else { 0.0 };
-        let dy = warp_inc[1] * if self.track { 1.0 } else { 0.0 };
+        let dx = img_disp[0] * if self.track { 1.0 } else { 0.0 };
+        let dy = img_disp[1] * if self.track { 1.0 } else { 0.0 };
         self.coordinates[[m + 1, 0]] =
             self.coordinates[[self.reference_index, 0]] + dx;
         self.coordinates[[m + 1, 1]] =
             self.coordinates[[self.reference_index, 1]] + dy;
 
-        // --- Update warps ---
+        // --- Accumulate: normal gradients (du/dx, dv/dy) logarithmically ---
         let ri = self.reference_index;
-        self.warps[[m + 1, 0]] = self.warps[[ri, 0]] + warp_inc[0];
-        self.warps[[m + 1, 1]] = self.warps[[ri, 1]] + warp_inc[1];
-        // Logarithmic accumulation for normal strains (du/dx, dv/dy)
-        self.warps[[m + 1, 2]] =
-            self.warps[[ri, 2]] + (1.0 + warp_inc[2]).ln();
-        self.warps[[m + 1, 3]] = self.warps[[ri, 3]] + warp_inc[3];
-        self.warps[[m + 1, 4]] = self.warps[[ri, 4]] + warp_inc[4];
-        self.warps[[m + 1, 5]] =
-            self.warps[[ri, 5]] + (1.0 + warp_inc[5]).ln();
-        // Higher-order terms (linear accumulation)
-        let p_len = self.warps.ncols();
-        for j in 6..p_len {
-            self.warps[[m + 1, j]] = self.warps[[ri, j]] + warp_inc[j];
+        let mut acc = self.accumulated_displacements.get(ri);
+        for i in 0..2 {
+            acc.displacement[i] += inc.displacement[i];
+            for j in 0..2 {
+                acc.gradient[i][j] += if i == j { (1.0 + inc.gradient[i][j]).ln() } else { inc.gradient[i][j] };
+            }
         }
+        if let (Some(h), Some(dh)) = (acc.second_gradient.as_mut(), inc.second_gradient.as_ref()) {
+            for i in 0..2 {
+                for j in 0..2 {
+                    for l in 0..2 {
+                        h[i][j][l] += dh[i][j][l];
+                    }
+                }
+            }
+        }
+        self.accumulated_displacements.set(m + 1, &acc);
 
         // --- Update volume: J = (1+du/dx)(1+dv/dy) - (dv/dx)(du/dy) ---
+        let g = inc.gradient;
         self.volumes[m + 1] = self.volumes[ri]
-            * ((1.0 + warp_inc[2]) * (1.0 + warp_inc[5])
-                - warp_inc[3] * warp_inc[4]);
+            * ((1.0 + g[0][0]) * (1.0 + g[1][1])
+                - g[1][0] * g[0][1]);
 
         true
     }
@@ -1476,48 +1675,42 @@ impl Particle {
     /// the next file is opened.
     ///
     /// On completion stores the result internally.  Access via `self.solution()`.
-    pub fn solve(&mut self, cfg: &ParticleConfig, calibration: Option<&CalibrationParams>) -> Result<(), Error> {
-        if let Some(params) = calibration {
-            let img = ndarray::array![[self.coordinates[[0, 0]], self.coordinates[[0, 1]]]];
-            let obj = params.i2o(img.view());
-            self.coordinates[[0, 0]] = obj[[0, 0]];
-            self.coordinates[[0, 1]] = obj[[0, 1]];
-        }
+    pub fn solve(&mut self, cfg: &ParticleConfig, calibration: Option<&CameraModel>) -> Result<(), Error> {
         let n = self.source.n_meshes();
         for m in 0..n {
             let mesh = self.source.load_mesh_at(m)?;
             self.solve_increment(m, &mesh, cfg, calibration);
         }
-        let mut sol = self.finalize(cfg);
-        sol.calibrated = calibration.is_some();
+        let sol = self.finalize(cfg, calibration);
         self.solution = Some(Arc::new(sol));
         Ok(())
     }
 
-    /// Compute strains from accumulated warps and return a [`ParticleSolution`].
-    pub fn finalize(&self, cfg: &ParticleConfig) -> ParticleSolution {
-        let (strains, strain_incs) =
-            strain_def(&self.warps, cfg.factor, cfg.true_incs);
-        let vs = vol_strains(&self.volumes);
-        let principal = principal_strains(&strains);
-
+    /// The measured history as a [`ParticleSolution`]; strains are derived
+    /// from it on request.
+    pub fn finalize(&self, cfg: &ParticleConfig, calibration: Option<&CameraModel>) -> ParticleSolution {
+        let mut displacement_increments = self.displacement_increments.clone();
+        displacement_increments.set(0, &self.accumulated_displacements.get(0));
+        let x0 = [self.coordinates[[0, 0]], self.coordinates[[0, 1]]];
+        // Calibrated: start position and volume in object units.
+        let (coordinate_0, volume_0) = match calibration {
+            Some(params) => {
+                let o = params.image_to_object(ndarray::array![x0].view());
+                let j = params.image_to_object_jacobian(x0);
+                ([o[[0, 0]], o[[0, 1]]], self.volumes[0] * (j[0][0] * j[1][1] - j[0][1] * j[1][0]).abs())
+            }
+            None => (x0, self.volumes[0]),
+        };
         ParticleSolution {
-            coordinates: self.coordinates.clone(),
-            warps: self.warps.clone(),
-            incs: self.incs.clone(),
-            volumes: self.volumes.clone(),
-            strains,
-            strain_incs,
-            vol_strains: vs,
+            coordinate_0,
+            volume_0,
+            displacement_increments,
             reference_update_register: self.reference_update_register.clone(),
+            track: self.track,
             image_0_path: self.image_0_path().cloned(),
-            calibrated: false,
+            calibrated: calibration.is_some(),
+            calibration: calibration.cloned(),
             config: Some(cfg.clone()),
-            principal_strains: Some(principal),
-            // Populated afterward by Field::solve's cross-particle pass when
-            // solved meshless; stays None for a standalone Particle::solve
-            // (no neighbours) or an explicit StrainMethod::Mesh solve.
-            gamma_max_grad: None,
             time: match &self.solution {
                 Some(sol) => sol.time.clone(),
                 None => self.source.time(),
@@ -1574,10 +1767,10 @@ mod tests {
             exclusions: vec![],
             centroids: Array2::zeros((8, 2)),
             areas: Array1::zeros(8),
-            warps: Array2::zeros((8, 12)),
+            element_displacements: crate::displacement::Displacements::zeros(8, 2),
             displacements: pp.slice(ndarray::s![.., 0..2]).to_owned(),
             c_zncc: Array1::ones(9),
-            p: pp,
+            warps: pp,
             seed_node: 0,
             mesh_order: 1,
             subset_order: 1,
@@ -1592,6 +1785,9 @@ mod tests {
             time: None,
             seams: None,
             tracks: None,
+            element_size: None,
+            target_number_subsets: None,
+            region: None,
         }
     }
 
@@ -1600,7 +1796,7 @@ mod tests {
         let p = [0.3, -0.2, 0.01, 0.02, -0.03, 0.04];
         let mesh = subsets_mesh(p);
         for &(x, y) in &[(7.0, 4.0), (12.5, 17.0), (0.0, 0.0)] {
-            let w = subsets_warp_increment([x, y], &mesh, 6);
+            let w = subsets_warp([x, y], &mesh, 6);
             assert!((w[0] - (p[0] + p[2] * x + p[4] * y)).abs() < 1e-12);
             assert!((w[1] - (p[1] + p[3] * x + p[5] * y)).abs() < 1e-12);
             for k in 2..6 {
@@ -1615,18 +1811,18 @@ mod tests {
         // node 4 (10, 10) carries a different warp, and its cut line x = 13
         // (offset c = 3) masks everything to its right
         let mut mesh = subsets_mesh([0.0; 6]);
-        mesh.p[[4, 0]] = 5.0;
+        mesh.warps[[4, 0]] = 5.0;
         let line = SeamLine { kind: EdgeKind::Hinge, theta: 0.0, c: 3.0, t: 0.0 };
         let rec = SeamRecord {
-            plain_coord: [10.0, 10.0], plain_p: vec![0.0; 6], moved: None, action: SeamAction::Cut,
+            plain_coord: [10.0, 10.0], plain_warp: vec![0.0; 6], moved: None, action: SeamAction::Cut,
             lines: vec![line], gap: 3.0, passes: vec![], h: 3.0, levels: SeamLevels::image_free(700, 3.0), flags: vec![],
         };
         let mut records = vec![None; 9];
         records[4] = Some(rec);
         mesh.seams = Some(crate::mesh::MeshSeams::for_test(records));
-        let right = subsets_warp_increment([16.0, 10.0], &mesh, 6);
+        let right = subsets_warp([16.0, 10.0], &mesh, 6);
         assert!(right[0].abs() < 1e-12, "node 4 reached across its cut: {}", right[0]);
-        let left = subsets_warp_increment([8.0, 10.0], &mesh, 6);
+        let left = subsets_warp([8.0, 10.0], &mesh, 6);
         assert!(left[0] > 0.1, "node 4 should contribute on its own side");
     }
 
@@ -1634,9 +1830,9 @@ mod tests {
     fn element_warps_reproduce_an_affine_field_exactly() {
         let p = [0.3, -0.2, 0.01, 0.02, -0.03, 0.04];
         let mut mesh = subsets_mesh(p);
-        mesh.centroids = crate::mesh::compute_centroids(&mesh.nodes, &mesh.elements);
+        mesh.centroids = crate::mesh::element_centroid_positions(&mesh.nodes, &mesh.elements);
         for &(x, y) in &[(7.0, 4.0), (12.5, 17.0), (0.0, 0.0), (19.0, 1.0)] {
-            let w = element_warps_increment([x, y], &mesh, 6);
+            let w = element_subsets_warp([x, y], &mesh, 6);
             assert!((w[0] - (p[0] + p[2] * x + p[4] * y)).abs() < 1e-12);
             assert!((w[1] - (p[1] + p[3] * x + p[5] * y)).abs() < 1e-12);
             for k in 2..6 {
@@ -1651,19 +1847,19 @@ mod tests {
         // as subsets_do_not_reach_across_a_cut: node 4 (10, 10) carries u = 5
         // and its cut line x = 13 masks everything to its right
         let mut mesh = subsets_mesh([0.0; 6]);
-        mesh.centroids = crate::mesh::compute_centroids(&mesh.nodes, &mesh.elements);
-        mesh.p[[4, 0]] = 5.0;
+        mesh.centroids = crate::mesh::element_centroid_positions(&mesh.nodes, &mesh.elements);
+        mesh.warps[[4, 0]] = 5.0;
         let line = SeamLine { kind: EdgeKind::Hinge, theta: 0.0, c: 3.0, t: 0.0 };
         let rec = SeamRecord {
-            plain_coord: [10.0, 10.0], plain_p: vec![0.0; 6], moved: None, action: SeamAction::Cut,
+            plain_coord: [10.0, 10.0], plain_warp: vec![0.0; 6], moved: None, action: SeamAction::Cut,
             lines: vec![line], gap: 3.0, passes: vec![], h: 3.0, levels: SeamLevels::image_free(700, 3.0), flags: vec![],
         };
         let mut records = vec![None; 9];
         records[4] = Some(rec);
         mesh.seams = Some(crate::mesh::MeshSeams::for_test(records));
-        let right = element_warps_increment([16.0, 11.0], &mesh, 6);
+        let right = element_subsets_warp([16.0, 11.0], &mesh, 6);
         assert!(right[0].abs() < 1e-12, "node 4 reached across its cut: {}", right[0]);
-        let left = element_warps_increment([11.0, 10.5], &mesh, 6);
+        let left = element_subsets_warp([11.0, 10.5], &mesh, 6);
         assert!(left[0] > 0.1, "node 4 should contribute on its own side");
     }
 
@@ -1671,12 +1867,12 @@ mod tests {
     fn element_warps_skip_subsets_whose_template_misses_the_point() {
         // node 4 (10, 10) carries u = 5 but its template only reaches 2 px
         let mut mesh = subsets_mesh([0.0; 6]);
-        mesh.centroids = crate::mesh::compute_centroids(&mesh.nodes, &mesh.elements);
-        mesh.p[[4, 0]] = 5.0;
+        mesh.centroids = crate::mesh::element_centroid_positions(&mesh.nodes, &mesh.elements);
+        mesh.warps[[4, 0]] = 5.0;
         mesh.template_sizes.as_mut().unwrap()[4] = 2;
-        let far = element_warps_increment([13.0, 11.0], &mesh, 6);
+        let far = element_subsets_warp([13.0, 11.0], &mesh, 6);
         assert!(far[0].abs() < 1e-12, "node 4 used beyond its template: {}", far[0]);
-        let near = element_warps_increment([11.0, 10.5], &mesh, 6);
+        let near = element_subsets_warp([11.0, 10.5], &mesh, 6);
         assert!(near[0] > 0.1, "node 4 should contribute inside its template");
     }
     use ndarray::array;
@@ -1687,14 +1883,14 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // local_coordinates — Tier A (atol = 1e-12)
+    // barycentric_coordinates — Tier A (atol = 1e-12)
     // -----------------------------------------------------------------------
 
     #[test]
     fn test_local_coordinates_centroid() {
         let coord = [1.0 / 3.0, 1.0 / 3.0];
         let nodes = tri_nodes();
-        let (z, e, t, _) = local_coordinates(coord, nodes.view());
+        let (z, e, t, _) = barycentric_coordinates(coord, nodes.view());
         assert!((z - 1.0 / 3.0).abs() < 1e-12, "zeta={z}");
         assert!((e - 1.0 / 3.0).abs() < 1e-12, "eta={e}");
         assert!((t - 1.0 / 3.0).abs() < 1e-12, "theta={t}");
@@ -1703,7 +1899,7 @@ mod tests {
     #[test]
     fn test_local_coordinates_vertex0() {
         let nodes = tri_nodes();
-        let (z, e, t, _) = local_coordinates([0.0, 0.0], nodes.view());
+        let (z, e, t, _) = barycentric_coordinates([0.0, 0.0], nodes.view());
         assert!((z - 1.0).abs() < 1e-12);
         assert!(e.abs() < 1e-12);
         assert!(t.abs() < 1e-12);
@@ -1712,7 +1908,7 @@ mod tests {
     #[test]
     fn test_local_coordinates_vertex1() {
         let nodes = tri_nodes();
-        let (z, e, t, _) = local_coordinates([1.0, 0.0], nodes.view());
+        let (z, e, t, _) = barycentric_coordinates([1.0, 0.0], nodes.view());
         assert!(z.abs() < 1e-12);
         assert!((e - 1.0).abs() < 1e-12);
         assert!(t.abs() < 1e-12);
@@ -1721,7 +1917,7 @@ mod tests {
     #[test]
     fn test_local_coordinates_partition_of_unity() {
         let nodes = tri_nodes();
-        let (z, e, t, _) = local_coordinates([0.3, 0.25], nodes.view());
+        let (z, e, t, _) = barycentric_coordinates([0.3, 0.25], nodes.view());
         assert!((z + e + t - 1.0).abs() < 1e-12, "sum={}", z + e + t);
     }
 
@@ -1729,19 +1925,19 @@ mod tests {
     fn test_local_coordinates_interior_point() {
         // (0.25, 0.25) → zeta=0.5, eta=0.25, theta=0.25 (analytically)
         let nodes = tri_nodes();
-        let (z, e, t, _) = local_coordinates([0.25, 0.25], nodes.view());
+        let (z, e, t, _) = barycentric_coordinates([0.25, 0.25], nodes.view());
         assert!((z - 0.5).abs() < 1e-12,  "zeta={z}");
         assert!((e - 0.25).abs() < 1e-12, "eta={e}");
         assert!((t - 0.25).abs() < 1e-12, "theta={t}");
     }
 
     // -----------------------------------------------------------------------
-    // shape_function — Tier A (atol = 1e-12)
+    // shape_functions — Tier A (atol = 1e-12)
     // -----------------------------------------------------------------------
 
     #[test]
     fn test_shape_function_order1_centroid() {
-        let (n, dn, d2n) = shape_function(1, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+        let (n, dn, d2n) = shape_functions(1, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
         assert!((n[0] - 1.0 / 3.0).abs() < 1e-12);
         assert!((n[1] - 1.0 / 3.0).abs() < 1e-12);
         assert!((n[2] - 1.0 / 3.0).abs() < 1e-12);
@@ -1754,7 +1950,7 @@ mod tests {
 
     #[test]
     fn test_shape_function_order1_vertex() {
-        let (n, _, _) = shape_function(1, 1.0, 0.0, 0.0);
+        let (n, _, _) = shape_functions(1, 1.0, 0.0, 0.0);
         assert!((n[0] - 1.0).abs() < 1e-12);
         assert!(n[1].abs() < 1e-12);
         assert!(n[2].abs() < 1e-12);
@@ -1762,7 +1958,7 @@ mod tests {
 
     #[test]
     fn test_shape_function_order2_centroid() {
-        let (n, _, _) = shape_function(2, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+        let (n, _, _) = shape_functions(2, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
         let expected = [-1.0 / 9.0, -1.0 / 9.0, -1.0 / 9.0, 4.0 / 9.0, 4.0 / 9.0, 4.0 / 9.0];
         for (i, &exp) in expected.iter().enumerate() {
             assert!((n[i] - exp).abs() < 1e-12, "N[{i}]={}, expected={exp}", n[i]);
@@ -1771,14 +1967,14 @@ mod tests {
 
     #[test]
     fn test_shape_function_order2_partition_of_unity() {
-        let (n, _, _) = shape_function(2, 0.4, 0.35, 0.25);
+        let (n, _, _) = shape_functions(2, 0.4, 0.35, 0.25);
         assert!((n.sum() - 1.0).abs() < 1e-12, "sum={}", n.sum());
     }
 
     #[test]
     fn test_shape_function_order2_vertex() {
         // Corner node 0: zeta=1, eta=0, theta=0 → N=[1,0,0,0,0,0]
-        let (n, _, _) = shape_function(2, 1.0, 0.0, 0.0);
+        let (n, _, _) = shape_functions(2, 1.0, 0.0, 0.0);
         assert!((n[0] - 1.0).abs() < 1e-12);
         for i in 1..6 {
             assert!(n[i].abs() < 1e-12, "N[{i}]={}", n[i]);
@@ -1788,7 +1984,7 @@ mod tests {
     #[test]
     fn test_shape_function_order2_midpoint() {
         // Midpoint of edge 0-1: zeta=0.5, eta=0.5, theta=0 → N=[0,0,0,1,0,0]
-        let (n, _, _) = shape_function(2, 0.5, 0.5, 0.0);
+        let (n, _, _) = shape_functions(2, 0.5, 0.5, 0.0);
         let expected = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         for (i, &exp) in expected.iter().enumerate() {
             assert!((n[i] - exp).abs() < 1e-12, "N[{i}]={}, expected={exp}", n[i]);
@@ -1804,7 +2000,7 @@ mod tests {
         // Uniform (u=3.5, v=-2.1): displacement=(u,v), all strain=0
         let nodes = tri_nodes();
         let disps = array![[3.5, -2.1], [3.5, -2.1], [3.5, -2.1]];
-        let w = warp_increment([1.0/3.0, 1.0/3.0], nodes.view(), disps.view(), 1);
+        let w = shape_function_warp([1.0/3.0, 1.0/3.0], nodes.view(), disps.view(), 1);
         assert!((w[0] - 3.5).abs() < 1e-12,  "w[0]={}", w[0]);
         assert!((w[1] + 2.1).abs() < 1e-12,  "w[1]={}", w[1]);
         for i in 2..6 { assert!(w[i].abs() < 1e-12, "w[{i}]={}", w[i]); }
@@ -1815,7 +2011,7 @@ mod tests {
         // Node 1 displaced +1 in x → warp=[1/3, 0, 1, 0, 0, 0]
         let nodes = tri_nodes();
         let disps = array![[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]];
-        let w = warp_increment([1.0/3.0, 1.0/3.0], nodes.view(), disps.view(), 1);
+        let w = shape_function_warp([1.0/3.0, 1.0/3.0], nodes.view(), disps.view(), 1);
         assert!((w[0] - 1.0/3.0).abs() < 1e-12, "w[0]={}", w[0]);
         assert!(w[1].abs() < 1e-12);
         assert!((w[2] - 1.0).abs() < 1e-12,     "w[2]={}", w[2]);  // du/dx
@@ -1830,7 +2026,7 @@ mod tests {
         let disps = Array2::from_shape_fn((3, 2), |(k, c)| {
             if c == 0 { 0.3 * nodes[[k, 1]] } else { 0.1 * nodes[[k, 0]] }
         });
-        let w = warp_increment([1.0/3.0, 1.0/3.0], nodes.view(), disps.view(), 1);
+        let w = shape_function_warp([1.0/3.0, 1.0/3.0], nodes.view(), disps.view(), 1);
         assert!(w[2].abs() < 1e-12,         "du/dx={}", w[2]);
         assert!((w[3] - 0.1).abs() < 1e-12, "dv/dx={}", w[3]);
         assert!((w[4] - 0.3).abs() < 1e-12, "du/dy={}", w[4]);
@@ -1849,7 +2045,7 @@ mod tests {
             [1.5, 2.5], [1.5, 2.5], [1.5, 2.5],
             [1.5, 2.5], [1.5, 2.5], [1.5, 2.5],
         ];
-        let w = warp_increment([1.0/3.0, 1.0/3.0], nodes.view(), disps.view(), 2);
+        let w = shape_function_warp([1.0/3.0, 1.0/3.0], nodes.view(), disps.view(), 2);
         assert!((w[0] - 1.5).abs() < 1e-11, "w[0]={}", w[0]);
         assert!((w[1] - 2.5).abs() < 1e-11, "w[1]={}", w[1]);
         for i in 2..12 { assert!(w[i].abs() < 1e-11, "w[{i}]={}", w[i]); }
@@ -1881,7 +2077,7 @@ mod tests {
             p[[i, 1]] = -0.5 + 0.05 * dx - 0.3 * dy;
         }
         let params = MeshlessParams { radius: 20.0, quality_gate: None, min_neighbours: 4, max_iterations: 5, tukey_c: 4.685 };
-        let w = meshless_warp_increment(coordinate, nodes.view(), p.view(), c_zncc.view(), &params, 6);
+        let w = meshless_warp(coordinate, nodes.view(), p.view(), c_zncc.view(), &params, 6);
         assert!((w[0] - 1.0).abs() < 1e-8, "u={}", w[0]);
         assert!((w[1] - (-0.5)).abs() < 1e-8, "v={}", w[1]);
         assert!((w[2] - 0.2).abs() < 1e-8, "du/dx={}", w[2]);
@@ -1919,7 +2115,7 @@ mod tests {
             p[[i, 1]] = uv[1];
         }
         let params = MeshlessParams { radius: 35.0, quality_gate: None, min_neighbours: 6, max_iterations: 10, tukey_c: 4.685 };
-        let w = meshless_warp_increment(coordinate, nodes.view(), p.view(), c_zncc.view(), &params, 6);
+        let w = meshless_warp(coordinate, nodes.view(), p.view(), c_zncc.view(), &params, 6);
         assert!((w[0] - 3.5).abs() < 0.3, "u0={} (expected close to the near-side 3.5)", w[0]);
         assert!((w[0] - 3.5).abs() < (w[0] - 5.0).abs(), "u0={} ended up closer to the far side than the near side", w[0]);
         assert!((w[1] - 2.1).abs() < 0.2, "v0={} (expected close to 2.1)", w[1]);
@@ -1938,7 +2134,7 @@ mod tests {
         ];
         let c_zncc = array![1.0, 1.0, 1.0];
         let params = MeshlessParams { radius: 5.0, quality_gate: None, min_neighbours: 6, max_iterations: 5, tukey_c: 4.685 };
-        let w = meshless_warp_increment(coordinate, nodes.view(), p.view(), c_zncc.view(), &params, 6);
+        let w = meshless_warp(coordinate, nodes.view(), p.view(), c_zncc.view(), &params, 6);
         // Nearest node (index 0, distance 1.0) wins over index 1 (distance 2.0).
         for j in 0..6 {
             assert!((w[j] - p[[0, j]]).abs() < 1e-12, "w[{j}]={}, expected {}", w[j], p[[0, j]]);
@@ -1976,7 +2172,7 @@ mod tests {
             c_zncc[i] = 0.2;
         }
         let params = MeshlessParams { radius: 20.0, quality_gate: Some(0.5), min_neighbours: 4, max_iterations: 5, tukey_c: 4.685 };
-        let w = meshless_warp_increment(coordinate, nodes.view(), p.view(), c_zncc.view(), &params, 6);
+        let w = meshless_warp(coordinate, nodes.view(), p.view(), c_zncc.view(), &params, 6);
         assert!((w[0] - 2.0).abs() < 1e-6, "u0={} (low-quality outliers should be excluded)", w[0]);
         assert!((w[1] - (-1.0)).abs() < 1e-6, "v0={}", w[1]);
     }
@@ -2077,13 +2273,13 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // element_locator
+    // locate_element
     // -----------------------------------------------------------------------
 
     fn make_mesh_o1() -> (Array2<f64>, Array2<usize>, Array2<f64>) {
         let nodes = array![[0.0,0.0],[1.0,0.0],[0.0,1.0],[1.0,1.0]];
         let elems = array![[0usize,1,2],[1,3,2]];
-        let centroids = crate::mesh::compute_centroids(&nodes, &elems);
+        let centroids = crate::mesh::element_centroid_positions(&nodes, &elems);
         (nodes, elems, centroids)
     }
 
@@ -2091,47 +2287,47 @@ mod tests {
     fn test_element_locator_centroid_elem0() {
         let (nodes, elems, centroids) = make_mesh_o1();
         let coord = [centroids[[0, 0]], centroids[[0, 1]]];
-        assert_eq!(element_locator(coord, &nodes, &elems, &centroids), (0, false));
+        assert_eq!(locate_element(coord, &nodes, &elems, &centroids), (0, false));
     }
 
     #[test]
     fn test_element_locator_centroid_elem1() {
         let (nodes, elems, centroids) = make_mesh_o1();
         let coord = [centroids[[1, 0]], centroids[[1, 1]]];
-        assert_eq!(element_locator(coord, &nodes, &elems, &centroids), (1, false));
+        assert_eq!(locate_element(coord, &nodes, &elems, &centroids), (1, false));
     }
 
     #[test]
     fn test_element_locator_interior_point() {
         let (nodes, elems, centroids) = make_mesh_o1();
-        assert_eq!(element_locator([0.2, 0.2], &nodes, &elems, &centroids), (0, false));
-        assert_eq!(element_locator([0.8, 0.8], &nodes, &elems, &centroids), (1, false));
+        assert_eq!(locate_element([0.2, 0.2], &nodes, &elems, &centroids), (0, false));
+        assert_eq!(locate_element([0.8, 0.8], &nodes, &elems, &centroids), (1, false));
     }
 
     #[test]
     fn test_element_locator_exterior_fallback() {
         // (2,2) outside mesh → nearest centroid is element 1, adrift=true
         let (nodes, elems, centroids) = make_mesh_o1();
-        assert_eq!(element_locator([2.0, 2.0], &nodes, &elems, &centroids), (1, true));
+        assert_eq!(locate_element([2.0, 2.0], &nodes, &elems, &centroids), (1, true));
     }
 
     #[test]
     fn test_element_locator_adrift_flag() {
         let (nodes, elems, centroids) = make_mesh_o1();
-        let (_, adrift_inside) = element_locator([0.2, 0.2], &nodes, &elems, &centroids);
-        let (_, adrift_outside) = element_locator([5.0, 5.0], &nodes, &elems, &centroids);
+        let (_, adrift_inside) = locate_element([0.2, 0.2], &nodes, &elems, &centroids);
+        let (_, adrift_outside) = locate_element([5.0, 5.0], &nodes, &elems, &centroids);
         assert!(!adrift_inside);
         assert!(adrift_outside);
     }
 
     // -----------------------------------------------------------------------
-    // strain_def — Tier A (atol=1e-12) for zero cases, Tier B otherwise
+    // accumulated_strains — Tier A (atol=1e-12) for zero cases, Tier B otherwise
     // -----------------------------------------------------------------------
 
     #[test]
     fn test_strain_def_all_zeros() {
         let warps = Array2::<f64>::zeros((3, 6));
-        let (strains, incs) = strain_def(&warps, 1.0, true);
+        let (strains, incs) = accumulated_strains(&Displacements::from_warps(warps.view()), 1.0, true);
         assert!(strains.iter().all(|&x| x == 0.0));
         assert!(incs.iter().all(|&x| x == 0.0));
     }
@@ -2142,7 +2338,7 @@ mod tests {
         let mut warps = Array2::<f64>::zeros((3, 6));
         warps[[1, 2]] = 0.1;
         warps[[2, 2]] = 0.2;
-        let (strains, _) = strain_def(&warps, 0.0, true);
+        let (strains, _) = accumulated_strains(&Displacements::from_warps(warps.view()), 0.0, true);
         assert!((strains[[1, 0]] + 0.1).abs() < 1e-12, "strains[1,0]={}", strains[[1,0]]);
         assert!((strains[[2, 0]] + 0.2).abs() < 1e-12, "strains[2,0]={}", strains[[2,0]]);
     }
@@ -2154,7 +2350,7 @@ mod tests {
         let mut warps = Array2::<f64>::zeros((3, 6));
         warps[[1, 2]] = 0.1;  warps[[2, 2]] = 0.2;
         warps[[1, 5]] = 0.05; warps[[2, 5]] = 0.10;
-        let (_, incs) = strain_def(&warps, 1.0, true);
+        let (_, incs) = accumulated_strains(&Displacements::from_warps(warps.view()), 1.0, true);
         assert!((incs[[0, 0]] + 0.025).abs() < 1e-10, "incs[0,0]={}", incs[[0,0]]);
         assert!((incs[[0, 1]] - 0.025).abs() < 1e-10, "incs[0,1]={}", incs[[0,1]]);
     }
@@ -2164,7 +2360,7 @@ mod tests {
         // strains[1:,0] must equal cumsum of strain_incs[:,0]
         let mut warps = Array2::<f64>::zeros((4, 6));
         warps[[1, 2]] = 0.05; warps[[2, 2]] = 0.12; warps[[3, 2]] = 0.20;
-        let (strains, incs) = strain_def(&warps, 0.0, true);
+        let (strains, incs) = accumulated_strains(&Displacements::from_warps(warps.view()), 0.0, true);
         let cumsum: f64 = incs.column(0).iter().take(1).sum();
         assert!((strains[[1, 0]] - cumsum).abs() < 1e-10);
     }
@@ -2245,7 +2441,7 @@ mod tests {
         use std::path::PathBuf;
         let nodes = array![[0.0f64,0.0],[1.0,0.0],[0.0,1.0],[1.0,1.0]];
         let elements = array![[0usize,1,2],[1,3,2]];
-        let centroids = crate::mesh::compute_centroids(&nodes, &elements);
+        let centroids = crate::mesh::element_centroid_positions(&nodes, &elements);
         let n = 4;
         crate::mesh::MeshSolution {
             nodes,
@@ -2254,10 +2450,10 @@ mod tests {
             exclusions: vec![],
             centroids,
             areas: Array1::from_vec(vec![0.5, 0.5]),
-            warps: Array2::zeros((2, 6)),
+            element_displacements: crate::displacement::Displacements::zeros(2, 1),
             displacements: disps,
             c_zncc: Array1::ones(n),
-            p: Array2::zeros((n, 6)),
+            warps: Array2::zeros((n, 6)),
             seed_node: 0,
             mesh_order: 1,
             subset_order: 1,
@@ -2272,6 +2468,9 @@ mod tests {
             time: None,
             seams: None,
             tracks: None,
+            element_size: None,
+            target_number_subsets: None,
+            region: None,
         }
     }
 
@@ -2287,12 +2486,15 @@ mod tests {
             reference_updates: vec![false; n_pairs],
             mesh_order: 1,
             first_f_img_path: None,
-            boundary_region: crate::sequence::default_boundary_region(),
-            exclusion_regions: vec![],
+            boundary: None,
+            exclusions: vec![],
+            boundary_positions: None,
+            exclusion_positions: vec![],
             options: None,
             border: 0,
             time: None,
             time_source: Default::default(),
+            settings: None,
         })
     }
 
@@ -2337,7 +2539,7 @@ mod tests {
             "y={}", p.coordinates[[1,1]]);
         // Strain components should be ~0 (pure translation)
         for i in 2..6 {
-            assert!(p.incs[[1, i]].abs() < 1e-10, "incs[1,{i}]={}", p.incs[[1,i]]);
+            assert!(p.displacement_increments.to_warps()[[1, i]].abs() < 1e-10, "incs[1,{i}]={}", p.displacement_increments.to_warps()[[1,i]]);
         }
     }
 
@@ -2359,12 +2561,15 @@ mod tests {
             reference_updates: vec![false, true],  // ref update at step 1
             mesh_order: 1,
             first_f_img_path: None,
-            boundary_region: crate::sequence::default_boundary_region(),
-            exclusion_regions: vec![],
+            boundary: None,
+            exclusions: vec![],
+            boundary_positions: None,
+            exclusion_positions: vec![],
             options: None,
             border: 0,
             time: None,
             time_source: Default::default(),
+            settings: None,
         });
         let mut p = Particle::new(
             ParticleSource::Sequence(seq),
@@ -2376,10 +2581,10 @@ mod tests {
         p.solve(&mesh_cfg(), None).unwrap();
         let sol = p.solution().unwrap();
         // Step 0: ref=0, coord=[0.4,0.3]; step 1: ref advances to 1, coord=[0.5,0.3]
-        assert!((sol.coordinates[[1, 0]] - 0.4).abs() < 1e-9,
-            "x1={}", sol.coordinates[[1,0]]);
-        assert!((sol.coordinates[[2, 0]] - 0.5).abs() < 1e-9,
-            "x2={}", sol.coordinates[[2,0]]);
+        assert!((sol.coordinates()[[1, 0]] - 0.4).abs() < 1e-9,
+            "x1={}", sol.coordinates()[[1,0]]);
+        assert!((sol.coordinates()[[2, 0]] - 0.5).abs() < 1e-9,
+            "x2={}", sol.coordinates()[[2,0]]);
     }
 
     // -----------------------------------------------------------------------
@@ -2403,12 +2608,15 @@ mod tests {
             reference_updates: vec![false; disps_list.len()],
             mesh_order: 1,
             first_f_img_path: None,
-            boundary_region: crate::sequence::default_boundary_region(),
-            exclusion_regions: vec![],
+            boundary: None,
+            exclusions: vec![],
+            boundary_positions: None,
+            exclusion_positions: vec![],
             options: None,
             border: 0,
             time: None,
             time_source: Default::default(),
+            settings: None,
         });
         (sol, paths)
     }
@@ -2473,12 +2681,15 @@ mod tests {
             reference_updates: vec![false, true],
             mesh_order: 1,
             first_f_img_path: None,
-            boundary_region: crate::sequence::default_boundary_region(),
-            exclusion_regions: vec![],
+            boundary: None,
+            exclusions: vec![],
+            boundary_positions: None,
+            exclusion_positions: vec![],
             options: None,
             border: 0,
             time: None,
             time_source: Default::default(),
+            settings: None,
         });
 
         let mut p = Particle::new(
@@ -2492,11 +2703,11 @@ mod tests {
         p.solve(&mesh_cfg(), None).unwrap();
 
         let sol = p.solution().unwrap();
-        assert_eq!(sol.coordinates.nrows(), 3);
-        assert!((sol.coordinates[[1, 0]] - 0.4).abs() < 1e-9,
-            "x1={}", sol.coordinates[[1, 0]]);
-        assert!((sol.coordinates[[2, 0]] - 0.5).abs() < 1e-9,
-            "x2={}", sol.coordinates[[2, 0]]);
+        assert_eq!(sol.coordinates().nrows(), 3);
+        assert!((sol.coordinates()[[1, 0]] - 0.4).abs() < 1e-9,
+            "x1={}", sol.coordinates()[[1, 0]]);
+        assert!((sol.coordinates()[[2, 0]] - 0.5).abs() < 1e-9,
+            "x2={}", sol.coordinates()[[2, 0]]);
 
         for path in paths { let _ = std::fs::remove_file(path); }
     }
@@ -2511,21 +2722,21 @@ mod tests {
     /// be the identity matrix — that puts the camera exactly on the z=0 object
     /// plane (division by zero) — so the depth (extmat[2,3]) and focal length
     /// must match instead.
-    fn identity_calibration() -> CalibrationParams {
+    fn identity_calibration() -> CameraModel {
         let intmat = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut extmat = ndarray::Array2::<f64>::eye(4);
         extmat[[2, 3]] = 1.0;
-        CalibrationParams::new(intmat, extmat, [0.0; 5]).unwrap()
+        crate::calibration::CameraModel::new(intmat, [0.0; 5], crate::calibration::Surface::Plane(crate::calibration::Plane::new(extmat).unwrap()), "mm".into()).unwrap()
     }
 
     /// Same as `identity_calibration` but with the focal length doubled, so
     /// i2o(imgpt) == 0.5 * imgpt for every point (a pure uniform scale, not an
     /// identity map).
-    fn half_scale_calibration() -> CalibrationParams {
+    fn half_scale_calibration() -> CameraModel {
         let intmat = array![[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
         let mut extmat = ndarray::Array2::<f64>::eye(4);
         extmat[[2, 3]] = 1.0;
-        CalibrationParams::new(intmat, extmat, [0.0; 5]).unwrap()
+        crate::calibration::CameraModel::new(intmat, [0.0; 5], crate::calibration::Surface::Plane(crate::calibration::Plane::new(extmat).unwrap()), "mm".into()).unwrap()
     }
 
     #[test]
@@ -2565,11 +2776,11 @@ mod tests {
         p_cal.solve(&mesh_cfg(), Some(&cal)).unwrap();
         let sol_cal = p_cal.solution().unwrap();
 
-        for i in 0..sol_uncal.coordinates.nrows() {
+        for i in 0..sol_uncal.coordinates().nrows() {
             for j in 0..2 {
                 assert!(
-                    (sol_cal.coordinates[[i, j]] - sol_uncal.coordinates[[i, j]]).abs() < 1e-9,
-                    "coord[{i},{j}]: {} vs {}", sol_cal.coordinates[[i, j]], sol_uncal.coordinates[[i, j]]
+                    (sol_cal.coordinates()[[i, j]] - sol_uncal.coordinates()[[i, j]]).abs() < 1e-9,
+                    "coord[{i},{j}]: {} vs {}", sol_cal.coordinates()[[i, j]], sol_uncal.coordinates()[[i, j]]
                 );
             }
         }
@@ -2590,8 +2801,8 @@ mod tests {
         p_uncal.solve(&mesh_cfg(), None).unwrap();
         let sol_uncal = p_uncal.solution().unwrap();
         let uncal_disp = [
-            sol_uncal.coordinates[[1, 0]] - sol_uncal.coordinates[[0, 0]],
-            sol_uncal.coordinates[[1, 1]] - sol_uncal.coordinates[[0, 1]],
+            sol_uncal.coordinates()[[1, 0]] - sol_uncal.coordinates()[[0, 0]],
+            sol_uncal.coordinates()[[1, 1]] - sol_uncal.coordinates()[[0, 1]],
         ];
 
         let seq_b = make_seq_o1(vec![disps]);
@@ -2600,13 +2811,239 @@ mod tests {
         p_cal.solve(&mesh_cfg(), Some(&cal)).unwrap();
         let sol_cal = p_cal.solution().unwrap();
         let cal_disp = [
-            sol_cal.coordinates[[1, 0]] - sol_cal.coordinates[[0, 0]],
-            sol_cal.coordinates[[1, 1]] - sol_cal.coordinates[[0, 1]],
+            sol_cal.coordinates()[[1, 0]] - sol_cal.coordinates()[[0, 0]],
+            sol_cal.coordinates()[[1, 1]] - sol_cal.coordinates()[[0, 1]],
         ];
 
         assert!((cal_disp[0] - 0.5 * uncal_disp[0]).abs() < 1e-9, "{} vs {}", cal_disp[0], 0.5 * uncal_disp[0]);
         assert!((cal_disp[1] - 0.5 * uncal_disp[1]).abs() < 1e-9, "{} vs {}", cal_disp[1], 0.5 * uncal_disp[1]);
     }
+
+    /// i2o(x, y) = (x / 2, y / 4): different scales in x and y, so strains
+    /// change too (a uniform scale leaves them unchanged).
+    fn anisotropic_calibration() -> CameraModel {
+        let intmat = array![[2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut extmat = ndarray::Array2::<f64>::eye(4);
+        extmat[[2, 3]] = 1.0;
+        crate::calibration::CameraModel::new(intmat, [0.0; 5], crate::calibration::Surface::Plane(crate::calibration::Plane::new(extmat).unwrap()), "mm".into()).unwrap()
+    }
+
+    /// One-pair sequence over `subsets_mesh(p)`, with element centroids.
+    fn affine_seq(p: [f64; 6]) -> Arc<crate::sequence::SequenceSolution> {
+        let mut mesh = subsets_mesh(p);
+        mesh.centroids = crate::mesh::element_centroid_positions(&mesh.nodes, &mesh.elements);
+        let mut seq = (*make_seq_o1(vec![Array2::zeros((4, 2))])).clone();
+        seq.mesh_solutions = vec![Arc::new(mesh)];
+        Arc::new(seq)
+    }
+
+    #[test]
+    fn calibration_applies_to_every_strain_method() {
+        // Affine image field; i2o scales x by 1/2 and y by 1/4, so the
+        // object-space increment is exactly
+        // [u/2, v/4, du/dx, (1/2) dv/dx, 2 du/dy, dv/dy].
+        let p = [0.3, -0.2, 0.01, 0.02, -0.015, 0.005];
+        let (x, y) = (12.0, 8.0);
+        let w = [p[0] + p[2] * x + p[4] * y, p[1] + p[3] * x + p[5] * y, p[2], p[3], p[4], p[5]];
+        let expected = [w[0] / 2.0, w[1] / 4.0, w[2], w[3] * 0.5, w[4] * 2.0, w[5]];
+        let cal = anisotropic_calibration();
+        for method in [StrainMethod::Mesh, StrainMethod::Subsets, StrainMethod::ElementWarps, StrainMethod::Meshless(MeshlessParams::default())] {
+            let name = format!("{method:?}");
+            let cfg = ParticleConfig { strain_method: method, ..Default::default() };
+            let mut pt = Particle::new(ParticleSource::Sequence(affine_seq(p)), [x, y], &[0.0; 12], 1.0, true).unwrap();
+            pt.solve(&cfg, Some(&cal)).unwrap();
+            let sol = pt.solution().unwrap();
+            assert!((sol.coordinate_0[0] - x / 2.0).abs() < 1e-9 && (sol.coordinate_0[1] - y / 4.0).abs() < 1e-9,
+                "{name}: coordinate_0 {:?}", sol.coordinate_0);
+            for k in 0..6 {
+                assert!((sol.displacement_increments.to_warps()[[1, k]] - expected[k]).abs() < 1e-9,
+                    "{name}: inc[{k}] = {} expected {}", sol.displacement_increments.to_warps()[[1, k]], expected[k]);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Derived history and strain measures
+    // -----------------------------------------------------------------------
+
+    /// Node displacements of the affine field `[a x + b y, c x + d y]`.
+    fn affine_disps(a: f64, b: f64, c: f64, d: f64) -> Array2<f64> {
+        let nodes = array![[0.0f64, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        Array2::from_shape_fn((4, 2), |(i, j)| {
+            let (x, y) = (nodes[[i, 0]], nodes[[i, 1]]);
+            if j == 0 { a * x + b * y } else { c * x + d * y }
+        })
+    }
+
+    /// What the solution derives (positions, warps, volumes, true strain)
+    /// matches what `Particle` accumulated while solving, across a
+    /// reference update.
+    #[test]
+    fn derived_history_matches_the_solve_accumulation() {
+        let mut seq = (*make_seq_o1(vec![
+            affine_disps(0.01, 0.03, -0.004, -0.008),
+            affine_disps(0.02, 0.05, -0.006, -0.015),
+            affine_disps(0.012, 0.02, 0.003, -0.005),
+        ]))
+        .clone();
+        seq.reference_updates = vec![false, false, true];
+        for (factor, true_incs) in [(0.0, true), (1.0, false)] {
+            let mut p = Particle::new(ParticleSource::Sequence(Arc::new(seq.clone())), [0.3, 0.4], &[0.0; 6], 2.0, true).unwrap();
+            let cfg = ParticleConfig { factor, true_incs, strain_method: StrainMethod::Mesh };
+            p.solve(&cfg, None).unwrap();
+            let sol = p.solution().unwrap();
+            let close = |a: &Array2<f64>, b: &Array2<f64>| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12);
+            assert!(close(&sol.coordinates(), &p.coordinates));
+            assert!(close(&sol.accumulated_displacements().to_warps(), &p.accumulated_displacements.to_warps()));
+            assert!(sol.volumes().iter().zip(&p.volumes).all(|(x, y)| (x - y).abs() < 1e-12));
+            let (old, _) = accumulated_strains(&p.accumulated_displacements, factor, true_incs);
+            let t = sol.strain(StrainMeasure::True, StrainFrame::Cartesian);
+            for k in 0..t.nrows() {
+                for (c, oc) in [(0, 0), (1, 1), (2, 5)] {
+                    assert!((t[[k, c]] - old[[k, oc]]).abs() < 1e-12, "row {k} col {c}");
+                }
+                assert!((t[[k, 3]] + (p.volumes[k] / p.volumes[0]).ln()).abs() < 1e-12);
+            }
+        }
+    }
+
+    fn sol_from_incs(incs: Array2<f64>, register: Vec<usize>) -> ParticleSolution {
+        ParticleSolution {
+            coordinate_0: [0.0, 0.0],
+            volume_0: 1.0,
+            displacement_increments: Displacements::from_warps(incs.view()),
+            reference_update_register: register,
+            track: true,
+            image_0_path: None,
+            calibrated: false,
+            calibration: None,
+            config: None,
+            time: None,
+        }
+    }
+
+    /// Coaxial pure shear in `steps` equal updates (each pair against the
+    /// previous image): `F = diag(1 + γ/2, 1 − γ/2)` overall.
+    fn pure_shear_steps(gamma: f64, steps: usize) -> ParticleSolution {
+        let mut incs = Array2::<f64>::zeros((steps + 1, 6));
+        let (mut a, mut b) = (1.0f64, 1.0f64);
+        for k in 1..=steps {
+            let g = gamma * k as f64 / steps as f64;
+            let (na, nb) = (1.0 + g / 2.0, 1.0 - g / 2.0);
+            incs[[k, 2]] = na / a - 1.0;
+            incs[[k, 5]] = nb / b - 1.0;
+            a = na;
+            b = nb;
+        }
+        sol_from_incs(incs, (0..steps).collect())
+    }
+
+    #[test]
+    fn strain_measures_under_pure_shear() {
+        let gamma = 0.2;
+        let sol = pure_shear_steps(gamma, 20);
+        let last = sol.inc_no() - 1;
+        let (l1, l2) = (1.0 + gamma / 2.0, 1.0 - gamma / 2.0);
+        let f = sol.deformation_gradients();
+        assert!((f[[last, 0]] - l1).abs() < 1e-12 && (f[[last, 3]] - l2).abs() < 1e-12);
+        assert!(f[[last, 1]].abs() < 1e-15 && f[[last, 2]].abs() < 1e-15);
+        let get = |m| sol.strain(m, StrainFrame::Cartesian).row(last).to_owned();
+        let eng = get(StrainMeasure::Small);
+        assert!((eng[0] + gamma / 2.0).abs() < 1e-12 && (eng[1] - gamma / 2.0).abs() < 1e-12);
+        assert!(eng[3].abs() < 1e-12, "engineering ε_vol = trace = 0");
+        let tru = get(StrainMeasure::True);
+        assert!((tru[0] + l1.ln()).abs() < 1e-12 && (tru[1] + l2.ln()).abs() < 1e-12);
+        // Volumetric: −ln J = −ln(1 − γ²/4) ≈ γ²/4 (compression positive).
+        assert!((tru[3] + (l1 * l2).ln()).abs() < 1e-12);
+        let hen = get(StrainMeasure::Hencky);
+        assert!(hen.iter().zip(&tru).all(|(x, y)| (x - y).abs() < 1e-12), "coaxial: Hencky = true");
+        let gl = get(StrainMeasure::GreenLagrange);
+        assert!((gl[0] + 0.5 * (l1 * l1 - 1.0)).abs() < 1e-12 && (gl[1] + 0.5 * (l2 * l2 - 1.0)).abs() < 1e-12);
+        assert!((gl[3] - (gl[0] + gl[1])).abs() < 1e-15);
+    }
+
+    #[test]
+    fn rigid_rotation_has_no_strain_in_any_measure() {
+        // Rotation by 0.3 rad in three steps about the reference.
+        let mut incs = Array2::<f64>::zeros((4, 6));
+        for k in 1..4 {
+            let t = 0.1 * k as f64;
+            incs[[k, 2]] = t.cos() - 1.0;
+            incs[[k, 3]] = t.sin();
+            incs[[k, 4]] = -t.sin();
+            incs[[k, 5]] = t.cos() - 1.0;
+        }
+        let sol = sol_from_incs(incs, vec![]);
+        for m in [StrainMeasure::GreenLagrange, StrainMeasure::Hencky] {
+            let e = sol.strain(m, StrainFrame::Cartesian);
+            assert!(e.iter().all(|x| x.abs() < 1e-12), "{m:?}: {e}");
+        }
+        // Engineering is not rotation-free: it keeps the second-order
+        // 1 − cos θ normals.
+        let e = sol.strain(StrainMeasure::Small, StrainFrame::Cartesian);
+        assert!((e[[3, 0]] - (1.0 - 0.3f64.cos())).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rotation_quantity_is_the_rigid_rotation_in_degrees() {
+        // Rotation by 0.1 rad per image about image 0, as in
+        // `rigid_rotation_has_no_strain_in_any_measure`.
+        let mut incs = Array2::<f64>::zeros((4, 6));
+        for k in 1..4 {
+            let t = 0.1 * k as f64;
+            incs[[k, 2]] = t.cos() - 1.0;
+            incs[[k, 3]] = t.sin();
+            incs[[k, 4]] = -t.sin();
+            incs[[k, 5]] = t.cos() - 1.0;
+        }
+        let sol = sol_from_incs(incs, vec![]);
+        let spec = crate::field::QuantitySpec { base: crate::field::FieldQuantity::Rotation, accumulated: false, rate: false };
+        let (_, r) = sol.history_values(spec, StrainMeasure::True, None).unwrap();
+        for k in 0..4 {
+            assert!((r[k] - (0.1 * k as f64).to_degrees()).abs() < 1e-9, "image {k}: {}", r[k]);
+        }
+    }
+
+    #[test]
+    fn engineering_matches_true_to_first_order_and_frames_share_vol() {
+        // One small general increment against image 0.
+        let incs = array![[0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0], [0.1, 0.2, 1e-4, 3e-4, -2e-4, -1.5e-4]];
+        let sol = sol_from_incs(incs, vec![]);
+        let tru = sol.strain(StrainMeasure::True, StrainFrame::Cartesian);
+        let eng = sol.strain(StrainMeasure::Small, StrainFrame::Cartesian);
+        for c in 0..4 {
+            assert!((tru[[1, c]] - eng[[1, c]]).abs() < 1e-7, "col {c}: {} vs {}", tru[[1, c]], eng[[1, c]]);
+        }
+        for m in StrainMeasure::ALL {
+            let cart = sol.strain(m, StrainFrame::Cartesian);
+            let pr = sol.strain(m, StrainFrame::Principal);
+            assert_eq!(pr.ncols(), 5);
+            for k in 0..2 {
+                assert_eq!(cart[[k, 3]], pr[[k, 4]], "{m:?}: ε_vol is the same in both frames");
+                // Eigenvalue invariants of the Cartesian tensor.
+                let (xx, yy, xy) = (cart[[k, 0]], cart[[k, 1]], cart[[k, 2]]);
+                assert!((pr[[k, 0]] + pr[[k, 1]] - (xx + yy)).abs() < 1e-14);
+                assert!((pr[[k, 0]] * pr[[k, 1]] - (xx * yy - xy * xy)).abs() < 1e-14);
+                assert!((pr[[k, 2]] - (pr[[k, 0]] - pr[[k, 1]])).abs() < 1e-15);
+            }
+        }
+        for m in StrainMeasure::ALL {
+            assert_eq!(m.name().parse::<StrainMeasure>().unwrap(), m);
+        }
+        assert!("log".parse::<StrainMeasure>().is_err());
+        assert_eq!("principal".parse::<StrainFrame>().unwrap(), StrainFrame::Principal);
+    }
+
+    #[test]
+    fn untracked_particle_stays_put_but_still_strains() {
+        let incs = array![[0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 2.0, 0.01, 0.0, 0.0, 0.0]];
+        let mut sol = sol_from_incs(incs, vec![]);
+        sol.track = false;
+        assert_eq!(sol.coordinates().row(1).to_vec(), vec![0.0, 0.0]);
+        assert_eq!(sol.displacements().row(1).to_vec(), vec![1.0, 2.0]);
+        assert!(sol.strain(StrainMeasure::Small, StrainFrame::Cartesian)[[1, 0]] < 0.0);
+    }
+
 }
 
 /// The warp vector convention, `[u, v, u_x, v_x, u_y, v_y, u_xx, v_xx, u_xy,
@@ -2648,7 +3085,7 @@ pub(crate) mod warp_convention_tests {
     #[test]
     fn order2_quadratic_field_every_slot() {
         let nodes = element();
-        let w = warp_increment([4.0, 4.0], nodes.view(), disps(&nodes, 6).view(), 2);
+        let w = shape_function_warp([4.0, 4.0], nodes.view(), disps(&nodes, 6).view(), 2);
         let want = quad_warp(4.0, 4.0);
         for k in 0..12 {
             assert!((w[k] - want[k]).abs() < 1e-12, "slot {k}: {} vs {}", w[k], want[k]);
@@ -2661,7 +3098,7 @@ pub(crate) mod warp_convention_tests {
         let nodes = element().slice(ndarray::s![0..3, ..]).to_owned();
         let lin = |x: f64, y: f64| [Q[0] + Q[2] * x + Q[4] * y, Q[1] + Q[3] * x + Q[5] * y];
         let d = Array2::from_shape_fn((3, 2), |(k, j)| lin(nodes[[k, 0]], nodes[[k, 1]])[j]);
-        let w = warp_increment([4.0, 4.0], nodes.view(), d.view(), 1);
+        let w = shape_function_warp([4.0, 4.0], nodes.view(), d.view(), 1);
         let want = [lin(4.0, 4.0)[0], lin(4.0, 4.0)[1], Q[2], Q[3], Q[4], Q[5]];
         for k in 0..6 {
             assert!((w[k] - want[k]).abs() < 1e-12, "slot {k}: {} vs {}", w[k], want[k]);
@@ -2679,4 +3116,5 @@ pub(crate) mod warp_convention_tests {
             assert!((w[k] - want[k]).abs() < 1e-12, "slot {k}: {} vs {}", w[k], want[k]);
         }
     }
+
 }

@@ -205,7 +205,7 @@ pub struct SeamRecord {
     /// Centre of the plain solve, before any move.
     pub plain_coord: [f64; 2],
     /// Warp of the plain order-1 solve at `plain_coord`.
-    pub plain_p: Vec<f64>,
+    pub plain_warp: Vec<f64>,
     /// Total move of the centre after its cuts, if any (final centre =
     /// `plain_coord + moved`). Files from before the move hold the earlier
     /// pre-cut jolt here.
@@ -236,7 +236,7 @@ pub(crate) fn require_lossless(img: &Image) -> Result<(), Error> {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if !LOSSLESS.contains(&ext.as_str()) {
             return Err(Error::InvalidInput(format!(
-                "seam investigation needs lossless images (PNG, TIFF or BMP), got {}",
+                "subset_adaptivity needs lossless images (PNG, TIFF or BMP), got {}",
                 path.display()
             )));
         }
@@ -1219,15 +1219,15 @@ impl Builder<'_> {
 }
 
 /// Order-1 warp `p = [u, v, u_x, v_x, u_y, v_y]` carried to a point shifted by `d`.
-pub(crate) fn shift_warp(p: &[f64], d: [f64; 2]) -> Vec<f64> {
-    let mut q = p.to_vec();
-    q[0] += p[2] * d[0] + p[4] * d[1];
-    q[1] += p[3] * d[0] + p[5] * d[1];
+pub(crate) fn shift_warp(warp: &[f64], d: [f64; 2]) -> Vec<f64> {
+    let mut q = warp.to_vec();
+    q[0] += warp[2] * d[0] + warp[4] * d[1];
+    q[1] += warp[3] * d[0] + warp[5] * d[1];
     q
 }
 
-fn with_zero_quadratic(p: &[f64]) -> Vec<f64> {
-    let mut q = p[..6].to_vec();
+fn with_zero_quadratic(warp: &[f64]) -> Vec<f64> {
+    let mut q = warp[..6].to_vec();
     q.extend_from_slice(&[0.0; 6]);
     q
 }
@@ -1318,7 +1318,7 @@ impl Subset {
         let b = self.builder(local_mask, global_mask, Settings::of(&plain.result));
         let mut rec = SeamRecord {
             plain_coord: self.coord,
-            plain_p: plain.result.p.clone(),
+            plain_warp: plain.result.warp.clone(),
             moved: None,
             action: SeamAction::Nothing,
             lines: Vec::new(),
@@ -1336,7 +1336,7 @@ impl Subset {
 
         let pass = investigate_pass(self, h, &levels.pass1, SeamStage::Pass1)?;
         rec.passes.push(pass);
-        let p = plain.result.p.clone();
+        let p = plain.result.warp.clone();
         let coord = self.coord;
         match pass.decision {
             SeamDecision::Nothing => {}
@@ -1385,7 +1385,7 @@ impl Subset {
 
         let p2 = investigate_pass(self, rec.h, &rec.levels.pass2, SeamStage::Pass2)?;
         rec.passes.push(p2);
-        let cut_p = self.solution().expect("solved").result.p.clone();
+        let cut_p = self.solution().expect("solved").result.warp.clone();
         let coord = self.coord;
         match p2.decision {
             SeamDecision::Nothing => {}
@@ -1443,7 +1443,7 @@ impl Subset {
             .iter()
             .map(|l| SeamLine { c: l.c - (l.theta.cos() * shift[0] + l.theta.sin() * shift[1]), ..*l })
             .collect();
-        let p = self.solution().expect("solved").result.p.clone();
+        let p = self.solution().expect("solved").result.warp.clone();
         let coord = [self.coord[0] + shift[0], self.coord[1] + shift[1]];
         match b.solve(coord, &moved, cfg.gap, 1, &shift_warp(&p, shift)) {
             Some(s) => {

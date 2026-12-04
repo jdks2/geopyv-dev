@@ -9,11 +9,13 @@ use ndarray::Array2;
 use geopyv_dev::io::GeopyvObject;
 use geopyv_dev::mesh::{SeedConfig, SolveConfig};
 use geopyv_dev::mesh::SolveMethod as LibSolveMethod;
-use geopyv_dev::geometry::region::{Region, RegionOption};
+use geopyv_dev::geometry::region::{Region, Tracking};
 use geopyv_dev::mesh::{Masking, Texture};
-use geopyv_dev::sequence::{Sequence, SequenceMeshConfig, SequenceOptions as LibSequenceOptions, SequenceSolution, SequenceSolveConfig};
+use geopyv_dev::sequence::{
+    Guidance, Sequence, SequenceMeshConfig, SequenceOptions as LibSequenceOptions, SequenceSolution,
+    SequenceSolveConfig, Topology, Trigger, RESIDUAL_RATIO,
+};
 use geopyv_dev::masks::{LocalMask, MaskShape};
-use geopyv_dev::timing::IncrementMode;
 
 use crate::progress::GuiProgress;
 
@@ -32,8 +34,9 @@ use crate::subset_tab::{SolveMethod, SolverConfig, SubsetOrder};
 // Nodal values
 // ---------------------------------------------------------------------------
 
-/// Per-node values of `plot` for frame `m`: displacements measured per
-/// `mode` (and ÷ Δt with `rate`), or the frame's quality values.
+/// Per-node values of `plot` for pair `m`, as `Sequence.contour`:
+/// displacements are the step into the pair's target image from the
+/// previous image (÷ Δt with `rate`); other quantities the pair's own.
 /// With `cal`, displacements are in its board units: each increment is
 /// mapped from where it starts (the nodes moved by the pair's displacement
 /// less the increment).
@@ -41,14 +44,13 @@ fn sequence_nodal_values(
     sol: &SequenceSolution,
     m: usize,
     plot: MeshPlotType,
-    mode: IncrementMode,
     rate: bool,
-    cal: Option<&geopyv_dev::calibration::CalibrationParams>,
+    cal: Option<&geopyv_dev::calibration::CameraModel>,
 ) -> Vec<f64> {
     if !matches!(plot, MeshPlotType::Ux | MeshPlotType::Uy | MeshPlotType::UMag) {
         return sol.load_mesh_at(m).map(|ms| extract_nodal_values(&ms, plot, false, None)).unwrap_or_default();
     }
-    match sol.increment_displacements(m, mode) {
+    match sol.increment_displacements(m) {
         Ok((mesh, disp, dt)) => {
             let dt = rate.then(|| dt.unwrap_or(f64::NAN));
             match cal {
@@ -67,30 +69,53 @@ fn sequence_nodal_values(
 // Sequence options
 // ---------------------------------------------------------------------------
 
+/// `Sequence.solve(reference_updating=...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceUpdating {
+    Correlation,
+    Every,
+    Residual,
+}
+
+/// The `Sequence.solve` settings beyond a Mesh's, as in Python.
 pub struct SequenceOptions {
-    pub guide: bool,
-    pub sequential: bool,
-    pub sync: bool,
-    pub override_: bool,
-    pub border_text: String,
-    pub border: usize,
+    pub reference_updating: ReferenceUpdating,
+    pub camera_noise_text: String,
+    pub camera_noise: f64,
+    pub warm_start: Guidance,
+    pub reference_update_subset_regeneration: bool,
+    pub accept_low_correlation: bool,
     pub parse_error: Option<String>,
 }
 
-/// Defaults from the core's `SequenceOptions::default()` and image border.
+/// Python's `Sequence.solve` defaults (taken from the core where it has them).
 impl Default for SequenceOptions {
     fn default() -> Self {
-        let core = LibSequenceOptions::default();
-        let border = geopyv_dev::image::DEFAULT_BORDER;
         Self {
-            guide: core.guide,
-            sequential: core.sequential,
-            sync: core.sync,
-            override_: core.override_,
-            border_text: border.to_string(),
-            border,
+            reference_updating: ReferenceUpdating::Correlation,
+            camera_noise_text: "1.0".into(),
+            camera_noise: 1.0,
+            warm_start: Guidance::default(),
+            reference_update_subset_regeneration: Topology::default() == Topology::Uniform,
+            accept_low_correlation: LibSequenceOptions::default().override_,
             parse_error: None,
         }
+    }
+}
+
+impl SequenceOptions {
+    /// The core settings, as `Sequence.solve` builds them in Python.
+    fn core(&self) -> (LibSequenceOptions, Trigger, Guidance, Topology) {
+        let (sequential, trigger) = match self.reference_updating {
+            ReferenceUpdating::Correlation => (false, Trigger::Correlation),
+            ReferenceUpdating::Every => (true, Trigger::Correlation),
+            ReferenceUpdating::Residual => {
+                (false, Trigger::Residual { ratio: RESIDUAL_RATIO, camera_noise: self.camera_noise })
+            }
+        };
+        let options = LibSequenceOptions { guide: true, sequential, sync: true, override_: self.accept_low_correlation };
+        let topology = if self.reference_update_subset_regeneration { Topology::Uniform } else { Topology::Tracked };
+        (options, trigger, self.warm_start, topology)
     }
 }
 
@@ -112,6 +137,10 @@ pub struct NewSequenceForm {
     pub solver: SolverConfig,
     pub seq_opts: SequenceOptions,
     pub draw: crate::draw::DrawState,
+    /// How the boundary follows the specimen (`PathRegion(tracking=)`).
+    pub boundary_tracking: Tracking,
+    /// The same for each drawn exclusion, in drawing order.
+    pub exclusion_tracking: Vec<Tracking>,
     pub time: crate::time_input::TimeInputForm,
     pub form_error: Option<String>,
 }
@@ -132,6 +161,8 @@ impl Default for NewSequenceForm {
             solver: SolverConfig::default(),
             seq_opts: SequenceOptions::default(),
             draw: crate::draw::DrawState::new(),
+            boundary_tracking: Tracking::Flexible,
+            exclusion_tracking: Vec::new(),
             time: Default::default(),
             form_error: None,
         }
@@ -182,9 +213,6 @@ pub struct SequenceViewState {
     pub range_min: f64,
     pub range_max_text: String,
     pub range_max: f64,
-    /// What each frame's displacement is measured from (leapfrog: the
-    /// pair's reference image; sequential: the previous target).
-    pub increment_mode: IncrementMode,
     /// Plot displacements as velocities (÷ the increment's Δt).
     pub rate: bool,
     pub show_wireframe: bool,
@@ -195,7 +223,7 @@ pub struct SequenceViewState {
     /// Contour opacity, 0-1.
     pub opacity: f32,
     /// Displacements in a calibration's board units instead of px.
-    pub calibration: Option<(PathBuf, geopyv_dev::calibration::CalibrationParams)>,
+    pub calibration: Option<(PathBuf, geopyv_dev::calibration::CameraModel)>,
     /// Cached (frame_index, plot_type, values) — invalidated on frame/type change.
     pub nodal_cache: Option<(usize, MeshPlotType, Vec<f64>)>,
     /// Cached (frame_index, that frame's mesh if solved with adaptive masking),
@@ -220,7 +248,6 @@ impl SequenceViewState {
             range_min: 0.0,
             range_max_text: "1".to_string(),
             range_max: 1.0,
-            increment_mode: IncrementMode::default(),
             rate: false,
             show_wireframe: false,
             show_node_indices: false,
@@ -268,6 +295,8 @@ pub struct SequenceSpawnParams {
     pub template_size: u32,
     pub boundary: Vec<[f64; 2]>,
     pub exclusions: Vec<Vec<[f64; 2]>>,
+    pub boundary_tracking: Tracking,
+    pub exclusion_tracking: Vec<Tracking>,
     pub seed: [f64; 2],
     pub mesh_order: u8,
     pub size_lower: f64,
@@ -278,11 +307,12 @@ pub struct SequenceSpawnParams {
     pub max_norm: f64,
     pub max_iterations: usize,
     pub zncc_tol: f64,
-    pub guide: bool,
-    pub sequential: bool,
-    pub sync: bool,
-    pub override_: bool,
-    pub border: usize,
+    pub options: LibSequenceOptions,
+    pub trigger: Trigger,
+    pub guidance: Guidance,
+    pub topology: Topology,
+    /// The project's image loading settings (Images tab).
+    pub image: geopyv_dev::image::ImageConfig,
     pub time: Option<geopyv_dev::timing::TimeInput>,
     pub masking: Masking,
     pub texture: Texture,
@@ -523,7 +553,7 @@ impl SequenceTabState {
             if !cache_valid {
                 if let Some(sol) = self.view.solution.as_ref() {
                     let vals = sequence_nodal_values(
-                        sol, current_frame, plot_type, self.view.increment_mode, self.view.rate,
+                        sol, current_frame, plot_type, self.view.rate,
                         self.view.calibration.as_ref().map(|c| &c.1),
                     );
                     self.view.nodal_cache = Some((current_frame, plot_type, vals));
@@ -564,7 +594,7 @@ impl SequenceTabState {
                         self.view.frame == ViewFrame::Target,
                         (self.view.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
                     );
-                    render_colorbar(&painter, image_rect, vmin, vmax, colormap, &plot_label(plot_type, self.view.rate, self.view.calibration.is_some()));
+                    render_colorbar(&painter, image_rect, vmin, vmax, colormap, &plot_label(plot_type, self.view.rate, self.view.calibration.as_ref().map(|c| &c.1)));
                 }
             }
         }
@@ -655,14 +685,14 @@ impl SequenceTabState {
         {
             let sol = self.view.solution.as_ref().unwrap();
             section_header(ui, "Sequence");
-            meta_row(ui, "Frames", &n_frames.to_string());
+            meta_row(ui, "Pairs", &n_frames.to_string());
             meta_row(ui, "All converged", if sol.all_converged { "yes" } else { "no" });
             meta_row(ui, "Unsolvable", if sol.unsolvable { "yes" } else { "no" });
             if !sol.override_log.is_empty() {
-                meta_row(ui, "Override frames", &sol.override_log.len().to_string());
+                meta_row(ui, "Low-correlation pairs", &sol.override_log.len().to_string());
             }
             if let Some(first) = sol.mesh_solutions.first() {
-                meta_row(ui, "Nodes", &first.nodes.nrows().to_string());
+                meta_row(ui, "Subsets", &first.nodes.nrows().to_string());
                 meta_row(ui, "Elements", &first.elements.nrows().to_string());
                 meta_row(ui, "Mesh order", &first.mesh_order.to_string());
             }
@@ -673,7 +703,7 @@ impl SequenceTabState {
         ui.add_space(6.0);
 
         // --- Frame navigation ---
-        section_header(ui, "Frame");
+        section_header(ui, "Pair");
         ui.add_space(3.0);
 
         let max_frame = n_frames.saturating_sub(1);
@@ -752,7 +782,7 @@ impl SequenceTabState {
                     egui::RichText::new("Speed:")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Speed:"));
                 ui.add(
                     egui::DragValue::new(&mut self.view.speed)
                         .range(0.5f32..=30.0)
@@ -761,21 +791,6 @@ impl SequenceTabState {
                 );
             }
         });
-
-        // Increment mode.
-        ui.add_space(4.0);
-        section_header(ui, "Increment");
-        ui.add_space(2.0);
-        let old_mode = self.view.increment_mode;
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut self.view.increment_mode, IncrementMode::Leapfrog, "Leapfrog")
-                .on_hover_text("Displacement from the pair's reference image");
-            ui.radio_value(&mut self.view.increment_mode, IncrementMode::Sequential, "Sequential")
-                .on_hover_text("Displacement from the previous target image");
-        });
-        if self.view.increment_mode != old_mode {
-            self.view.nodal_cache = None;
-        }
 
         ui.add_space(6.0);
         ui.separator();
@@ -793,13 +808,13 @@ impl SequenceTabState {
                 .color(ui.visuals().weak_text_color()),
         );
         ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut self.view.plot_type, MeshPlotType::Ux, "u_x");
-            ui.radio_value(&mut self.view.plot_type, MeshPlotType::Uy, "u_y");
-            ui.radio_value(&mut self.view.plot_type, MeshPlotType::UMag, "|u|");
+            ui.radio_value(&mut self.view.plot_type, MeshPlotType::Ux, "u");
+            ui.radio_value(&mut self.view.plot_type, MeshPlotType::Uy, "v");
+            ui.radio_value(&mut self.view.plot_type, MeshPlotType::UMag, "displacement_magnitude");
         });
         let has_time = self.view.solution.as_ref().is_some_and(|s| s.time.is_some());
         let r = ui
-            .add_enabled(has_time, egui::Checkbox::new(&mut self.view.rate, "Rate (velocity, px/s)"))
+            .add_enabled(has_time, egui::Checkbox::new(&mut self.view.rate, "Rate (per second)"))
             .on_disabled_hover_text("No image times: set Δt or use timestamped file names, then re-solve");
         if r.changed() {
             self.view.nodal_cache = None;
@@ -815,13 +830,13 @@ impl SequenceTabState {
                 .color(ui.visuals().weak_text_color()),
         );
         ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut self.view.plot_type, MeshPlotType::CZncc, "C_ZNCC");
+            ui.radio_value(&mut self.view.plot_type, MeshPlotType::CZncc, "c_zncc");
             ui.radio_value(
                 &mut self.view.plot_type,
                 MeshPlotType::Iterations,
-                "Iterations",
+                "iterations",
             );
-            ui.radio_value(&mut self.view.plot_type, MeshPlotType::Norms, "Norms");
+            ui.radio_value(&mut self.view.plot_type, MeshPlotType::Norms, "update_norms");
         });
         // Adaptive-masking plots for the current frame, when it has them.
         let frame = self.view.current_frame;
@@ -835,7 +850,7 @@ impl SequenceTabState {
         if let Some(ms) = self.view.adaptive_frame.as_ref().and_then(|(_, m)| m.as_ref()) {
             ui.add_space(3.0);
             ui.label(
-                egui::RichText::new("\u{2500}\u{2500} Adaptive masking \u{2500}\u{2500}")
+                egui::RichText::new("\u{2500}\u{2500} Subset adaptivity \u{2500}\u{2500}")
                     .size(15.0)
                     .color(ui.visuals().weak_text_color()),
             );
@@ -895,7 +910,7 @@ impl SequenceTabState {
                         egui::RichText::new("Min:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Min:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.view.range_min_text)
                             .desired_width(80.0),
@@ -910,7 +925,7 @@ impl SequenceTabState {
                         egui::RichText::new("Max:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Max:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.view.range_max_text)
                             .desired_width(80.0),
@@ -962,13 +977,14 @@ impl SequenceTabState {
             if let Some(mesh_sol) = sol.mesh_solutions.get(self.view.current_frame) {
                 let n = mesh_sol.c_zncc.len();
                 if n > 0 {
-                    section_header(ui, "Quality (current frame)");
+                    section_header(ui, "Quality (current pair)");
                     let mean = mesh_sol.c_zncc.iter().sum::<f64>() / n as f64;
                     let min = mesh_sol.c_zncc.iter().cloned().fold(f64::INFINITY, f64::min);
                     meta_row(ui, "Mean C_ZNCC", &format!("{mean:.4}"));
                     meta_row(ui, "Min C_ZNCC", &format!("{min:.4}"));
-                    let below = mesh_sol.c_zncc.iter().filter(|&&v| v < 0.75).count();
-                    meta_row(ui, "Below 0.75", &below.to_string());
+                    let min_c_zncc = mesh_sol.solve_config.as_ref().map_or(0.75, |c| c.tolerance);
+                    let below = mesh_sol.c_zncc.iter().filter(|&&v| v < min_c_zncc).count();
+                    meta_row(ui, &format!("Below min C_ZNCC ({min_c_zncc})"), &below.to_string());
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(6.0);
@@ -1054,7 +1070,7 @@ impl SequenceTabState {
             .spacing([8.0, 5.0])
             .min_col_width(72.0)
             .show(ui, |ui| {
-                ui.label(lbl("Name:"));
+                ui.label(lbl("Name:")).on_hover_text(crate::help::tip("Name:"));
                 ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(150.0));
                 ui.end_row();
             });
@@ -1064,7 +1080,7 @@ impl SequenceTabState {
         ui.add_space(4.0);
 
         // Template section.
-        section_header(ui, "Template");
+        section_header(ui, "Local mask");
         ui.add_space(4.0);
 
         egui::Grid::new("seq_template_grid")
@@ -1072,7 +1088,7 @@ impl SequenceTabState {
             .spacing([8.0, 4.0])
             .min_col_width(72.0)
             .show(ui, |ui| {
-                ui.label(lbl("Shape:"));
+                ui.label(lbl("Shape:")).on_hover_text(crate::help::tip("Shape:"));
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut form.template_shape, MaskShape::Circle, "Circle");
                     ui.radio_value(&mut form.template_shape, MaskShape::Square, "Square");
@@ -1080,7 +1096,7 @@ impl SequenceTabState {
                 });
                 ui.end_row();
 
-                ui.label(lbl("Size (px):"));
+                ui.label(lbl("Size (radius or half side, px):")).on_hover_text(crate::help::tip("Size (radius or half side, px):"));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut form.template_size_text).desired_width(80.0),
                 );
@@ -1134,7 +1150,7 @@ impl SequenceTabState {
             .spacing([8.0, 4.0])
             .min_col_width(72.0)
             .show(ui, |ui| {
-                ui.label(lbl("Start (1-based):"));
+                ui.label(lbl("Start (1-based):")).on_hover_text(crate::help::tip("Start (1-based):"));
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut form.start_text).desired_width(60.0),
                 );
@@ -1143,7 +1159,7 @@ impl SequenceTabState {
                 }
                 ui.end_row();
 
-                ui.label(lbl("End (1-based):"));
+                ui.label(lbl("End (1-based):")).on_hover_text(crate::help::tip("End (1-based):"));
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut form.end_text).desired_width(60.0),
                 );
@@ -1209,14 +1225,14 @@ impl SequenceTabState {
                 .spacing([8.0, 4.0])
                 .min_col_width(72.0)
                 .show(ui, |ui| {
-                    ui.label(lbl("Mesh order:"));
+                    ui.label(lbl("Mesh order:")).on_hover_text(crate::help::tip("Mesh order:"));
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut g.mesh_order, MeshOrder::First, "1");
                         ui.radio_value(&mut g.mesh_order, MeshOrder::Second, "2");
                     });
                     ui.end_row();
 
-                    ui.label(lbl("Size lower:"));
+                    ui.label(lbl("Element size, min:")).on_hover_text(crate::help::tip("Element size, min:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut g.size_lower_text).desired_width(80.0),
                     );
@@ -1231,7 +1247,7 @@ impl SequenceTabState {
                     }
                     ui.end_row();
 
-                    ui.label(lbl("Size upper:"));
+                    ui.label(lbl("Element size, max:")).on_hover_text(crate::help::tip("Element size, max:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut g.size_upper_text).desired_width(80.0),
                     );
@@ -1246,7 +1262,7 @@ impl SequenceTabState {
                     }
                     ui.end_row();
 
-                    ui.label(lbl("Target nodes:"));
+                    ui.label(lbl("Target subsets:")).on_hover_text(crate::help::tip("Target subsets:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut g.target_nodes_text).desired_width(80.0),
                     );
@@ -1286,14 +1302,14 @@ impl SequenceTabState {
                 .spacing([8.0, 4.0])
                 .min_col_width(72.0)
                 .show(ui, |ui| {
-                    ui.label(lbl("Method:"));
+                    ui.label(lbl("Solver:")).on_hover_text(crate::help::tip("Solver:"));
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut s.method, SolveMethod::Icgn, "ICGN");
                         ui.radio_value(&mut s.method, SolveMethod::Fagn, "FAGN");
                     });
                     ui.end_row();
 
-                    ui.label(lbl("Order:"));
+                    ui.label(lbl("Subset order:")).on_hover_text(crate::help::tip("Subset order:"));
                     ui.add_enabled_ui(s.masking == Masking::Uniform, |ui| {
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut s.order, SubsetOrder::First, "1");
@@ -1301,13 +1317,13 @@ impl SequenceTabState {
                         });
                     })
                     .response
-                    .on_disabled_hover_text("Adaptive masking solves at order 1 and applies order 2 node by node");
+                    .on_disabled_hover_text("Subset adaptivity solves at order 1 and applies order 2 node by node");
                     ui.end_row();
 
-                    crate::subset_tab::masking_row(ui, s);
-                    crate::subset_tab::texture_row(ui, s);
+                    crate::subset_tab::subset_adaptivity_row(ui, s);
+                    crate::subset_tab::rigid_grains_row(ui, s);
 
-                    ui.label(lbl("Max norm:"));
+                    ui.label(lbl("Max update norm:")).on_hover_text(crate::help::tip("Max update norm:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut s.max_norm_text).desired_width(80.0),
                     );
@@ -1317,12 +1333,12 @@ impl SequenceTabState {
                                 s.max_norm = v;
                                 s.parse_error = None;
                             }
-                            _ => s.parse_error = Some("max_norm must be a positive number".into()),
+                            _ => s.parse_error = Some("Max update norm must be a positive number".into()),
                         }
                     }
                     ui.end_row();
 
-                    ui.label(lbl("Max iters:"));
+                    ui.label(lbl("Max iterations:")).on_hover_text(crate::help::tip("Max iterations:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut s.max_iterations_text).desired_width(80.0),
                     );
@@ -1333,12 +1349,12 @@ impl SequenceTabState {
                                 s.parse_error = None;
                             }
                             _ => s.parse_error =
-                                Some("max_iterations must be a positive integer".into()),
+                                Some("Max iterations must be a positive integer".into()),
                         }
                     }
                     ui.end_row();
 
-                    ui.label(lbl("ZNCC tol:"));
+                    ui.label(lbl("Min C_ZNCC:")).on_hover_text(crate::help::tip("Min C_ZNCC:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut s.zncc_tol_text).desired_width(80.0),
                     );
@@ -1369,35 +1385,71 @@ impl SequenceTabState {
         ui.add_space(4.0);
         {
             let o = &mut form.seq_opts;
-            egui::Grid::new("seq_opts_grid")
+            egui::Grid::new("seq_updating_grid")
                 .num_columns(2)
                 .spacing([8.0, 4.0])
                 .min_col_width(72.0)
                 .show(ui, |ui| {
-                    ui.label(lbl("Border (px):"));
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut o.border_text).desired_width(60.0),
-                    );
-                    if r.changed() {
-                        match o.border_text.trim().parse::<usize>() {
-                            Ok(v) => {
-                                o.border = v;
-                                o.parse_error = None;
+                    ui.label(lbl("Reference updating:")).on_hover_text(crate::help::tip("Reference updating:"));
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut o.reference_updating, ReferenceUpdating::Correlation, "Correlation")
+                            .on_hover_text(
+                                "Only when a pair against an older reference cannot be solved \
+                                 (a subset below Min C_ZNCC), as in GeoPIV-RG.",
+                            );
+                        ui.radio_value(&mut o.reference_updating, ReferenceUpdating::Every, "Every")
+                            .on_hover_text("After every pair.");
+                        ui.radio_value(&mut o.reference_updating, ReferenceUpdating::Residual, "Residual")
+                            .on_hover_text(format!(
+                                "Also when a solved pair has a subset whose residual is more than \
+                                 {RESIDUAL_RATIO} times the still pair's (the first two images), \
+                                 allowing at least Camera noise grey levels of noise per image."
+                            ));
+                    });
+                    ui.end_row();
+
+                    if o.reference_updating == ReferenceUpdating::Residual {
+                        ui.label(lbl("Camera noise:")).on_hover_text(crate::help::tip("Camera noise:"));
+                        let r = ui.add(egui::TextEdit::singleline(&mut o.camera_noise_text).desired_width(60.0))
+                            .on_hover_text("Raw camera noise, grey levels.");
+                        if r.changed() {
+                            match o.camera_noise_text.trim().parse::<f64>() {
+                                Ok(v) if v >= 0.0 => {
+                                    o.camera_noise = v;
+                                    o.parse_error = None;
+                                }
+                                _ => o.parse_error = Some("Camera noise must be a non-negative number".into()),
                             }
-                            _ => o.parse_error =
-                                Some("Border must be a non-negative integer".into()),
                         }
+                        ui.end_row();
                     }
+
+                    ui.label(lbl("Warm start:")).on_hover_text(crate::help::tip("Warm start:"));
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut o.warm_start, Guidance::Temporal, "Temporal").on_hover_text(
+                            "Each subset starts from its own history (its previous displacement plus \
+                             the trend of the last steps), all solved at once; those that fail are \
+                             solved from their solved neighbours. A pair with no earlier pair against \
+                             its reference starts spatially.",
+                        );
+                        ui.radio_value(&mut o.warm_start, Guidance::Spatial, "Spatial").on_hover_text(
+                            "Reliability-guided from the seed: each subset starts from its best \
+                             solved neighbour.",
+                        );
+                    });
                     ui.end_row();
                 });
-
             ui.add_space(3.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut o.guide, "Guide");
-                ui.checkbox(&mut o.sequential, "Sequential");
-                ui.checkbox(&mut o.sync, "Sync");
-                ui.checkbox(&mut o.override_, "Override");
-            });
+            ui.checkbox(&mut o.reference_update_subset_regeneration, "Reference update subset regeneration")
+                .on_hover_text(
+                    "At a reference update, build a fresh mesh over the tracked region. Off: carry \
+                     the same subsets forward (each moved by its own displacement, the elements \
+                     re-triangulated), so every subset keeps its history. Off needs Mesh order 1.",
+                );
+            ui.checkbox(&mut o.accept_low_correlation, "Accept low correlation").on_hover_text(
+                "After a reference update, accept a pair whose subsets stay below Min C_ZNCC \
+                 rather than stopping the sequence; the pairs are counted as low-correlation pairs.",
+            );
 
             if let Some(err) = &o.parse_error.clone() {
                 ui.add_space(2.0);
@@ -1524,6 +1576,25 @@ impl SequenceTabState {
             ui.label(egui::RichText::new(s_text).size(15.0).color(s_color));
         });
 
+        // Tracking of each drawn region, as PathRegion(tracking=).
+        form.exclusion_tracking.resize(form.draw.exclusions.len(), Tracking::Flexible);
+        if form.draw.boundary.is_some() || !form.exclusion_tracking.is_empty() {
+            ui.add_space(4.0);
+            egui::Grid::new("seq_tracking_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                if form.draw.boundary.is_some() {
+                    ui.label(lbl("Boundary tracking:")).on_hover_text(crate::help::tip("Boundary tracking:"));
+                    tracking_combo(ui, "seq_boundary_tracking", &mut form.boundary_tracking);
+                    ui.end_row();
+                }
+                for (i, t) in form.exclusion_tracking.iter_mut().enumerate() {
+                    ui.label(lbl(&format!("Exclusion {} tracking:", i + 1)))
+                        .on_hover_text(crate::help::tip("Boundary tracking:"));
+                    tracking_combo(ui, &format!("seq_exclusion_tracking_{i}"), t);
+                    ui.end_row();
+                }
+            });
+        }
+
         if form.draw.has_self_intersection() {
             ui.add_space(2.0);
             ui.label(
@@ -1568,6 +1639,7 @@ impl SequenceTabState {
                 let start = form.start_idx.unwrap();
                 let end = form.end_idx.unwrap();
                 let image_paths: Vec<PathBuf> = images[start..=end].to_vec();
+                let (options, trigger, guidance, topology) = form.seq_opts.core();
                 spawn = Some(SequenceSpawnParams {
                     name: form.name.trim().to_string(),
                     image_paths,
@@ -1575,6 +1647,8 @@ impl SequenceTabState {
                     template_size: form.template_size,
                     boundary,
                     exclusions,
+                    boundary_tracking: form.boundary_tracking,
+                    exclusion_tracking: form.exclusion_tracking.clone(),
                     seed: [seed.x as f64, seed.y as f64],
                     mesh_order: if form.gen_cfg.mesh_order == MeshOrder::First {
                         1
@@ -1591,11 +1665,11 @@ impl SequenceTabState {
                     max_norm: form.solver.max_norm,
                     max_iterations: form.solver.max_iterations,
                     zncc_tol: form.solver.zncc_tol,
-                    guide: form.seq_opts.guide,
-                    sequential: form.seq_opts.sequential,
-                    sync: form.seq_opts.sync,
-                    override_: form.seq_opts.override_,
-                    border: form.seq_opts.border,
+                    options,
+                    trigger,
+                    guidance,
+                    topology,
+                    image: Default::default(),
                     time: form.time.input().ok().flatten(),
                     mesh_subdir: PathBuf::new(),
                     sequences_dir: PathBuf::new(),
@@ -1696,20 +1770,22 @@ fn run_solve(
         }
     };
 
-    // Drawn polygons are passed as plain (static, untracked) regions —
-    // exactly what Python's `Sequence` builds from a raw array.
-    let region = |nodes: &[[f64; 2]], hard: bool| {
+    // Drawn polygons become PathRegions with the chosen tracking and
+    // PathRegion's defaults: centre at the vertices' mean, rigid regions
+    // registered by a radius-25 circle, pixels masked out of the subsets.
+    let region = |nodes: &[[f64; 2]], tracking: Tracking, hard: bool| {
         let arr = Array2::from_shape_fn((nodes.len(), 2), |(i, j)| nodes[i][j]);
-        Region::path(None, arr, RegionOption::S, hard, false, 0.0)
+        Region::path(arr, None, tracking, hard, None)
     };
-    let boundary = match region(&params.boundary, true) {
+    let boundary = match region(&params.boundary, params.boundary_tracking, true) {
         Ok(r) => r,
         Err(e) => {
             set_error(&state, format!("Boundary error: {e}"));
             return;
         }
     };
-    let exclusions = match params.exclusions.iter().map(|ex| region(ex, false)).collect::<Result<Vec<_>, _>>() {
+    let exclusions = match params.exclusions.iter().enumerate()
+        .map(|(i, ex)| region(ex, params.exclusion_tracking.get(i).copied().unwrap_or(Tracking::Flexible), true)).collect::<Result<Vec<_>, _>>() {
         Ok(v) => v,
         Err(e) => {
             set_error(&state, format!("Exclusion error: {e}"));
@@ -1758,15 +1834,13 @@ fn run_solve(
             warp: vec![0.0; 6 * subset_order],
             tolerance: SeedConfig::DEFAULT_TOLERANCE,
         },
-        options: LibSequenceOptions {
-            guide: params.guide,
-            sequential: params.sequential,
-            sync: params.sync,
-            override_: params.override_,
-        },
-        border: params.border,
+        options: params.options,
+        border: params.image.border,
         save: None,
-        topology: Default::default(),
+        topology: params.topology,
+        trigger: params.trigger,
+        guidance: params.guidance,
+        load_blur: params.image.blur,
     };
 
     let progress = GuiProgress::new(|f, msg| set_progress(&state, f, msg), &cancel, 0.05, 0.95);
@@ -1819,6 +1893,15 @@ fn parse_1based_index(text: &str, n: usize) -> Option<usize> {
             None
         }
     })
+}
+
+/// flexible / rigid / static choice of a drawn region's tracking.
+fn tracking_combo(ui: &mut egui::Ui, id: &str, tracking: &mut Tracking) {
+    egui::ComboBox::from_id_salt(id).selected_text(tracking.name()).width(90.0).show_ui(ui, |ui| {
+        for t in [Tracking::Flexible, Tracking::Rigid, Tracking::Static] {
+            ui.selectable_value(tracking, t, t.name());
+        }
+    });
 }
 
 fn lbl(text: &str) -> egui::RichText {

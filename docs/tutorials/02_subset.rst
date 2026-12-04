@@ -51,8 +51,8 @@ Using the shear series generated in :doc:`01_images_and_masks`:
    import numpy as np
    import geopyv_dev as gp
 
-   f_img = gp.Image(filepath="images/shear/shear_0.jpg")
-   g_img = gp.Image(filepath="images/shear/shear_4.jpg")
+   f_img = gp.Image(path="images/shear/shear_0.jpg")
+   g_img = gp.Image(path="images/shear/shear_4.jpg")
 
    local_mask = gp.Mask(mask_type="local", shape="circle", size=25)
    coord = [500.0, 500.0]
@@ -100,14 +100,14 @@ Two metrics are available on every ``Subset``, before solving:
    # quality_speckle.jpg: speckle density concentrated toward one corner,
    # so one region is genuinely well-textured and another genuinely isn't —
    # see docs/scripts/build_subset_assets.py for how it's generated.
-   f_quality = gp.Image(filepath="images/quality/quality_speckle.jpg")
+   f_quality = gp.Image(path="images/quality/quality_speckle.jpg")
    mask = gp.Mask(mask_type="local", shape="circle", size=45)
 
-   good_sub = gp.Subset(coord=[250.0, 250.0], local_mask=mask, f_img=f_quality, g_img=f_quality)
-   poor_sub = gp.Subset(coord=[860.0, 860.0], local_mask=mask, f_img=f_quality, g_img=f_quality)
+   good_sub = gp.Subset([250.0, 250.0], mask, f_quality, f_quality)
+   poor_sub = gp.Subset([860.0, 860.0], mask, f_quality, f_quality)
 
    for name, sub in [("good", good_sub), ("poor", poor_sub)]:
-       print(f"{name}: sigma_intensity={sub.sigma_intensity:.2f}  sssig={sub.sssig:.2e}")
+       print(f"{name}: pixel_intensity_std={sub.pixel_intensity_std:.2f}")
        sub.inspect()   # shows the template crop with these values annotated
 
 Both metrics are cheap to compute from the reference image alone — check them
@@ -130,9 +130,7 @@ For **order 1** (affine, 6 parameters)::
 
 where Δx = x − x₀, Δy = y − y₀ (offsets from the subset centre x₀, y₀). So
 ``p[0]`` = u-displacement, ``p[1]`` = v-displacement, ``p[2]`` = du/dx,
-``p[3]`` = dv/dx, ``p[4]`` = du/dy, ``p[5]`` = dv/dy — the same component
-ordering used by ``Speckle``'s ``comp`` array in :doc:`00_introduction` and
-:doc:`01_images_and_masks`.
+``p[3]`` = dv/dx, ``p[4]`` = du/dy, ``p[5]`` = dv/dy.
 
 For **order 2** (quadratic, 12 parameters), six second-order terms
 (``p[6..11]``) are added. Most analyses use order 1 for ``Subset`` and order 2
@@ -152,9 +150,9 @@ explicit:
    * - Parameter
      - Meaning
      - Default
-   * - ``p_0``
-     - Initial warp vector to start iterating from
-     - ``None`` — zeros matching ``subset_order``
+   * - ``initial_displacement``, ``initial_displacement_gradient``
+     - Starting guess for the displacement and its gradient
+     - ``None`` — zero
    * - ``solver``
      - ``"icgn"`` (Inverse Compositional Gauss-Newton — Hessian computed once,
        typically 5–10x faster) or ``"fagn"`` (Forward Additive Gauss-Newton —
@@ -162,35 +160,36 @@ explicit:
        poor initial guess ICGN struggles with). Both converge to the same
        answer for well-textured subsets.
      - ``"icgn"``
-   * - ``max_norm``
-     - Convergence threshold on the warp-update norm ``||Δp||``
-     - ``1e-3``
+   * - ``max_update_norm``
+     - Converged when the size of an update falls below this
+     - ``1e-5``
    * - ``max_iterations``
      - Iteration limit before giving up
      - ``50``
-   * - ``tolerance``
-     - Minimum ``C_ZNCC`` for the result to be marked ``solved=True``
+   * - ``min_c_zncc``
+     - Minimum ``C_ZNCC`` for the result to be accepted as a match
      - ``0.75``
 
 .. code-block:: python
 
    subset = gp.Subset(
-       coord      = coord,          # centre of the subset in the reference image
-       local_mask = local_mask,     # a local Mask object defining the patch shape
-       f_img      = f_img,          # reference Image
-       g_img      = g_img,          # target Image
-       subset_order = 1,            # 1 (affine) or 2 (quadratic)
+       position        = position,      # centre of the subset in the reference image
+       local_mask      = local_mask,    # a local Mask object defining the patch shape
+       reference_image = f_img,
+       target_image    = g_img,
+       subset_order    = 1,             # 1 (affine) or 2 (quadratic)
    )
    subset.solve(
-       p_0            = None,       # initial warp guess; None -> zeros
-       solver         = "icgn",     # "icgn" or "fagn"
-       max_norm       = 1e-3,       # convergence threshold on ||Δp||
-       max_iterations = 50,         # iteration limit
-       tolerance      = 0.75,       # minimum C_ZNCC to mark solved=True
+       initial_displacement = None,     # starting guess [u, v]; None -> zero
+       solver               = "icgn",   # "icgn" or "fagn"
+       max_update_norm      = 1e-5,     # converged when an update is smaller than this
+       max_iterations       = 50,       # iteration limit
+       min_c_zncc           = 0.75,     # lowest C_ZNCC accepted as a match
    )
 
-   print(f"u      : {subset.p[0]:.4f} px   (x-displacement)")
-   print(f"v      : {subset.p[1]:.4f} px   (y-displacement)")
+   u, v = subset.displacement
+   print(f"u      : {u:.4f} px   (x-displacement)")
+   print(f"v      : {v:.4f} px   (y-displacement)")
    print(f"C_ZNCC : {subset.c_zncc:.6f}  (1.0 = perfect match)")
    print(f"iters  : {subset.iterations}")
    print(f"converged : {subset.converged}")
@@ -207,28 +206,29 @@ Everything above is available on the solved ``subset``:
 
    * - Attribute
      - Meaning
-   * - ``p``
-     - Solved warp vector (see *The warp function*, above)
+   * - ``displacement``, ``displacement_gradient``, ``displacement_second_gradient``
+     - The solved displacement ``[u, v]``, its gradient (``[i][j] = du_i/dx_j``)
+       and, for order 2, its second gradient
    * - ``c_zncc``
      - Zero-Normalised Cross-Correlation coefficient — 1.0 is a perfect match
    * - ``c_znssd``
      - Zero-Normalised Sum of Squared Differences — complementary error metric
    * - ``converged``
-     - ``True`` if ``||Δp||`` dropped below ``max_norm`` within ``max_iterations``
-       *and* ``c_zncc`` reached ``tolerance``
+     - ``True`` if the update size dropped below ``max_update_norm`` within
+       ``max_iterations`` *and* ``c_zncc`` reached ``min_c_zncc``
    * - ``iterations``
      - Number of iterations actually run
    * - ``history``
-     - Per-iteration ``(iteration, norm, C_ZNCC, C_ZNSSD)`` tuples — the full
+     - Per-iteration arrays ``{"update_norm", "c_zncc", "c_znssd"}`` — the full
        path the solver took, useful for diagnosing slow or failed convergence
-   * - ``max_norm`` / ``tolerance``
-     - The thresholds this particular solve was run with (see below)
+   * - ``max_update_norm`` / ``min_c_zncc`` / …
+     - Every solve setting, as this particular solve used it (see below)
 
-Why these particular thresholds? ``max_norm=1e-3`` stops iterating once a
-further update would move the warp by less than a thousandth of a pixel —
+Why these particular thresholds? ``max_update_norm=1e-5`` stops iterating once a
+further update would change the result by a negligible amount —
 tight enough that no further iteration would change the reported displacement
 at any precision that matters, but not so tight that well-behaved solves waste
-iterations chasing noise. ``tolerance=0.75`` is a floor on ``C_ZNCC``: below
+iterations chasing noise. ``min_c_zncc=0.75`` is a floor on ``C_ZNCC``: below
 it, the "match" is more likely a coincidental correlation than a genuine
 tracked patch, so the result is flagged ``converged=False`` even if the norm
 criterion was satisfied. Both dashed reference lines are drawn directly on the
@@ -259,12 +259,11 @@ axes you built yourself to combine with other plots:
 Adaptive masking
 ------------------
 
-``subset.solve(solver_options={"masking": "adaptive"})`` runs the plain order-1 solve
+``subset.solve(subset_adaptivity=True)`` runs the plain order-1 solve
 and then the tests and corrections described in :doc:`03_mesh` (*Adaptive masking*):
 a cut along a band edge (the subset then moves to the middle of the pixels it keeps
 and is solved again there), a bend (order 2), or nothing. There are no neighbours, so there is no screen: the subset is always
-tested. ``subset.seams`` keeps the plain solve and the record, and
-``subset.inspect(seams=True)`` draws the cut line and masked side and lists the
+tested. ``subset.inspect(seams=True)`` draws the cut line and masked side and lists the
 scores. An order-2 subset is rebuilt at order 1, with a warning. Lossless images
 only.
 
@@ -285,6 +284,6 @@ Selecting and solving a subset in the GUI
 5. Click **Run** to solve.
 6. Once solved, switch between the **Displacement**, **Inspect**, and
    **Convergence** view buttons to read off results — the same information as
-   ``subset.p``, ``subset.inspect()``, and ``subset.convergence()`` above.
+   ``subset.displacement``, ``subset.inspect()``, and ``subset.convergence()`` above.
 
 **Next:** :doc:`03_mesh` — extending to full-field measurements with ``Mesh``.

@@ -1,8 +1,8 @@
-"""Build the Sequence::solve per-pair flow diagram for docs/tutorials/04_sequence.rst.
+"""Build the Sequence.solve per-pair flow diagram for docs/tutorials/04_sequence.rst.
 
 Static box/arrow diagram — reflects src/sequence.rs::Sequence::solve, including the
-non-consecutive-failure reference catch-up (which the `sequential` flag does not
-control) and the curtail-on-consecutive-failure termination path.
+reference fallback after a failed pair (whatever ``reference_updating`` is) and the
+stop on a failure against the previous image.
 """
 import os
 import sys
@@ -26,41 +26,41 @@ def build():
 
     cx = 5.2
 
-    box(ax, (cx, 24), 7.2, 1.1, "Initialise: f_index = 0, g_index = 1\nsync_sol = None")
+    box(ax, (cx, 24), 7.2, 1.1, "Start: reference = image 0, target = image 1")
     b_mesh = box(ax, (cx, 21.7), 7.6, 2.3,
-                 "Mesh::solve(f_img=images[f_index], g_img=images[g_index])\n"
-                 "(embeds the full reliability-guided propagation\nin 03_mesh.rst)\n"
-                 "guide=True → seed_warp preconditioned from previous\n"
-                 "  pair's projected particle displacement\n"
-                 "sync=True → reuse cached geometry if available\n"
-                 "  (skip CDT), else regenerate",
+                 "Mesh.solve(reference, target)\n"
+                 "(the reliability-guided solve of 03_mesh.rst;\n"
+                 "warm_start=\"temporal\": subsets start from their history)\n"
+                 "same mesh while the reference is unchanged;\n"
+                 "at a reference update a fresh mesh over the tracked\n"
+                 "region (or the subsets carried forward)",
                  color=LOOP_COLOR)
-    d_ok = diamond(ax, (cx, 18.6), 5.4, 1.7, "Pair solved\nsuccessfully?")
+    d_ok = diamond(ax, (cx, 18.6), 5.4, 1.7, "Pair solved?\n(\"residual\": and its residual\nwithin 1.5× the still pair's)")
 
-    d_seq = diamond(ax, (2.6, 15.9), 4.6, 1.7, "sequential\n== True?")
-    b_adv = box(ax, (0.9, 13.3), 4.2, 1.5,
-                "Advance reference\nf_index = g_index − 1\nreference_updates[next]=True\nsync_sol reset")
-    b_hold = box(ax, (5.4, 13.3), 3.4, 1.1, "Hold reference\nf_index unchanged")
-    b_next = box(ax, (2.6, 11.1), 3.6, 1.0, "g_index += 1")
+    d_seq = diamond(ax, (2.6, 15.9), 4.6, 1.7, "reference_updating\n== \"every\"?")
+    b_adv = box(ax, (2.3, 13.3), 3.0, 1.1,
+                "Move the reference on:\nreference = this target")
+    b_hold = box(ax, (5.6, 13.3), 3.0, 1.1, "Keep the reference")
+    b_next = box(ax, (2.6, 11.1), 3.6, 1.0, "target += 1")
 
-    d_more = diamond(ax, (2.6, 8.9), 4.6, 1.7, "g_index <\nn_images?")
+    d_more = diamond(ax, (2.6, 8.9), 4.6, 1.7, "target <\nn_images?")
 
-    b_done = box(ax, (2.6, 6.3), 6.0, 1.6,
-                 "SequenceSolution assembled\nper-pair nodes / displacements / c_zncc / p,\n"
-                 "reference_updates, override_log, mesh_solutions",
+    b_done = box(ax, (3.3, 6.3), 5.2, 1.6,
+                 "Sequence solved\nmesh_at(i), reference_image_indices,\n"
+                 "low_correlation_pairs, boundary_positions",
                  color="#e7f3ff")
 
     d_consec = diamond(ax, (9.8, 15.9), 5.2, 2.1,
-                        "f_index + 1 ≥ g_index?\n(reference already the\nimmediately-preceding frame)")
+                        "Reference already\nthe previous image?")
     b_curtail = box(ax, (9.8, 12.7), 5.0, 1.7,
-                     "Curtail sequence\nunsolvable = true\nreturn Ok(partial SequenceSolution)",
+                     "Stop the sequence\nunsolvable = True\n(the pairs so far are kept)",
                      color=ERR_COLOR, edge=ERR_EDGE)
     b_fallback = box(ax, (9.8, 9.3), 5.4, 2.3,
-                      "Fallback catch-up (independent of `sequential`)\n"
-                      "f_index = g_index − 1\nreference_updates[this pair] = True\n"
-                      "sync_sol reset\n"
-                      "override_=True → next SolveConfig uses\n"
-                      "  tolerance=0, override_active=true",
+                      "Move the reference to the previous image\n"
+                      "(whatever reference_updating is)\n"
+                      "reference = target − 1\n"
+                      "accept_low_correlation=True → that retry\n"
+                      "  accepts subsets below min_c_zncc",
                       color=LOOP_COLOR)
 
     # main spine: init -> mesh -> ok?
@@ -69,9 +69,9 @@ def build():
 
     # yes -> sequential branch
     arrow(ax, (d_ok[0] - d_ok[2] / 2, 18.6), (d_seq[0], 16.75), text="yes", text_dx=0.15)
-    arrow(ax, (d_seq[0] - d_seq[2] / 2, 15.9), (b_adv[0], 14.05), text="yes", text_dx=-1.1)
+    arrow(ax, (d_seq[0] - d_seq[2] / 2 + 0.6, 15.6), (b_adv[0], 13.85), text="yes", text_dx=0.2)
     arrow(ax, (d_seq[0] + d_seq[2] / 2, 15.9), (b_hold[0], 13.85), text="no", text_dx=0.2)
-    arrow(ax, (b_adv[0], 12.55), (b_next[0] - 0.5, 11.6))
+    arrow(ax, (b_adv[0], 12.75), (b_next[0] - 0.5, 11.6))
     arrow(ax, (b_hold[0], 12.75), (b_next[0] + 0.9, 11.6))
     arrow(ax, (2.6, 10.6), (2.6, 9.75))
 
@@ -94,10 +94,10 @@ def build():
     ax.plot([12.7, 12.7], [9.3, 21.7], color="#333333", linewidth=1.1)
     arrow(ax, (b_fallback[0] + b_fallback[2] / 2, 9.3), (12.7, 9.3), rad=0.0)
     arrow(ax, (12.7, 21.7), (b_mesh[0] + b_mesh[2] / 2, 21.7))
-    ax.text(12.95, 15.0, "retry same g_index", ha="center", va="center",
+    ax.text(12.95, 15.0, "retry the same target", ha="center", va="center",
             fontsize=TEXT_SIZE - 1, rotation=90, color="#333333")
 
-    ax.set_title("Sequence::solve — per-pair loop", fontsize=11, pad=14)
+    ax.set_title("Sequence.solve — per-pair loop", fontsize=11, pad=14)
     return fig
 
 

@@ -139,13 +139,24 @@ pub struct SubsetSolution {
     /// [`Subset::solve_seams`]. `None` for a plain solve.
     #[serde(default)]
     pub seams: Option<SeamRecord>,
+    /// The starting warp the solve was given (`None`: zeros).
+    #[serde(default)]
+    pub initial_warp: Option<Vec<f64>>,
+}
+
+impl SubsetSolution {
+    /// The solved displacement, gradient and (order 2) second gradient at
+    /// the subset centre, split from the warp.
+    pub fn point_displacement(&self) -> crate::displacement::PointDisplacement {
+        crate::displacement::PointDisplacement::from_warp(ndarray::ArrayView1::from(&self.result.warp))
+    }
 }
 
 /// Output of a DIC solve ([`Subset::solve_icgn`] / [`Subset::solve_fagn`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SolveResult {
     /// Final warp parameter vector (2, 6, or 12 elements).
-    pub p: Vec<f64>,
+    pub warp: Vec<f64>,
     /// Final ZNCC score: 1 = perfect correlation.
     pub c_zncc: f64,
     /// Final ZNSSD score: 0 = perfect correlation.
@@ -249,9 +260,9 @@ fn p_len(order: usize) -> usize {
 ///
 /// Matches `_g_coords` in `_subset.cpp` (for order 1/2; order 0 is a
 /// geopyv-dev addition with no Python/C++ counterpart).
-fn apply_warp(coord: [f64; 2], p: &[f64], f_coords: &Array2<f64>) -> Array2<f64> {
+fn apply_warp(coord: [f64; 2], warp: &[f64], f_coords: &Array2<f64>) -> Array2<f64> {
     let mut gc = Array2::zeros((f_coords.nrows(), 2));
-    apply_warp_into(&mut gc, coord, p, f_coords);
+    apply_warp_into(&mut gc, coord, warp, f_coords);
     gc
 }
 
@@ -259,22 +270,22 @@ fn apply_warp(coord: [f64; 2], p: &[f64], f_coords: &Array2<f64>) -> Array2<f64>
 /// ICGN loop reuse one allocation across iterations
 /// (`geopyv_dev_fresh/layer_rg_plan.md` §11.4). Every element of `gc` is
 /// overwritten, so its prior contents are irrelevant.
-fn apply_warp_into(gc: &mut Array2<f64>, coord: [f64; 2], p: &[f64], f_coords: &Array2<f64>) {
+fn apply_warp_into(gc: &mut Array2<f64>, coord: [f64; 2], warp: &[f64], f_coords: &Array2<f64>) {
     let n = f_coords.nrows();
     let xc = coord[0];
     let yc = coord[1];
 
-    if p.len() == 2 {
+    if warp.len() == 2 {
         // Order 0: pure translation, no spatial gradient terms.
-        let (u, v) = (p[0], p[1]);
+        let (u, v) = (warp[0], warp[1]);
         for i in 0..n {
             gc[[i, 0]] = f_coords[[i, 0]] + u;
             gc[[i, 1]] = f_coords[[i, 1]] + v;
         }
-    } else if p.len() <= 7 {
+    } else if warp.len() <= 7 {
         // Order 1
-        let (u, v) = (p[0], p[1]);
-        let (ux, vx, uy, vy) = (p[2], p[3], p[4], p[5]);
+        let (u, v) = (warp[0], warp[1]);
+        let (ux, vx, uy, vy) = (warp[2], warp[3], warp[4], warp[5]);
         for i in 0..n {
             let x = f_coords[[i, 0]];
             let y = f_coords[[i, 1]];
@@ -284,9 +295,9 @@ fn apply_warp_into(gc: &mut Array2<f64>, coord: [f64; 2], p: &[f64], f_coords: &
         }
     } else {
         // Order 2
-        let (u, v) = (p[0], p[1]);
-        let (ux, vx, uy, vy) = (p[2], p[3], p[4], p[5]);
-        let (uxx, vxx, uxy, vxy, uyy, vyy) = (p[6], p[7], p[8], p[9], p[10], p[11]);
+        let (u, v) = (warp[0], warp[1]);
+        let (ux, vx, uy, vy) = (warp[2], warp[3], warp[4], warp[5]);
+        let (uxx, vxx, uxy, vxy, uyy, vyy) = (warp[6], warp[7], warp[8], warp[9], warp[10], warp[11]);
         for i in 0..n {
             let x = f_coords[[i, 0]];
             let y = f_coords[[i, 1]];
@@ -371,11 +382,11 @@ fn compute_hessian(sdi: &Array2<f64>) -> DMatrix<f64> {
 /// ICGN parameter increment: `Δp = −H⁻¹ · ∇(ZNSSD)`.
 ///
 /// Matches `_Delta_p_ICGN` in `_subset.cpp`. Kept as the reference
-/// implementation the fused [`delta_p_and_znssd_icgn`] is checked against
-/// (see `delta_p_and_znssd_icgn_matches_split`); the ICGN loop itself uses
+/// implementation the fused [`delta_warp_and_znssd_icgn`] is checked against
+/// (see `delta_warp_and_znssd_icgn_matches_split`); the ICGN loop itself uses
 /// the fused version.
 #[cfg(test)]
-fn delta_p_icgn(
+fn delta_warp_icgn(
     hessian: &DMatrix<f64>,
     f: &Array1<f64>,
     g: &Array1<f64>,
@@ -401,7 +412,7 @@ fn delta_p_icgn(
 /// Fused ICGN update + ZNSSD for one iteration — see
 /// `geopyv_dev_fresh/layer_rg_plan.md` §11.1/§11.2.
 ///
-/// Bit-identical to `-(inv_h * grad_z)` from [`delta_p_icgn`] paired with a
+/// Bit-identical to `-(inv_h * grad_z)` from [`delta_warp_icgn`] paired with a
 /// separate [`znssd`] call, but:
 ///
 /// - takes a pre-inverted `inv_h` (ICGN's Hessian is loop-invariant, so the
@@ -409,13 +420,13 @@ fn delta_p_icgn(
 /// - runs a single `i`-outer sweep, reusing `f_i − f_m` / `g_i − g_m` for
 ///   both the `grad_z` bracket and the ZNSSD term instead of two sweeps
 ///   (§11.2). `i` is the outer loop so each `grad_z[j]` still accumulates
-///   in `i`-ascending order (identical to `delta_p_icgn`'s `for j { for i }`)
+///   in `i`-ascending order (identical to `delta_warp_icgn`'s `for j { for i }`)
 ///   and `znssd_acc` accumulates in the same order as `znssd`'s `.sum()`.
 ///   The two per-pixel residual forms are kept *separate* (division for the
 ///   ZNSSD term, `delta_f/delta_g` factor for the bracket) so neither sum's
 ///   rounding changes; `delta_f / delta_g` is hoisted (was recomputed
 ///   `n·m` times).
-fn delta_p_and_znssd_icgn(
+fn delta_warp_and_znssd_icgn(
     inv_h: &DMatrix<f64>,
     f: &Array1<f64>,
     g: &Array1<f64>,
@@ -436,7 +447,7 @@ fn delta_p_and_znssd_icgn(
         // ZNSSD per-pixel term — identical grouping to `znssd()`.
         let z = a / delta_f - b / delta_g;
         znssd_acc += z * z;
-        // grad_z bracket — identical grouping to `delta_p_icgn()`.
+        // grad_z bracket — identical grouping to `delta_warp_icgn()`.
         let bracket = a - ratio * b;
         for j in 0..m {
             grad_z[j] += sdi[[i, j]] * bracket;
@@ -449,7 +460,7 @@ fn delta_p_and_znssd_icgn(
 /// FAGN parameter increment: `Δp = H⁻¹ · ∇(ZNSSD)`.
 ///
 /// Matches `_Delta_p_FAGN` in `_subset.cpp`.
-fn delta_p_fagn(
+fn delta_warp_fagn(
     hessian: &DMatrix<f64>,
     f: &Array1<f64>,
     g: &Array1<f64>,
@@ -484,16 +495,16 @@ fn delta_p_fagn(
 /// special case of that same 3×3 formula with every gradient term fixed at
 /// zero: `W_old = [[1,0,u],[0,1,v],[0,0,1]]`, `W_delta^-1` negates the
 /// translation, so `W_new` gives `u_new = u - du`, `v_new = v - dv` directly.
-fn compose_icgn(p: &[f64], delta_p: &[f64]) -> Vec<f64> {
-    if p.len() == 2 {
+fn compose_icgn(warp: &[f64], delta_warp: &[f64]) -> Vec<f64> {
+    if warp.len() == 2 {
         // Order 0: pure translation.
-        vec![p[0] - delta_p[0], p[1] - delta_p[1]]
-    } else if p.len() == 6 {
+        vec![warp[0] - delta_warp[0], warp[1] - delta_warp[1]]
+    } else if warp.len() == 6 {
         // Order 1: 3×3 homogeneous warp matrix
-        let (u, v) = (p[0], p[1]);
-        let (ux, vx, uy, vy) = (p[2], p[3], p[4], p[5]);
-        let (du, dv) = (delta_p[0], delta_p[1]);
-        let (dux, dvx, duy, dvy) = (delta_p[2], delta_p[3], delta_p[4], delta_p[5]);
+        let (u, v) = (warp[0], warp[1]);
+        let (ux, vx, uy, vy) = (warp[2], warp[3], warp[4], warp[5]);
+        let (du, dv) = (delta_warp[0], delta_warp[1]);
+        let (dux, dvx, duy, dvy) = (delta_warp[2], delta_warp[3], delta_warp[4], delta_warp[5]);
 
         // W_old = [[1+ux, uy, u], [vx, 1+vy, v], [0, 0, 1]]
         let w_old = WarpMat3::from_fn(|r, c| match (r, c) {
@@ -528,14 +539,14 @@ fn compose_icgn(p: &[f64], delta_p: &[f64]) -> Vec<f64> {
         ]
     } else {
         // Order 2: 6×6 homogeneous warp matrix
-        let (u, v) = (p[0], p[1]);
-        let (ux, vx, uy, vy) = (p[2], p[3], p[4], p[5]);
-        let (uxx, vxx, uxy, vxy, uyy, vyy) = (p[6], p[7], p[8], p[9], p[10], p[11]);
-        let (du, dv) = (delta_p[0], delta_p[1]);
-        let (dux, dvx, duy, dvy) = (delta_p[2], delta_p[3], delta_p[4], delta_p[5]);
+        let (u, v) = (warp[0], warp[1]);
+        let (ux, vx, uy, vy) = (warp[2], warp[3], warp[4], warp[5]);
+        let (uxx, vxx, uxy, vxy, uyy, vyy) = (warp[6], warp[7], warp[8], warp[9], warp[10], warp[11]);
+        let (du, dv) = (delta_warp[0], delta_warp[1]);
+        let (dux, dvx, duy, dvy) = (delta_warp[2], delta_warp[3], delta_warp[4], delta_warp[5]);
         let (duxx, dvxx, duxy, dvxy, duyy, dvyy) = (
-            delta_p[6], delta_p[7], delta_p[8],
-            delta_p[9], delta_p[10], delta_p[11],
+            delta_warp[6], delta_warp[7], delta_warp[8],
+            delta_warp[9], delta_warp[10], delta_warp[11],
         );
 
         /// Compute the 18 auxiliary terms for the 6×6 homogeneous warp matrix:
@@ -619,31 +630,31 @@ fn compose_icgn(p: &[f64], delta_p: &[f64]) -> Vec<f64> {
 /// Matches `_norm` in `_subset.cpp` for order 1/2; order 0 (translation
 /// only, no size-scaled gradient terms) is a geopyv-dev addition.
 /// `size` = `sqrt(n_px)` (representative subset dimension).
-pub fn convergence_norm(delta_p: &[f64], size: f64) -> f64 {
-    let n = delta_p.len();
+pub fn convergence_norm(delta_warp: &[f64], size: f64) -> f64 {
+    let n = delta_warp.len();
     if n == 2 {
-        (delta_p[0].powi(2) + delta_p[1].powi(2)).sqrt()
+        (delta_warp[0].powi(2) + delta_warp[1].powi(2)).sqrt()
     } else if n <= 7 {
-        (delta_p[0].powi(2)
-            + delta_p[1].powi(2)
-            + (delta_p[2] * size).powi(2)
-            + (delta_p[3] * size).powi(2)
-            + (delta_p[4] * size).powi(2)
-            + (delta_p[5] * size).powi(2))
+        (delta_warp[0].powi(2)
+            + delta_warp[1].powi(2)
+            + (delta_warp[2] * size).powi(2)
+            + (delta_warp[3] * size).powi(2)
+            + (delta_warp[4] * size).powi(2)
+            + (delta_warp[5] * size).powi(2))
         .sqrt()
     } else {
-        (delta_p[0].powi(2)
-            + delta_p[1].powi(2)
-            + (delta_p[2] * size).powi(2)
-            + (delta_p[3] * size).powi(2)
-            + (delta_p[4] * size).powi(2)
-            + (delta_p[5] * size).powi(2)
-            + (0.5 * delta_p[6] * size * size).powi(2)
-            + (0.5 * delta_p[7] * size * size).powi(2)
-            + (0.5 * delta_p[8] * size * size).powi(2)
-            + (0.5 * delta_p[9] * size * size).powi(2)
-            + (0.5 * delta_p[10] * size * size).powi(2)
-            + (0.5 * delta_p[11] * size * size).powi(2))
+        (delta_warp[0].powi(2)
+            + delta_warp[1].powi(2)
+            + (delta_warp[2] * size).powi(2)
+            + (delta_warp[3] * size).powi(2)
+            + (delta_warp[4] * size).powi(2)
+            + (delta_warp[5] * size).powi(2)
+            + (0.5 * delta_warp[6] * size * size).powi(2)
+            + (0.5 * delta_warp[7] * size * size).powi(2)
+            + (0.5 * delta_warp[8] * size * size).powi(2)
+            + (0.5 * delta_warp[9] * size * size).powi(2)
+            + (0.5 * delta_warp[10] * size * size).powi(2)
+            + (0.5 * delta_warp[11] * size * size).powi(2))
         .sqrt()
     }
 }
@@ -924,7 +935,7 @@ impl Subset {
     /// and image-dependent fields are `None`. The resulting `Subset` is marked
     /// as solved (`sol` becomes its stored solution).
     pub fn from_subset_solution(sol: &SubsetSolution, _local_mask: &LocalMask) -> Self {
-        let subset_order = if sol.result.p.is_empty() { 1 } else { sol.result.p.len() / 6 };
+        let subset_order = if sol.result.warp.is_empty() { 1 } else { sol.result.warp.len() / 6 };
         Subset {
             coord: sol.coord,
             subset_order,
@@ -998,7 +1009,9 @@ impl Subset {
         texture: Texture,
     ) -> Result<(), Error> {
         let result = self.solve_icgn_result(p_0, tolerance, max_norm, max_iterations, texture)?;
-        self.solution = Some(self.build_solution(result));
+        let mut sol = self.build_solution(result);
+        sol.initial_warp = p_0.map(<[f64]>::to_vec);
+        self.solution = Some(sol);
         Ok(())
     }
 
@@ -1017,7 +1030,9 @@ impl Subset {
         texture: Texture,
     ) -> Result<(), Error> {
         let result = self.solve_fagn_result(p_0, tolerance, max_norm, max_iterations, texture)?;
-        self.solution = Some(self.build_solution(result));
+        let mut sol = self.build_solution(result);
+        sol.initial_warp = p_0.map(<[f64]>::to_vec);
+        self.solution = Some(sol);
         Ok(())
     }
 
@@ -1042,6 +1057,7 @@ impl Subset {
             delta_f: self.delta_f,
             time: self.time,
             seams: None,
+            initial_warp: None,
         }
     }
 
@@ -1171,7 +1187,7 @@ impl Subset {
             };
 
             // Fused update + ZNSSD, one i-outer sweep (layer_rg_plan.md §11.2).
-            let (dp_vec, c_znssd) = delta_p_and_znssd_icgn(
+            let (dp_vec, c_znssd) = delta_warp_and_znssd_icgn(
                 &inv_h, tf, &g, tf_m, g_m, delta_tf, delta_g, &sdi_ref,
             );
             let dp: Vec<f64> = dp_vec.iter().copied().collect();
@@ -1210,7 +1226,7 @@ impl Subset {
         );
 
         Ok(SolveResult {
-            p, c_zncc, c_znssd, iterations: history.len(), converged, quality_ok, history,
+            warp: p, c_zncc, c_znssd, iterations: history.len(), converged, quality_ok, history,
             max_norm, tolerance,
             subset_order: self.subset_order, max_iterations, method: SolveMethod::Icgn,
             eta_omitted,
@@ -1284,7 +1300,7 @@ impl Subset {
 
             let sdi_cur = steepest_descent(g_center, &gc, &grad_g, self.subset_order);
             let hessian = compute_hessian(&sdi_cur);
-            let dp_vec = delta_p_fagn(
+            let dp_vec = delta_warp_fagn(
                 &hessian, tf, &g, tf_m, g_m, delta_tf, delta_g, &sdi_cur,
             );
 
@@ -1325,7 +1341,7 @@ impl Subset {
         );
 
         Ok(SolveResult {
-            p, c_zncc, c_znssd, iterations: history.len(), converged, quality_ok, history,
+            warp: p, c_zncc, c_znssd, iterations: history.len(), converged, quality_ok, history,
             max_norm, tolerance,
             subset_order: self.subset_order, max_iterations, method: SolveMethod::Fagn,
             eta_omitted,
@@ -1354,24 +1370,24 @@ impl Subset {
         let sol = self.solution.as_ref().ok_or_else(|| {
             Error::InvalidInput("residual_map: subset has not been solved".to_string())
         })?;
-        self.residual_textured(&sol.result.p, sol.result.texture)
+        self.residual_textured(&sol.result.warp, sol.result.texture)
     }
 
     /// The per-pixel zero-normalised residual `e_i = zn(f_i) - zn(g_i)` at
     /// the warp `p` (any order), without solving.
-    pub(crate) fn residual_with(&self, p: &[f64]) -> Result<Array1<f64>, Error> {
-        self.residual_textured(p, Texture::Deformable)
+    pub(crate) fn residual_with(&self, warp: &[f64]) -> Result<Array1<f64>, Error> {
+        self.residual_textured(warp, Texture::Deformable)
     }
 
     /// As [`Self::residual_with`], against the rigid-texture template
     /// `f + G(E(p))` for [`Texture::Rigid`].
-    fn residual_textured(&self, p: &[f64], texture: Texture) -> Result<Array1<f64>, Error> {
+    fn residual_textured(&self, warp: &[f64], texture: Texture) -> Result<Array1<f64>, Error> {
         let unavail = || Error::InvalidInput("residual_map: images unavailable".to_string());
         let f_coords = self.f_coords.as_ref().ok_or_else(unavail)?;
         let f0      = self.f.as_ref().ok_or_else(unavail)?;
         let f_m0    = self.f_m.ok_or_else(unavail)?;
         let g_img   = self.g_img.as_ref().ok_or_else(unavail)?;
-        let tpl = self.grain_setup(texture, f_coords).map(|gr| rigid_template(f0, f_m0, &gr, p, self.coord, f_coords));
+        let tpl = self.grain_setup(texture, f_coords).map(|gr| rigid_template(f0, f_m0, &gr, warp, self.coord, f_coords));
         let (f, f_m, delta_f) = match &tpl {
             Some((ft, ft_m, d)) => (ft, *ft_m, *d),
             None => (f0, f_m0, self.delta_f),
@@ -1379,7 +1395,7 @@ impl Subset {
 
         let n = f_coords.nrows();
         let gv: &Image = &g_img;
-        let gc = apply_warp(self.coord, p, f_coords);
+        let gc = apply_warp(self.coord, warp, f_coords);
         let g: Array1<f64> = (0..n)
             .map(|i| bspline_eval(gc[[i, 0]], gc[[i, 1]], gv))
             .collect();
@@ -1400,11 +1416,11 @@ fn rigid_template(
     f: &Array1<f64>,
     f_m: f64,
     grain: &TemplateModel,
-    p: &[f64],
+    warp: &[f64],
     coord: [f64; 2],
     f_coords: &Array2<f64>,
 ) -> (Array1<f64>, f64, f64) {
-    let ft = grain.template(f, f_m, p, coord, f_coords);
+    let ft = grain.template(f, f_m, warp, coord, f_coords);
     let ft_m = ft.sum() / ft.len() as f64;
     let delta_ft = ft.iter().map(|&v| (v - ft_m).powi(2)).sum::<f64>().sqrt();
     (ft, ft_m, delta_ft)
@@ -1639,9 +1655,9 @@ mod tests {
     }
 
     /// §11.2: the fused update+ZNSSD is *byte*-identical to the split
-    /// `delta_p_icgn` + `znssd` (a pre-inverted Hessian, not the raw one).
+    /// `delta_warp_icgn` + `znssd` (a pre-inverted Hessian, not the raw one).
     #[test]
-    fn delta_p_and_znssd_icgn_matches_split() {
+    fn delta_warp_and_znssd_icgn_matches_split() {
         // Deterministic pseudo-random-ish inputs, order 1 (m = 6).
         let n = 37usize;
         let m = 6usize;
@@ -1660,10 +1676,10 @@ mod tests {
         let hessian = compute_hessian(&sdi);
         let inv_h = hessian.clone().try_inverse().unwrap();
 
-        let dp_ref = delta_p_icgn(&hessian, &f, &g, f_m, g_m, delta_f, delta_g, &sdi);
+        let dp_ref = delta_warp_icgn(&hessian, &f, &g, f_m, g_m, delta_f, delta_g, &sdi);
         let z_ref = znssd(&f, &g, f_m, g_m, delta_f, delta_g);
         let (dp_fused, z_fused) =
-            delta_p_and_znssd_icgn(&inv_h, &f, &g, f_m, g_m, delta_f, delta_g, &sdi);
+            delta_warp_and_znssd_icgn(&inv_h, &f, &g, f_m, g_m, delta_f, delta_g, &sdi);
 
         assert_eq!(z_ref.to_bits(), z_fused.to_bits(), "ZNSSD not byte-identical");
         for k in 0..m {
@@ -1712,7 +1728,7 @@ mod tests {
         }
     }
 
-    /// compose_icgn order-0: `p_new = p - delta_p` (the order-1 formula's
+    /// compose_icgn order-0: `p_new = p - delta_warp` (the order-1 formula's
     /// pure-translation special case, verified independently here).
     #[test]
     fn test_compose_icgn_order0() {
@@ -1909,14 +1925,14 @@ mod tests {
 
         assert!(result.converged, "ICGN order-0 did not converge");
         assert!(result.quality_ok, "subset should meet quality tolerance (c_zncc > 0.75)");
-        assert_eq!(result.p.len(), 2, "order-0 p should have 2 elements");
+        assert_eq!(result.warp.len(), 2, "order-0 p should have 2 elements");
         assert!(
-            (result.p[0] - 0.034043).abs() < 1e-2,
-            "p[0] = {} (expected close to order-1's ~0.034043)", result.p[0]
+            (result.warp[0] - 0.034043).abs() < 1e-2,
+            "p[0] = {} (expected close to order-1's ~0.034043)", result.warp[0]
         );
         assert!(
-            (result.p[1] - 0.035697).abs() < 1e-2,
-            "p[1] = {} (expected close to order-1's ~0.035697)", result.p[1]
+            (result.warp[1] - 0.035697).abs() < 1e-2,
+            "p[1] = {} (expected close to order-1's ~0.035697)", result.warp[1]
         );
         assert!(result.eta_omitted.is_some(), "order-0 should report eta_omitted");
     }
@@ -1980,12 +1996,12 @@ mod tests {
         );
         // Displacement: p[0] ≈ 0.033856, p[1] ≈ 0.035395
         assert!(
-            (result.p[0] - 0.033856).abs() < 1e-4,
-            "p[0] = {} (expected ~0.033856)", result.p[0]
+            (result.warp[0] - 0.033856).abs() < 1e-4,
+            "p[0] = {} (expected ~0.033856)", result.warp[0]
         );
         assert!(
-            (result.p[1] - 0.035395).abs() < 1e-4,
-            "p[1] = {} (expected ~0.035395)", result.p[1]
+            (result.warp[1] - 0.035395).abs() < 1e-4,
+            "p[1] = {} (expected ~0.035395)", result.warp[1]
         );
     }
 
@@ -2027,12 +2043,12 @@ mod tests {
             "ZNCC = {} (expected ~0.9999869)", result.c_zncc
         );
         assert!(
-            (result.p[0] - 0.033917).abs() < 1e-4,
-            "p[0] = {} (expected ~0.033917)", result.p[0]
+            (result.warp[0] - 0.033917).abs() < 1e-4,
+            "p[0] = {} (expected ~0.033917)", result.warp[0]
         );
         assert!(
-            (result.p[1] - 0.035200).abs() < 1e-4,
-            "p[1] = {} (expected ~0.035200)", result.p[1]
+            (result.warp[1] - 0.035200).abs() < 1e-4,
+            "p[1] = {} (expected ~0.035200)", result.warp[1]
         );
     }
 

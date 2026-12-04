@@ -2,7 +2,7 @@
 //!
 //! Translates the non-gmsh parts of `geopyv/geometry/meshing.py`.
 //!
-//! `_mask_image` and `_define_RoI` are translated as `mask_image` and
+//! `_mask_image` and `_define_RoI` are translated as `region_mask` and
 //! `define_roi` respectively.
 //!
 //! `_gmsh_initializer` is **not** translated here because it requires the gmsh
@@ -45,27 +45,27 @@ pub struct RoiData {
 ///
 /// # Arguments
 /// * `img_shape`        - `(height, width)` of the output mask.
-/// * `boundary_nodes`   - `(N, 2)` array of `[x, y]` boundary polygon vertices.
+/// * `boundary_positions`   - `(N, 2)` array of `[x, y]` boundary polygon vertices.
 /// * `boundary_hard`    - If `true`, fill only inside the boundary polygon;
 ///                        if `false`, fill the entire image.
-/// * `exclusion_nodes`  - Slice of exclusion polygon vertex arrays; each is `(K, 2)`.
+/// * `exclusion_positions`  - Slice of exclusion polygon vertex arrays; each is `(K, 2)`.
 /// * `exclusions_hard`  - Per-exclusion hard flag; soft exclusions (`false`) affect
 ///                        mesh generation only and do not clip the pixel mask.
-///                        Length must match `exclusion_nodes`.
+///                        Length must match `exclusion_positions`.
 ///
 /// Returns a `(height, width)` array with values 0 (masked) or 1 (active).
-pub fn mask_image(
+pub fn region_mask(
     img_shape: (usize, usize),
-    boundary_nodes: ArrayView2<f64>,
+    boundary_positions: ArrayView2<f64>,
     boundary_hard: bool,
-    exclusion_nodes: &[ArrayView2<f64>],
+    exclusion_positions: &[ArrayView2<f64>],
     exclusions_hard: &[bool],
 ) -> Array2<u8> {
     let (height, width) = img_shape;
     let mut mask = Array2::<u8>::zeros((height, width));
 
     // Collect boundary polygon as a Vec<[f64; 2]> of (x, y) pairs.
-    let boundary_poly: Vec<[f64; 2]> = boundary_nodes
+    let boundary_poly: Vec<[f64; 2]> = boundary_positions
         .outer_iter()
         .map(|r| [r[0], r[1]])
         .collect();
@@ -87,7 +87,7 @@ pub fn mask_image(
     }
 
     // Zero out hard exclusion regions only (soft exclusions affect meshing, not the mask).
-    for (exc, &hard) in exclusion_nodes.iter().zip(exclusions_hard.iter()) {
+    for (exc, &hard) in exclusion_positions.iter().zip(exclusions_hard.iter()) {
         if !hard {
             continue;
         }
@@ -113,11 +113,11 @@ pub fn mask_image(
 /// Translates `geopyv.geometry.meshing._define_RoI`.
 ///
 /// When `img_shape` is `Some((h, w))`, also computes the binary mask via
-/// `mask_image` and stores it in the returned `RoiData`.
+/// `region_mask` and stores it in the returned `RoiData`.
 ///
 /// # Arguments
 /// * `boundary_nodes`   - `(N, 2)` boundary polygon vertices `[x, y]`.
-/// * `boundary_hard`    - Passed through to `mask_image` if `img_shape` is supplied.
+/// * `boundary_hard`    - Passed through to `region_mask` if `img_shape` is supplied.
 /// * `exclusion_nodes`  - Exclusion polygon arrays.
 /// * `exclusions_hard`  - Per-exclusion hard flag (soft = affects meshing only, not mask).
 ///                        Length must match `exclusion_nodes`.
@@ -172,7 +172,7 @@ pub fn define_roi(
     let segments = Array2::from_shape_fn((n_seg, 2), |(i, j)| seg_rows[i][j]);
 
     let mask = img_shape.map(|shape| {
-        mask_image(shape, boundary_nodes, boundary_hard, exclusion_nodes, exclusions_hard)
+        region_mask(shape, boundary_nodes, boundary_hard, exclusion_nodes, exclusions_hard)
     });
 
     RoiData { borders, segments, curves, mask }
@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn mask_image_interior_is_one() {
         let poly = square_poly();
-        let mask = mask_image((30, 30), poly.view(), true, &[], &[]);
+        let mask = region_mask((30, 30), poly.view(), true, &[], &[]);
         // Centre of the square (row=15, col=15) should be 1.
         assert_eq!(mask[[15, 15]], 1);
     }
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn mask_image_exterior_is_zero() {
         let poly = square_poly();
-        let mask = mask_image((30, 30), poly.view(), true, &[], &[]);
+        let mask = region_mask((30, 30), poly.view(), true, &[], &[]);
         // Outside the square, e.g. (0, 0).
         assert_eq!(mask[[0, 0]], 0);
     }
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn mask_image_soft_boundary_fills_all() {
         let poly = square_poly();
-        let mask = mask_image((30, 30), poly.view(), false, &[], &[]);
+        let mask = region_mask((30, 30), poly.view(), false, &[], &[]);
         // Soft boundary: entire image is 1.
         assert!(mask.iter().all(|&v| v == 1));
     }
@@ -262,7 +262,7 @@ mod tests {
         // Boundary: 30×30 image. Exclusion: 5×5 square at (12..17, 12..17).
         let boundary = array![[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]];
         let exclusion = array![[12.0, 12.0], [17.0, 12.0], [17.0, 17.0], [12.0, 17.0]];
-        let mask = mask_image((30, 30), boundary.view(), true, &[exclusion.view()], &[true]);
+        let mask = region_mask((30, 30), boundary.view(), true, &[exclusion.view()], &[true]);
         // Well inside exclusion → 0.
         assert_eq!(mask[[14, 14]], 0);
         // Well outside exclusion → 1.
@@ -273,7 +273,7 @@ mod tests {
     fn mask_image_soft_exclusion_does_not_clip() {
         let boundary = array![[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]];
         let exclusion = array![[12.0, 12.0], [17.0, 12.0], [17.0, 17.0], [12.0, 17.0]];
-        let mask = mask_image((30, 30), boundary.view(), true, &[exclusion.view()], &[false]);
+        let mask = region_mask((30, 30), boundary.view(), true, &[exclusion.view()], &[false]);
         // Soft exclusion: pixel inside exclusion region stays 1.
         assert_eq!(mask[[14, 14]], 1);
     }

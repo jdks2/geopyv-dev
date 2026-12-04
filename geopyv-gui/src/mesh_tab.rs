@@ -86,16 +86,17 @@ pub enum MeshPlotType {
 }
 
 impl MeshPlotType {
+    /// Colour-bar label (`plots.py`'s labels, without the TeX).
     pub fn label(self) -> &'static str {
         match self {
-            MeshPlotType::Ux => "u_x",
-            MeshPlotType::Uy => "u_y",
+            MeshPlotType::Ux => "u",
+            MeshPlotType::Uy => "v",
             MeshPlotType::UMag => "|u|",
-            MeshPlotType::CZncc => "C_ZNCC",
-            MeshPlotType::Iterations => "Iterations",
-            MeshPlotType::Norms => "Norms",
+            MeshPlotType::CZncc => "C_ZNCC (-)",
+            MeshPlotType::Iterations => "Iterations (-)",
+            MeshPlotType::Norms => "Update norm, ‖Δp‖ (-)",
             MeshPlotType::Noise => "Mismatch noise (px)",
-            MeshPlotType::StillMismatch => "Frame 0\u{2013}1 mismatch (px)",
+            MeshPlotType::StillMismatch => "Still pair mismatch (px)",
             MeshPlotType::Correction => "Change from plain solve (px)",
         }
     }
@@ -215,7 +216,7 @@ pub struct MeshViewState {
     /// Contour opacity, 0-1.
     pub opacity: f32,
     /// Displacements in a calibration's board units instead of px.
-    pub calibration: Option<(PathBuf, geopyv_dev::calibration::CalibrationParams)>,
+    pub calibration: Option<(PathBuf, geopyv_dev::calibration::CameraModel)>,
     // Cached per-node scalar values (invalidated when plot_type or rate changes).
     pub nodal_cache: Option<(MeshPlotType, Vec<f64>)>,
 }
@@ -276,6 +277,8 @@ impl MeshSolveState {
 
 pub struct MeshSpawnParams {
     pub name: String,
+    /// The project's image loading settings (Images tab).
+    pub image: geopyv_dev::image::ImageConfig,
     pub ref_path: PathBuf,
     pub target_path: PathBuf,
     pub template_shape: MaskShape,
@@ -538,7 +541,7 @@ impl MeshTabState {
                 if self.view.show_seams && self.view.frame == ViewFrame::Reference {
                     render_seam_overlay(&painter, sol, &coord);
                 }
-                render_colorbar(&painter, viewer_rect, vmin, vmax, colormap, &plot_label(plot_type, self.view.rate, self.view.calibration.is_some()));
+                render_colorbar(&painter, viewer_rect, vmin, vmax, colormap, &plot_label(plot_type, self.view.rate, self.view.calibration.as_ref().map(|c| &c.1)));
             }
         }
 
@@ -632,7 +635,7 @@ impl MeshTabState {
 
         // ── Input ──────────────────────────────────────────────────────────
         section_header(ui, "Input");
-        meta_row(ui, "Nodes", &sol.nodes.nrows().to_string());
+        meta_row(ui, "Subsets", &sol.nodes.nrows().to_string());
         meta_row(ui, "Elements", &sol.elements.nrows().to_string());
         meta_row(ui, "Mesh order", &sol.mesh_order.to_string());
         meta_row(ui, "Subset order", &sol.subset_order.to_string());
@@ -657,10 +660,11 @@ impl MeshTabState {
             let min_zncc: f64 = sol.c_zncc.iter().cloned().fold(f64::INFINITY, f64::min);
             meta_row(ui, "Mean C_ZNCC", &format!("{mean:.4}"));
             meta_row(ui, "Min C_ZNCC", &format!("{min_zncc:.4}"));
-            let n_below = sol.c_zncc.iter().filter(|&&v| v < 0.75).count();
-            meta_row(ui, "Below 0.75", &n_below.to_string());
+            let min_c_zncc = sol.solve_config.as_ref().map_or(0.75, |c| c.tolerance);
+            let n_below = sol.c_zncc.iter().filter(|&&v| v < min_c_zncc).count();
+            meta_row(ui, &format!("Below min C_ZNCC ({min_c_zncc})"), &n_below.to_string());
         }
-        meta_row(ui, "Seed node", &sol.seed_node.to_string());
+        meta_row(ui, "Seed subset index", &sol.seed_node.to_string());
         seam_summary(ui, sol);
 
         ui.add_space(6.0);
@@ -700,13 +704,13 @@ impl MeshTabState {
         match self.view.active_pane {
             MeshViewPane::Displacements => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::Ux, "u_x");
-                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::Uy, "u_y");
-                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::UMag, "|u|");
+                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::Ux, "u");
+                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::Uy, "v");
+                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::UMag, "displacement_magnitude");
                 });
                 let dt = sol.dt();
                 let r = ui
-                    .add_enabled(dt.is_some(), egui::Checkbox::new(&mut self.view.rate, "Rate (velocity, px/s)"))
+                    .add_enabled(dt.is_some(), egui::Checkbox::new(&mut self.view.rate, "Rate (per second)"))
                     .on_disabled_hover_text("No image times: set Δt or use timestamped file names, then re-solve");
                 if r.changed() {
                     self.view.nodal_cache = None;
@@ -720,13 +724,13 @@ impl MeshTabState {
             }
             MeshViewPane::Quality => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::CZncc, "C_ZNCC");
-                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::Iterations, "Iterations");
-                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::Norms, "Norms");
+                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::CZncc, "c_zncc");
+                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::Iterations, "iterations");
+                    ui.radio_value(&mut self.view.plot_type, MeshPlotType::Norms, "update_norms");
                 });
                 if let Some(sol) = self.view.solution.as_ref() {
                     if sol.seams.is_some() {
-                        ui.label(egui::RichText::new("Adaptive masking:").size(14.0).color(ui.visuals().weak_text_color()));
+                        ui.label(egui::RichText::new("Subset adaptivity:").size(14.0).color(ui.visuals().weak_text_color())).on_hover_text(crate::help::tip("Subset adaptivity:"));
                         let mut plot = self.view.plot_type;
                         seam_plot_radios(ui, &mut plot, sol);
                         self.view.plot_type = plot;
@@ -747,7 +751,7 @@ impl MeshTabState {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("Colormap:").size(16.0).color(ui.visuals().weak_text_color()),
-            );
+            ).on_hover_text(crate::help::tip("Colormap:"));
             let current_label = self.view.colormap.label();
             egui::ComboBox::from_id_salt("mesh_colormap")
                 .selected_text(current_label)
@@ -765,7 +769,7 @@ impl MeshTabState {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("Range:").size(16.0).color(ui.visuals().weak_text_color()),
-            );
+            ).on_hover_text(crate::help::tip("Range:"));
             ui.radio_value(&mut self.view.range_mode, RangeMode::Auto, "Auto");
             ui.radio_value(&mut self.view.range_mode, RangeMode::Manual, "Manual");
         });
@@ -778,7 +782,7 @@ impl MeshTabState {
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new("Min:").size(16.0).color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Min:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.view.range_min_text).desired_width(80.0),
                     );
@@ -791,7 +795,7 @@ impl MeshTabState {
 
                     ui.label(
                         egui::RichText::new("Max:").size(16.0).color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Max:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.view.range_max_text).desired_width(80.0),
                     );
@@ -866,15 +870,15 @@ impl MeshTabState {
                     egui::RichText::new("Name:")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Name:"));
                 ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(150.0));
                 ui.end_row();
 
                 ui.label(
-                    egui::RichText::new("Ref image:")
+                    egui::RichText::new("Reference image:")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Reference image:"));
                 let ref_label = form
                     .ref_idx
                     .and_then(|i| images.get(i))
@@ -899,7 +903,7 @@ impl MeshTabState {
                     egui::RichText::new("Target image:")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Target image:"));
                 let tar_label = form
                     .target_idx
                     .and_then(|i| images.get(i))
@@ -926,7 +930,7 @@ impl MeshTabState {
         ui.add_space(6.0);
 
         // Template section.
-        section_header(ui, "Template");
+        section_header(ui, "Local mask");
         ui.add_space(4.0);
 
         egui::Grid::new("mesh_template_grid")
@@ -938,7 +942,7 @@ impl MeshTabState {
                     egui::RichText::new("Shape:")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Shape:"));
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut form.template_shape, MaskShape::Circle, "Circle");
                     ui.radio_value(&mut form.template_shape, MaskShape::Square, "Square");
@@ -947,10 +951,10 @@ impl MeshTabState {
                 ui.end_row();
 
                 ui.label(
-                    egui::RichText::new("Size (px):")
+                    egui::RichText::new("Size (radius or half side, px):")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Size (radius or half side, px):"));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut form.template_size_text).desired_width(80.0),
                 );
@@ -1021,7 +1025,7 @@ impl MeshTabState {
                         egui::RichText::new("Mesh order:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Mesh order:"));
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut g.mesh_order, MeshOrder::First, "1");
                         ui.radio_value(&mut g.mesh_order, MeshOrder::Second, "2");
@@ -1029,10 +1033,10 @@ impl MeshTabState {
                     ui.end_row();
 
                     ui.label(
-                        egui::RichText::new("Size lower:")
+                        egui::RichText::new("Element size, min:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Element size, min:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut g.size_lower_text).desired_width(80.0),
                     );
@@ -1048,10 +1052,10 @@ impl MeshTabState {
                     ui.end_row();
 
                     ui.label(
-                        egui::RichText::new("Size upper:")
+                        egui::RichText::new("Element size, max:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Element size, max:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut g.size_upper_text).desired_width(80.0),
                     );
@@ -1067,10 +1071,10 @@ impl MeshTabState {
                     ui.end_row();
 
                     ui.label(
-                        egui::RichText::new("Target nodes:")
+                        egui::RichText::new("Target subsets:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Target subsets:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut g.target_nodes_text).desired_width(80.0),
                     );
@@ -1112,10 +1116,10 @@ impl MeshTabState {
                 .min_col_width(72.0)
                 .show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new("Method:")
+                        egui::RichText::new("Solver:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Solver:"));
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut s.method, SolveMethod::Icgn, "ICGN");
                         ui.radio_value(&mut s.method, SolveMethod::Fagn, "FAGN");
@@ -1123,10 +1127,10 @@ impl MeshTabState {
                     ui.end_row();
 
                     ui.label(
-                        egui::RichText::new("Order:")
+                        egui::RichText::new("Subset order:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Subset order:"));
                     ui.add_enabled_ui(s.masking == Masking::Uniform, |ui| {
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut s.order, SubsetOrder::First, "1");
@@ -1134,17 +1138,17 @@ impl MeshTabState {
                         });
                     })
                     .response
-                    .on_disabled_hover_text("Adaptive masking solves at order 1 and applies order 2 node by node");
+                    .on_disabled_hover_text("Subset adaptivity solves at order 1 and applies order 2 node by node");
                     ui.end_row();
 
-                    crate::subset_tab::masking_row(ui, s);
-                    crate::subset_tab::texture_row(ui, s);
+                    crate::subset_tab::subset_adaptivity_row(ui, s);
+                    crate::subset_tab::rigid_grains_row(ui, s);
 
                     ui.label(
-                        egui::RichText::new("Max norm:")
+                        egui::RichText::new("Max update norm:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Max update norm:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut s.max_norm_text).desired_width(80.0),
                     );
@@ -1154,16 +1158,16 @@ impl MeshTabState {
                                 s.max_norm = v;
                                 s.parse_error = None;
                             }
-                            _ => s.parse_error = Some("max_norm must be a positive number".into()),
+                            _ => s.parse_error = Some("Max update norm must be a positive number".into()),
                         }
                     }
                     ui.end_row();
 
                     ui.label(
-                        egui::RichText::new("Max iters:")
+                        egui::RichText::new("Max iterations:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Max iterations:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut s.max_iterations_text).desired_width(80.0),
                     );
@@ -1173,16 +1177,16 @@ impl MeshTabState {
                                 s.max_iterations = v;
                                 s.parse_error = None;
                             }
-                            _ => s.parse_error = Some("max_iterations must be a positive integer".into()),
+                            _ => s.parse_error = Some("Max iterations must be a positive integer".into()),
                         }
                     }
                     ui.end_row();
 
                     ui.label(
-                        egui::RichText::new("ZNCC tol:")
+                        egui::RichText::new("Min C_ZNCC:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Min C_ZNCC:"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut s.zncc_tol_text).desired_width(80.0),
                     );
@@ -1207,7 +1211,7 @@ impl MeshTabState {
         if form.solver.masking == Masking::Adaptive {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Noise:").size(16.0).color(ui.visuals().weak_text_color()));
+                ui.label(egui::RichText::new("Still pair:").size(16.0).color(ui.visuals().weak_text_color())).on_hover_text(crate::help::tip("Still pair:"));
                 let label = form
                     .still_idx
                     .and_then(|i| images.get(i))
@@ -1359,6 +1363,7 @@ impl MeshTabState {
                     form.draw.exclusions.iter().map(|r| r.to_nodes()).collect();
                 spawn = Some(MeshSpawnParams {
                     name: form.name.trim().to_string(),
+                    image: Default::default(),
                     ref_path: images[form.ref_idx.unwrap()].clone(),
                     target_path: images[form.target_idx.unwrap()].clone(),
                     template_shape: form.template_shape.clone(),
@@ -1481,7 +1486,7 @@ fn run_solve(
     }
 
     set_progress(&state, 0.15, "Loading reference image\u{2026}");
-    let ref_img = match Image::from_file(&params.ref_path, geopyv_dev::image::DEFAULT_BORDER) {
+    let ref_img = match Image::from_file_blur(&params.ref_path, params.image.border, params.image.blur) {
         Ok(img) => Arc::new(img),
         Err(e) => {
             set_error(&state, format!("Reference image error: {e}"));
@@ -1495,7 +1500,7 @@ fn run_solve(
     }
 
     set_progress(&state, 0.35, "Loading target image\u{2026}");
-    let target_img = match Image::from_file(&params.target_path, geopyv_dev::image::DEFAULT_BORDER) {
+    let target_img = match Image::from_file_blur(&params.target_path, params.image.border, params.image.blur) {
         Ok(img) => Arc::new(img),
         Err(e) => {
             set_error(&state, format!("Target image error: {e}"));
@@ -1519,7 +1524,9 @@ fn run_solve(
         .map(|ex| Array2::from_shape_fn((ex.len(), 2), |(i, j)| ex[i][j]))
         .collect();
     let exclusion_views: Vec<_> = exclusion_arrs.iter().map(|a| a.view()).collect();
-    let excl_hard = vec![false; exclusion_arrs.len()];
+    // drawn exclusions mask their pixels out of the subsets, as
+    // PathRegion(region_mask_subsets=True), the Python default
+    let excl_hard = vec![true; exclusion_arrs.len()];
 
     let mut mesh = match Mesh::new(
         boundary_arr.view(),
@@ -1577,7 +1584,7 @@ fn run_solve(
     // still frame) plainly on the same geometry; its residuals give the noise.
     if let Some(still_path) = &params.still_path {
         set_progress(&state, 0.6, "Solving the still pair\u{2026}");
-        let still_img = match Image::from_file(still_path, geopyv_dev::image::DEFAULT_BORDER) {
+        let still_img = match Image::from_file_blur(still_path, params.image.border, params.image.blur) {
             Ok(img) => Arc::new(img),
             Err(e) => {
                 set_error(&state, format!("Still image error: {e}"));
@@ -1644,12 +1651,12 @@ fn run_solve(
 /// Compute per-node scalar values for the given plot type; with `rate`,
 /// displacements become velocities (÷ the pair's Δt; NaN without times).
 /// With `cal`, displacements are in its board units (see
-/// `CalibrationParams::object_displacements`).
+/// `CameraModel::object_displacements`).
 pub fn extract_nodal_values(
     sol: &MeshSolution,
     plot: MeshPlotType,
     rate: bool,
-    cal: Option<&geopyv_dev::calibration::CalibrationParams>,
+    cal: Option<&geopyv_dev::calibration::CameraModel>,
 ) -> Vec<f64> {
     match plot {
         MeshPlotType::CZncc => sol.c_zncc.to_vec(),
@@ -1678,8 +1685,8 @@ pub fn seam_values(sol: &MeshSolution, plot: MeshPlotType) -> Option<Vec<f64>> {
         MeshPlotType::Correction => Some(
             (0..sol.nodes.nrows())
                 .map(|i| {
-                    (sol.displacements[[i, 0]] - sm.plain_p[[i, 0]])
-                        .hypot(sol.displacements[[i, 1]] - sm.plain_p[[i, 1]])
+                    (sol.displacements[[i, 0]] - sm.plain_warps[[i, 0]])
+                        .hypot(sol.displacements[[i, 1]] - sm.plain_warps[[i, 1]])
                 })
                 .collect(),
         ),
@@ -1693,7 +1700,7 @@ pub fn seam_plot_radios(ui: &mut egui::Ui, plot: &mut MeshPlotType, sol: &MeshSo
     ui.horizontal_wrapped(|ui| {
         ui.radio_value(plot, MeshPlotType::Noise, "Noise");
         ui.add_enabled_ui(sm.still_mismatch.is_some(), |ui| {
-            ui.radio_value(plot, MeshPlotType::StillMismatch, "Frame 0\u{2013}1");
+            ui.radio_value(plot, MeshPlotType::StillMismatch, "Still mismatch");
         })
         .response
         .on_disabled_hover_text("Needs a still pair");
@@ -1769,11 +1776,11 @@ pub fn displacement_values(disp: &ndarray::Array2<f64>, plot: MeshPlotType, dt: 
         .collect()
 }
 
-/// Colorbar label: displacements gain their unit (`px`, or `calibrated` for
-/// board units), per second for velocities.
-pub fn plot_label(plot: MeshPlotType, rate: bool, calibrated: bool) -> String {
+/// Colorbar label: displacements gain their unit (`px`, or the
+/// calibration's units), per second for velocities.
+pub fn plot_label(plot: MeshPlotType, rate: bool, calibration: Option<&geopyv_dev::calibration::CameraModel>) -> String {
     let is_disp = matches!(plot, MeshPlotType::Ux | MeshPlotType::Uy | MeshPlotType::UMag);
-    let unit = if calibrated { "calibrated" } else { "px" };
+    let unit = calibration.map_or("px", |c| c.units.as_str());
     match (is_disp, rate) {
         (true, true) => format!("{} ({unit}/s)", plot.label()),
         (true, false) => format!("{} ({unit})", plot.label()),

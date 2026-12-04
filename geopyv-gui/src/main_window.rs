@@ -211,6 +211,8 @@ pub struct MainWindow {
     pending_refresh: bool,
     pub error_modal: Option<String>,
     delete_confirm: Option<(PathBuf, String)>,
+    /// The Images tab's border box (`None`: showing the project's value).
+    border_text: Option<String>,
 }
 
 impl MainWindow {
@@ -230,6 +232,7 @@ impl MainWindow {
             pending_refresh: false,
             error_modal: None,
             delete_confirm: None,
+            border_text: None,
         }
     }
 
@@ -326,8 +329,7 @@ impl MainWindow {
                     ) {
                         self.error_modal = Some(format!("Save error: {e}"));
                     } else {
-                        self.particle.view.solution = Some(solution);
-                        self.particle.view.loaded_path = Some(save_path);
+                        self.particle.view.set_particle(Some(save_path), solution);
                         self.mode = PaneMode::View;
                         self.pending_refresh = true;
                     }
@@ -341,12 +343,12 @@ impl MainWindow {
         // Poll calibration solve completion.
         if let Some(outcome) = self.calibration.check_solve_complete() {
             match outcome {
-                Ok((solution, name)) => {
+                Ok((calibration, name)) => {
                     let save_path = project.calibrations_dir().join(format!("{name}.pyv"));
-                    if let Err(e) = geopyv_dev::io::save(&save_path, &geopyv_dev::io::GeopyvObject::Calibration(solution.clone())) {
+                    if let Err(e) = geopyv_dev::io::save(&save_path, &geopyv_dev::io::GeopyvObject::Calibration(calibration.clone())) {
                         self.error_modal = Some(format!("Save error: {e}"));
                     } else {
-                        self.calibration.view.set_solution(Some(save_path), Some(solution));
+                        self.calibration.view.set_solution(Some(save_path), calibration.solution);
                         self.mode = PaneMode::View;
                         self.pending_refresh = true;
                     }
@@ -448,6 +450,7 @@ impl MainWindow {
         let mut right_sequence_spawn: Option<SequenceSpawnParams> = None;
         let mut right_particle_spawn: Option<ParticleSpawnParams> = None;
         let mut right_field_spawn: Option<FieldSpawnParams> = None;
+        let mut image_config = project.meta.image;
         egui::SidePanel::right("right_pane")
             .resizable(true)
             .default_width(260.0)
@@ -467,15 +470,23 @@ impl MainWindow {
                     &sequences,
                     &out_dir,
                     &PanePaths { calibrations: &calibrations, board_images: &board_images, board_dir: &board_dir, calibrations_dir: &calibrations_dir },
+                    &mut image_config,
                 );
             });
+
+        if image_config != project.meta.image {
+            if let Err(e) = project.set_image_config(image_config) {
+                self.error_modal = Some(format!("Could not save the image settings: {e}"));
+            }
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             self.show_central(ui, selected_path.as_deref(), &images, &board_images);
         });
 
         // Handle Run from subset form.
-        if let Some(params) = right_subset_spawn {
+        if let Some(mut params) = right_subset_spawn {
+            params.image = project.meta.image;
             let dest = subsets_dir.join(format!("{}.pyv", params.name));
             if dest.exists() {
                 self.subset.new_form.form_error =
@@ -486,7 +497,8 @@ impl MainWindow {
         }
 
         // Handle Run from mesh form.
-        if let Some(params) = right_mesh_spawn {
+        if let Some(mut params) = right_mesh_spawn {
+            params.image = project.meta.image;
             let dest = project.meshes_dir().join(format!("{}.pyv", params.name));
             if dest.exists() {
                 self.mesh.new_form.form_error =
@@ -498,6 +510,7 @@ impl MainWindow {
 
         // Handle Run from sequence form.
         if let Some(mut params) = right_sequence_spawn {
+            params.image = project.meta.image;
             let seq_dest = sequences_dir.join(format!("{}.pyv", params.name));
             if seq_dest.exists() {
                 self.sequence.new_form.form_error =
@@ -954,6 +967,7 @@ impl MainWindow {
         sequences: &[PathBuf],
         out_dir: &std::path::Path,
         paths: &PanePaths<'_>,
+        image_config: &mut geopyv_dev::image::ImageConfig,
     ) -> (
         Option<SubsetSpawnParams>,
         Option<MeshSpawnParams>,
@@ -1003,9 +1017,11 @@ impl MainWindow {
                 ui.add_space(8.0);
                 match (tab, mode, selected_path) {
                     (Tab::Images, _, Some(path)) => {
+                        self.show_image_settings(ui, image_config);
                         self.show_right_image_meta(ui, path, selected_index);
                     }
                     (Tab::Images, _, None) => {
+                        self.show_image_settings(ui, image_config);
                         ui.label(
                             egui::RichText::new("No image selected")
                                 .size(15.0)
@@ -1037,10 +1053,10 @@ impl MainWindow {
                         sequence_spawn = self.sequence.show_right_new(ui, images);
                     }
                     (Tab::Particles, PaneMode::View, _) => {
-                        self.particle.show_right_view(ui, selected_path);
+                        self.particle.show_right_view(ui, selected_path, out_dir);
                     }
                     (Tab::Particles, PaneMode::New, _) => {
-                        particle_spawn = self.particle.show_right_new(ui, images, sequences);
+                        particle_spawn = self.particle.show_right_new(ui, images, sequences, paths.calibrations);
                     }
                     (Tab::Fields, PaneMode::View, _) => {
                         self.field.show_right_view(ui, selected_path, out_dir);
@@ -1052,6 +1068,40 @@ impl MainWindow {
             });
 
         (subset_spawn, mesh_spawn, sequence_spawn, particle_spawn, field_spawn)
+    }
+
+    /// How every solve loads its images, as `Image(path, blur=, border=)`.
+    fn show_image_settings(&mut self, ui: &mut egui::Ui, image: &mut geopyv_dev::image::ImageConfig) {
+        ui.label(egui::RichText::new("Image loading").size(15.0).color(ui.visuals().weak_text_color()));
+        ui.label(
+            egui::RichText::new("Used by every Subset, Mesh and Sequence solve")
+                .size(13.0)
+                .color(ui.visuals().weak_text_color()),
+        );
+        ui.add_space(4.0);
+        ui.checkbox(&mut image.blur, egui::RichText::new("Blur").size(16.0)).on_hover_text(
+            "Smooth each image with a 5\u{d7}5 Gaussian (\u{3c3} = 1.1) as it is loaded, \
+             to reduce noise. Default on.",
+        );
+        let text = self.border_text.get_or_insert_with(|| image.border.to_string());
+        let mut error = None;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Border (px):").size(16.0));
+            ui.add(egui::TextEdit::singleline(text).desired_width(60.0)).on_hover_text(
+                "Padding, in pixels, added around each image before its interpolation \
+                 coefficients are computed. Default 20; at least 3.",
+            );
+        });
+        match text.trim().parse::<usize>() {
+            Ok(v) if v >= 3 => image.border = v,
+            _ => error = Some("Border must be a whole number of at least 3"),
+        }
+        if let Some(e) = error {
+            ui.label(egui::RichText::new(e).size(13.0).color(ui.visuals().error_fg_color));
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
     }
 
     fn show_right_image_meta(

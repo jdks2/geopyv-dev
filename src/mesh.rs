@@ -11,13 +11,13 @@
 //! - [`Mesh::solve`] runs the reliability-guided DIC algorithm, stores per-node
 //!   results in [`SolveState`], computes element areas / strains, and checks
 //!   compatibility.
-//! - Pure-math helpers (`element_area`, `element_strains`, etc.) are free
+//! - Pure-math helpers (`element_areas`, `element_strains`, etc.) are free
 //!   functions so they can be called by `adaptive_remesh` logic without a
 //!   `Mesh` borrow.
 
 use std::collections::{BinaryHeap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nalgebra::{DMatrix, DVector};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
@@ -25,6 +25,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    displacement::Displacements,
     geometry::{meshing, triangulation},
     image::Image,
     screen::{self, NoiseSource, ScreenInput, StillPair},
@@ -43,10 +44,30 @@ use crate::{
 /// Per-node DIC solve output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeResult {
-    pub p: Vec<f64>,
+    pub warp: Vec<f64>,
     pub c_zncc: f64,
     pub u: f64,
     pub v: f64,
+}
+
+/// The region a mesh covers, as polygons in its reference image: what its
+/// subsets' mask is built from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegionPolygons {
+    pub boundary: Array2<f64>,
+    /// Mask the pixels outside the boundary out of the subsets.
+    pub boundary_masks_subsets: bool,
+    pub exclusions: Vec<Array2<f64>>,
+    /// Per exclusion: mask its pixels out of the subsets.
+    pub exclusions_mask_subsets: Vec<bool>,
+}
+
+impl RegionPolygons {
+    /// The binary mask (1 = usable) over an image of `shape`.
+    fn mask(&self, shape: (usize, usize)) -> Option<Array2<u8>> {
+        let views: Vec<_> = self.exclusions.iter().map(|e| e.view()).collect();
+        meshing::define_roi(self.boundary.view(), self.boundary_masks_subsets, &views, &self.exclusions_mask_subsets, Some(shape)).mask
+    }
 }
 
 /// Output of [`Mesh::solve`].
@@ -64,14 +85,16 @@ pub struct MeshSolution {
     pub centroids: Array2<f64>,
     /// Signed element areas `(M,)`.
     pub areas: Array1<f64>,
-    /// Element warp vectors `(M, 12)`.
-    pub warps: Array2<f64>,
+    /// Element displacement, gradient and second gradient at each element
+    /// centroid (`M` points; second gradients are zero for order-1 meshes).
+    pub element_displacements: Displacements,
     /// Per-node displacements `(N, 2)`.
     pub displacements: Array2<f64>,
     /// Per-node ZNCC scores `(N,)`.
     pub c_zncc: Array1<f64>,
-    /// Per-node warp parameters `(N, 6 or 12)`.
-    pub p: Array2<f64>,
+    /// Per-node subset warps `(N, 6 or 12)`, as the subset solves returned
+    /// them.
+    pub warps: Array2<f64>,
     /// Index of the seed node.
     pub seed_node: usize,
     pub mesh_order: u8,
@@ -110,6 +133,15 @@ pub struct MeshSolution {
     /// stays on and that point's history. `None` outside tracked sequences.
     #[serde(default)]
     pub tracks: Option<NodeTracks>,
+    /// `(min, max)` element size the mesh was generated with.
+    #[serde(default)]
+    pub element_size: Option<(f64, f64)>,
+    /// Number of subsets the mesh generation aimed for.
+    #[serde(default)]
+    pub target_number_subsets: Option<usize>,
+    /// The region polygons the subsets were masked by (`None`: tests).
+    #[serde(default)]
+    pub region: Option<RegionPolygons>,
 }
 
 /// Per-subset history in a tracked sequence, one row per node in node order.
@@ -167,7 +199,7 @@ pub struct MeshSeams {
     /// Node positions of the plain solve (before any move).
     pub plain_nodes: Array2<f64>,
     /// Warps of the plain order-1 solve, `(N, 6)`.
-    pub plain_p: Array2<f64>,
+    pub plain_warps: Array2<f64>,
     /// Flagged by the still-pair tolerance.
     pub flagged: Vec<bool>,
     /// Sent on to the seam tests (after keep ⅓ / add ⅔).
@@ -193,7 +225,7 @@ impl MeshSeams {
         let n = records.len();
         MeshSeams {
             plain_nodes: Array2::zeros((n, 2)),
-            plain_p: Array2::zeros((n, 6)),
+            plain_warps: Array2::zeros((n, 6)),
             flagged: vec![false; n],
             sent: records.iter().map(Option::is_some).collect(),
             rounds: 0,
@@ -207,6 +239,12 @@ impl MeshSeams {
 }
 
 impl MeshSolution {
+    /// Each node's displacement, gradient and (order-2 subsets) second
+    /// gradient, split from its subset warp.
+    pub fn node_displacements(&self) -> Displacements {
+        Displacements::from_warps(self.warps.view())
+    }
+
     /// `g_time - f_time`, if the pair's times are known.
     pub fn dt(&self) -> Option<f64> {
         self.time.map(|(f, g)| g - f)
@@ -256,7 +294,7 @@ impl Default for SolveConfig {
             tolerance: 0.75,
             method: SolveMethod::Icgn,
             override_active: false,
-            preconditioning: Preconditioning::Rg,
+            preconditioning: Preconditioning::LayerRg,
             layer_rg: LayerRgConfig::default(),
             masking: Masking::Uniform,
             texture: Texture::Deformable,
@@ -381,7 +419,45 @@ pub struct Mesh {
     /// Soil properties handed to every subset (see `Subset::soil_properties`);
     /// not saved.
     pub soil_properties: Option<crate::soil::SoilConfig>,
+    /// Per-node starting warps (`(n_nodes, 6 * subset_order)`): when set, every
+    /// node is solved independently from its own row instead of being guided
+    /// by its solved neighbours (see [`Mesh::set_initial_warps`]); not saved.
+    initial_warps: Option<Array2<f64>>,
+    /// What the safety net did in the last solve (not saved).
+    stats: Mutex<SolveStats>,
     solution: Option<Arc<MeshSolution>>,
+    /// `(min, max)` element size given at construction.
+    pub element_size: (f64, f64),
+    /// Number of subsets the mesh generation aimed for.
+    pub target_number_subsets: usize,
+    /// The region polygons the subset mask is built from.
+    region: Option<RegionPolygons>,
+}
+
+/// What the safety net did in one [`Mesh::solve`]: counts per step, for
+/// judging what each step achieves. Not saved.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SolveStats {
+    /// Subsets were started from per-node warps ([`Mesh::set_initial_warps`]).
+    pub temporal: bool,
+    /// Subsets not `quality_ok` from their own starting warp...
+    pub start_failed: usize,
+    /// ...and of those, `quality_ok` after the spatial (neighbour-guided) re-solve.
+    pub start_rescued: usize,
+    /// Correlation improvements: low-C outliers re-solved from neighbours...
+    pub improve_tried: usize,
+    /// ...and kept (higher C and `quality_ok`).
+    pub improve_kept: usize,
+    /// Automatic wild vector correction: displacement outliers re-solved
+    /// from neighbours (always overwritten)...
+    pub awvc: usize,
+    /// ...ending `quality_ok`...
+    pub awvc_quality_ok: usize,
+    /// ...and how far they moved (px).
+    pub awvc_shift_max: f64,
+    pub awvc_shift_sum: f64,
+    /// Subsets still not `quality_ok` at the quality gate.
+    pub gate_failed: usize,
 }
 
 impl Mesh {
@@ -452,7 +528,17 @@ impl Mesh {
             time_source: TimeSource::None,
             still: None,
             soil_properties: None,
+            initial_warps: None,
+            stats: Mutex::new(SolveStats::default()),
             solution: None,
+            element_size: size,
+            target_number_subsets: target_nodes,
+            region: Some(RegionPolygons {
+                boundary: boundary_nodes.to_owned(),
+                boundary_masks_subsets: boundary_hard,
+                exclusions: exclusion_nodes.iter().map(|e| e.to_owned()).collect(),
+                exclusions_mask_subsets: exclusions_hard.to_vec(),
+            }),
         })
     }
 
@@ -465,10 +551,7 @@ impl Mesh {
         elements: Array2<usize>,
         boundary: Vec<usize>,
         exclusions: Vec<Vec<usize>>,
-        boundary_nodes: ArrayView2<f64>,
-        boundary_hard: bool,
-        exclusion_nodes: &[ArrayView2<f64>],
-        exclusions_hard: &[bool],
+        region: RegionPolygons,
         f_img: Arc<Image>,
         g_img: Arc<Image>,
     ) -> Self {
@@ -485,9 +568,14 @@ impl Mesh {
             time_source: TimeSource::None,
             still: None,
             soil_properties: None,
+            initial_warps: None,
+            stats: Mutex::new(SolveStats::default()),
             solution: None,
+            element_size: (1.0, 1000.0),
+            target_number_subsets: 0,
+            region: None,
         };
-        mesh.set_region_mask(boundary_nodes, boundary_hard, exclusion_nodes, exclusions_hard);
+        mesh.set_region_mask(region);
         mesh
     }
 
@@ -495,24 +583,17 @@ impl Mesh {
     /// [`Mesh::new`] computes it: pixels outside a hard boundary or inside a
     /// hard exclusion are left out of every subset template. A reused mesh
     /// ([`Mesh::from_solution`]) has none until this is called.
-    pub(crate) fn set_region_mask(
-        &mut self,
-        boundary_nodes: ArrayView2<f64>,
-        boundary_hard: bool,
-        exclusion_nodes: &[ArrayView2<f64>],
-        exclusions_hard: &[bool],
-    ) {
-        let img_shape = self.f_img.image_gs.dim();
-        self.mask = meshing::define_roi(boundary_nodes, boundary_hard, exclusion_nodes, exclusions_hard, Some(img_shape)).mask;
+    pub(crate) fn set_region_mask(&mut self, region: RegionPolygons) {
+        self.mask = region.mask(self.f_img.image_gs.dim());
+        self.region = Some(region);
     }
 
     /// Reconstruct a `Mesh` topology from a previous [`MeshSolution`].
     ///
-    /// Used by the sequence solver in `sync` mode, which then restores the
-    /// region mask from its tracked region ([`Mesh::set_region_mask`]). `mask`
-    /// is `None` here because the polygons and their hard flags are not stored
-    /// in a solution; a mesh re-solved straight from a loaded solution stays
-    /// unmasked.
+    /// Used by the sequence solver in `sync` mode, which then sets the region
+    /// as it stands in the new reference image ([`Mesh::set_region_mask`]).
+    /// Otherwise the stored region polygons give the mask, built against the
+    /// images when the mesh is solved again.
     /// The resulting mesh is marked as solved (`sol` becomes its stored solution).
     pub fn from_solution(sol: Arc<MeshSolution>, f_img: Arc<Image>, g_img: Arc<Image>) -> Self {
         Mesh {
@@ -528,6 +609,11 @@ impl Mesh {
             time_source: if sol.time.is_some() { TimeSource::Given } else { TimeSource::None },
             still: None,
             soil_properties: None,
+            initial_warps: None,
+            stats: Mutex::new(SolveStats::default()),
+            element_size: sol.element_size.unwrap_or((1.0, 1000.0)),
+            target_number_subsets: sol.target_number_subsets.unwrap_or(sol.nodes.nrows()),
+            region: sol.region.clone(),
             solution: Some(sol),
         }
     }
@@ -572,6 +658,102 @@ impl Mesh {
     /// Each node's `Subset` is only ever needed transiently for the single
     /// call that solves (or diagnoses) *that* node, so it's built here on
     /// demand and dropped by the caller instead.
+    /// Texture-centroid correction (trial, `Mesh.solve(centroid_correction=True)`): a
+    /// first-order subset on a texture that does not deform with the material (rigid
+    /// grains) reports the motion of its texture-weighted centroid rather than of its
+    /// centre. Its estimate is unbiased there, `u(c + δ) ≈ u₀ + G δ`, with δ the
+    /// centroid offset of the subset weighted by `(∂f/∂x)²` for u and `(∂f/∂y)²` for v.
+    /// Moving it back to the node with the neighbourhood-averaged gradient Ḡ (the
+    /// subset's own G scatters): `u_corr = u₀ + (G − Ḡ) δ`. Order-1 subsets only;
+    /// displacements, warp parameters and element warps are updated.
+    pub fn centroid_correct(&mut self, local_mask: &LocalMask) -> Result<(), Error> {
+        let sol = self.solution.as_ref().ok_or_else(|| Error::InvalidInput("solve the mesh first".into()))?;
+        if sol.subset_order != 1 {
+            return Err(Error::InvalidInput("centroid correction needs subset_order=1".into()));
+        }
+        let n = self.nodes.nrows();
+        let adj = connectivity_matrix(&self.elements, self.mesh_order, n);
+        let p = sol.warps.clone();
+        // per node: (δx, δy) for u (weights fx²) and for v (weights fy²)
+        let delta: Vec<[f64; 4]> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let sub = self.subset_at(i, local_mask, 1)?;
+                let (xy, g) = match (&sub.f_coords, &sub.grad_f) {
+                    (Some(xy), Some(g)) => (xy, g),
+                    _ => return Ok([0.0; 4]),
+                };
+                let c = [self.nodes[[i, 0]], self.nodes[[i, 1]]];
+                let (mut su, mut sv) = (0.0, 0.0);
+                let mut d = [0.0; 4];
+                for k in 0..xy.nrows() {
+                    let (dx, dy) = (xy[[k, 0]] - c[0], xy[[k, 1]] - c[1]);
+                    let (wu, wv) = (g[[k, 0]] * g[[k, 0]], g[[k, 1]] * g[[k, 1]]);
+                    su += wu;
+                    sv += wv;
+                    d[0] += wu * dx;
+                    d[1] += wu * dy;
+                    d[2] += wv * dx;
+                    d[3] += wv * dy;
+                }
+                if su > 0.0 { d[0] /= su; d[1] /= su; }
+                if sv > 0.0 { d[2] /= sv; d[3] /= sv; }
+                Ok(d)
+            })
+            .collect::<Result<_, Error>>()?;
+        let mut new_p = p.clone();
+        for i in 0..n {
+            let nb = adj.get(i, true);
+            if nb.is_empty() {
+                continue;
+            }
+            // p = [u, v, ux, vx, uy, vy]
+            let mean = |k: usize| nb.iter().map(|&j| p[[j, k]]).sum::<f64>() / nb.len() as f64;
+            let (ux, vx, uy, vy) = (mean(2), mean(3), mean(4), mean(5));
+            new_p[[i, 0]] = p[[i, 0]] + (p[[i, 2]] - ux) * delta[i][0] + (p[[i, 4]] - uy) * delta[i][1];
+            new_p[[i, 1]] = p[[i, 1]] + (p[[i, 3]] - vx) * delta[i][2] + (p[[i, 5]] - vy) * delta[i][3];
+        }
+        let mut displacements = sol.displacements.clone();
+        for i in 0..n {
+            displacements[[i, 0]] = new_p[[i, 0]];
+            displacements[[i, 1]] = new_p[[i, 1]];
+        }
+        let element_displacements = element_displacements(&self.nodes, &self.elements, &displacements, self.mesh_order)?;
+        let s = Arc::make_mut(self.solution.as_mut().expect("checked above"));
+        s.warps = new_p;
+        s.displacements = displacements;
+        s.element_displacements = element_displacements;
+        Ok(())
+    }
+
+    /// Start every node from its own row of `p0` (`(n_nodes, 6 * subset_order)`)
+    /// on the next [`Mesh::solve`], solved independently and in parallel.
+    /// Nodes that fail from their own start are then solved as usual,
+    /// reliability-guided from the ones that succeeded, and the corrections
+    /// run as usual. `None` restores the seed-first reliability-guided solve.
+    pub fn set_initial_warps(&mut self, p0: Option<Array2<f64>>) {
+        self.initial_warps = p0;
+    }
+
+    /// What the safety net did in the last [`Mesh::solve`] (also after a
+    /// failed solve, up to the point of failure).
+    pub fn solve_stats(&self) -> SolveStats {
+        self.stats.lock().expect("stats lock").clone()
+    }
+
+    /// Texture contrast (standard deviation of the reference intensities,
+    /// `delta_f / sqrt(n_px)`) of the plain subset at every node, in the
+    /// current reference image.
+    pub(crate) fn node_texture_sd(&self, local_mask: &LocalMask, subset_order: usize) -> Result<Vec<f64>, Error> {
+        (0..self.nodes.nrows())
+            .into_par_iter()
+            .map(|i| {
+                let s = self.subset_at(i, local_mask, subset_order)?;
+                Ok(s.delta_f / (s.n_px().max(1) as f64).sqrt())
+            })
+            .collect()
+    }
+
     fn subset_at(
         &self,
         idx: usize,
@@ -614,6 +796,11 @@ impl Mesh {
         cfg: &SolveConfig,
         progress: Option<&dyn SolveProgress>,
     ) -> Result<(), Error> {
+        if self.mask.is_none() {
+            if let Some(region) = &self.region {
+                self.mask = region.mask(self.f_img.image_gs.dim());
+            }
+        }
         let terminal;
         let progress: &dyn SolveProgress = match progress {
             Some(p) => p,
@@ -635,10 +822,10 @@ impl Mesh {
         let n_nodes = self.nodes.nrows();
         let p_len = 6 * cfg.subset_order;
 
-        // Per-node adjacency, precomputed once -- see `Adjacency` and
+        // Per-node neighbours, built once -- see `ConnectivityMatrix` and
         // `layer_rg_plan.md` §11.6 (was a per-call `connectivity_indexed`
         // HashSet build, ~5-10x per node across propagation + corrections).
-        let adj = Adjacency::build(&self.elements, self.mesh_order, n_nodes);
+        let adj = connectivity_matrix(&self.elements, self.mesh_order, n_nodes);
 
         // Normalise seed.warp to exactly p_len elements.
         let seed_warp_norm: Vec<f64> = {
@@ -660,11 +847,46 @@ impl Mesh {
         let pb = progress;
         pb.mesh_start(n_nodes);
 
+        let seed_node = nearest_node(&self.nodes, seed.coord);
+        *self.stats.lock().expect("stats lock") = SolveStats::default();
+        // --- Temporal start: every subset from its own starting warp, solved
+        // independently; those that fail are re-solved spatially below, from
+        // the ones that succeeded.
+        let mut started = false;
+        if let Some(p0) = &self.initial_warps {
+            if p0.nrows() != n_nodes {
+                return Err(Error::InvalidInput(format!(
+                    "initial warps: {} rows for {} nodes", p0.nrows(), n_nodes
+                )));
+            }
+            let results: Vec<SolveResult> = (0..n_nodes)
+                .into_par_iter()
+                .map(|i| {
+                    let mut w = p0.row(i).to_vec();
+                    w.resize(p_len, 0.0);
+                    let r = self.solve_one(&self.subset_at(i, masks, cfg.subset_order)?, &w, cfg)?;
+                    progress::node_done(pb)?;
+                    Ok(r)
+                })
+                .collect::<Result<_, Error>>()?;
+            for (i, r) in results.iter().enumerate() {
+                if r.quality_ok {
+                    store_result(i, r, &mut quality_ok, &mut c_zncc, &mut p, &mut displacements, &mut iterations, &mut norms);
+                    stored[i] = true;
+                    queue.push((c_zncc[i].to_bits(), i));
+                }
+            }
+            let n_good = stored.iter().filter(|&&s| s).count();
+            let mut st = self.stats.lock().expect("stats lock");
+            st.temporal = true;
+            st.start_failed = n_nodes - n_good;
+            started = n_good > 0;
+        }
+        let start_failed: Vec<usize> = if started { (0..n_nodes).filter(|&i| !stored[i]).collect() } else { Vec::new() };
+
+        if !started {
         // --- Seed node (uses seed.tolerance, stricter than cfg.tolerance).
-        // Forced preconditioning warp = the user's seed_warp; falls back to a
-        // zero-warp second attempt on failure, same as any other node (see
-        // `solve_node`) — unlike the old code, which had no seed fallback.
-        let seed_node = find_seed_node(&self.nodes, seed.coord);
+        // Forced preconditioning warp = the user's seed_warp.
         let seed_cfg = SolveConfig { tolerance: seed.tolerance, ..cfg.clone() };
         let seed_result = self.solve_node(
             &self.subset_at(seed_node, masks, cfg.subset_order)?,
@@ -675,6 +897,7 @@ impl Mesh {
         stored[seed_node] = true;
         propagated[seed_node] = true;
         queue.push((c_zncc[seed_node].to_bits(), seed_node));
+        }
 
         // --- Frontier propagation. `Rg`: serial cascade (unchanged).
         //     `LayerRg`: parallel independent-set rounds -- see
@@ -682,12 +905,14 @@ impl Mesh {
         match cfg.preconditioning {
             Preconditioning::Rg => {
                 // --- Seed neighbours.
-                self.solve_neighbours_from(
-                    seed_node, masks, cfg, pb,
-                    &mut stored, &mut quality_ok, &mut c_zncc, &mut queue,
-                    &mut p, &mut displacements, &mut iterations, &mut norms,
-                    &adj,
-                )?;
+                if !started {
+                    self.solve_neighbours_from(
+                        seed_node, masks, cfg, pb,
+                        &mut stored, &mut quality_ok, &mut c_zncc, &mut queue,
+                        &mut p, &mut displacements, &mut iterations, &mut norms,
+                        &adj,
+                    )?;
+                }
 
                 // --- Reliability-guided queue: highest-C_ZNCC first.
                 while let Some((_, cur_idx)) = queue.pop() {
@@ -726,12 +951,14 @@ impl Mesh {
                 };
 
                 // --- Seed neighbours (first parallel round).
-                self.expand_parallel(
-                    &[seed_node], masks, cfg, pool.as_ref(), pb,
-                    &mut stored, &mut quality_ok, &mut c_zncc, &mut queue,
-                    &mut p, &mut displacements, &mut iterations, &mut norms,
-                    &adj,
-                )?;
+                if !started {
+                    self.expand_parallel(
+                        &[seed_node], masks, cfg, pool.as_ref(), pb,
+                        &mut stored, &mut quality_ok, &mut c_zncc, &mut queue,
+                        &mut p, &mut displacements, &mut iterations, &mut norms,
+                        &adj,
+                    )?;
+                }
 
                 // --- ε-band frontier loop.
                 while let Some((top_key, top_idx)) = queue.pop() {
@@ -764,6 +991,9 @@ impl Mesh {
             }
         }
 
+        self.stats.lock().expect("stats lock").start_rescued =
+            start_failed.iter().filter(|&&i| quality_ok[i]).count();
+
         // --- Corrections (outlier re-solve).
         self.corrections(
             masks,
@@ -791,6 +1021,7 @@ impl Mesh {
         // second time.
         if !cfg.override_active {
             let n_bad = quality_ok.iter().filter(|&&ok| !ok).count();
+            self.stats.lock().expect("stats lock").gate_failed = n_bad;
             if n_bad > 0 {
                 return Err(Error::InvalidInput(format!(
                     "mesh unsolvable: {n_bad} subset(s) failed to reach quality_ok after corrections"
@@ -811,12 +1042,12 @@ impl Mesh {
         };
 
         // --- Element areas, centroids and strains.
-        let centroids = compute_centroids(&self.nodes, &self.elements);
-        let areas = element_area(&self.nodes, &self.elements);
-        let warps = element_strains(&self.nodes, &self.elements, &displacements, self.mesh_order)?;
+        let centroids = element_centroid_positions(&self.nodes, &self.elements);
+        let areas = element_areas(&self.nodes, &self.elements);
+        let element_displacements = element_displacements(&self.nodes, &self.elements, &displacements, self.mesh_order)?;
 
         // --- Compatibility check.
-        self.check_compatibility(&warps, &centroids)?;
+        self.check_compatibility(&element_displacements, &centroids)?;
 
         let f_img_path = self.f_img.filepath.clone().unwrap_or_default();
         let g_img_path = self.g_img.filepath.clone().unwrap_or_default();
@@ -832,10 +1063,10 @@ impl Mesh {
             exclusions: self.exclusions.clone(),
             centroids,
             areas,
-            warps,
+            element_displacements,
             displacements,
             c_zncc,
-            p,
+            warps: p,
             seed_node,
             mesh_order: self.mesh_order,
             // Adaptive masking mixes order-1 and order-2 nodes; `p` then holds
@@ -849,6 +1080,9 @@ impl Mesh {
             seed: Some(seed.clone()),
             template_shape,
             template_sizes,
+            element_size: Some(self.element_size),
+            target_number_subsets: Some(self.target_number_subsets),
+            region: self.region.clone(),
             time: self.time,
             seams: seams_rec,
             tracks: None,
@@ -868,7 +1102,7 @@ impl Mesh {
         &mut self,
         masks: &LocalMask,
         cfg: &SolveConfig,
-        adj: &Adjacency,
+        adj: &ConnectivityMatrix,
         seed_node: usize,
         usable: &[bool],
         p: &Array2<f64>,
@@ -895,7 +1129,7 @@ impl Mesh {
         let out = screen::screen(&ScreenInput {
             nodes: &self.nodes,
             neighbours: &adj.full,
-            p,
+            warps: p,
             usable,
             local_mask: masks,
             global_mask: self.mask.as_ref().map(|m| m.view()),
@@ -990,23 +1224,23 @@ impl Mesh {
             let Some((s, _)) = sub else { continue };
             let sol = s.solution().expect("solved");
             let r = &sol.result;
-            for (k, &v) in r.p.iter().enumerate() {
+            for (k, &v) in r.warp.iter().enumerate() {
                 p12[[i, k]] = v;
             }
-            for k in r.p.len()..12 {
+            for k in r.warp.len()..12 {
                 p12[[i, k]] = 0.0;
             }
-            displacements[[i, 0]] = r.p[0];
-            displacements[[i, 1]] = r.p[1];
+            displacements[[i, 0]] = r.warp[0];
+            displacements[[i, 1]] = r.warp[1];
             c_zncc[i] = r.c_zncc.max(0.0);
             iterations[i] = r.iterations as u32;
             norms[i] = r.history.last().map(|h| h.1).unwrap_or(0.0);
             records[i] = sol.seams.clone();
         }
-        let plain_p = Array2::from_shape_fn((n, 6), |(i, k)| p[[i, k]]);
+        let plain_warps = Array2::from_shape_fn((n, 6), |(i, k)| p[[i, k]]);
         Ok((p12, MeshSeams {
             plain_nodes,
-            plain_p,
+            plain_warps,
             flagged: out.flagged,
             sent: out.sent,
             rounds: out.rounds,
@@ -1058,13 +1292,9 @@ impl Mesh {
     /// (the seed-node call site: the preconditioning source there is the
     /// user's `seed_warp`, not a neighbourhood).
     ///
-    /// Tries the preconditioned warp, then a zero warp on failure, then
-    /// returns whichever attempt scored higher on `c_zncc`. No separate
-    /// "reliable" flag: `quality_ok` on the returned result already means
-    /// "converged and correlated" (see `subset.rs::SolveResult::quality_ok`)
-    /// — if this function reaches its last attempt, both tries already
-    /// failed that check, so whichever is kept is honestly `quality_ok ==
-    /// false` by construction.
+    /// One solve from the preconditioned warp (no cold-start retry: a zero
+    /// warp is a worse start than a neighbour's). `quality_ok` on the result
+    /// means "converged and correlated" (see `subset.rs::SolveResult::quality_ok`).
     fn solve_node(
         &self,
         subset: &Subset,
@@ -1089,20 +1319,7 @@ impl Mesh {
         };
 
         let result_a = self.solve_one(subset, &p_a, cfg)?;
-        if result_a.quality_ok {
-            return Ok(result_a);
-        }
-        if p_a.iter().all(|&v| v == 0.0) {
-            // p_a was already the zero warp — a second zero-warp attempt
-            // would be a wasted, identical solve.
-            return Ok(result_a);
-        }
-        let zeros = vec![0.0f64; p_len];
-        let result_b = self.solve_one(subset, &zeros, cfg)?;
-        if result_b.quality_ok {
-            return Ok(result_b);
-        }
-        Ok(if result_b.c_zncc > result_a.c_zncc { result_b } else { result_a })
+        Ok(result_a)
     }
 
 
@@ -1123,7 +1340,7 @@ impl Mesh {
         displacements: &mut Array2<f64>,
         iterations: &mut Array1<u32>,
         norms: &mut Array1<f64>,
-        adj: &Adjacency,
+        adj: &ConnectivityMatrix,
     ) -> Result<(), Error> {
         for &nb_idx in adj.get(cur_idx, false) {
             if stored[nb_idx] {
@@ -1181,7 +1398,7 @@ impl Mesh {
         displacements: &mut Array2<f64>,
         iterations: &mut Array1<u32>,
         norms: &mut Array1<f64>,
-        adj: &Adjacency,
+        adj: &ConnectivityMatrix,
     ) -> Result<(), Error> {
         // 1. Candidates: sorted-unique unsolved neighbours of all roots.
         let mut candidates: Vec<usize> = roots
@@ -1273,9 +1490,9 @@ impl Mesh {
         displacements: &mut Array2<f64>,
         iterations: &mut Array1<u32>,
         norms: &mut Array1<f64>,
-        adj: &Adjacency,
+        adj: &ConnectivityMatrix,
     ) -> Result<(), Error> {
-        let mut order = corr(c_zncc.view());
+        let mut order = low_correlation_outliers(c_zncc.view());
         // Ascending by C_ZNCC (worst first), matching Python's np.argsort.
         // `total_cmp`, not `partial_cmp().unwrap_or(Equal)`: this array
         // isn't pre-filtered to exclude non-finite values (unlike the
@@ -1302,7 +1519,13 @@ impl Mesh {
                 &self.subset_at(j, masks, cfg.subset_order)?,
                 j, &trusted, c_zncc, p, cfg, None,
             )?;
-            if result.c_zncc > c_zncc[j] && result.quality_ok {
+            let kept = result.c_zncc > c_zncc[j] && result.quality_ok;
+            {
+                let mut st = self.stats.lock().expect("stats lock");
+                st.improve_tried += 1;
+                st.improve_kept += kept as usize;
+            }
+            if kept {
                 store_result(j, &result, quality_ok, c_zncc, p, displacements, iterations, norms);
                 solved[j] = true;
             } else {
@@ -1334,7 +1557,7 @@ impl Mesh {
         displacements: &mut Array2<f64>,
         iterations: &mut Array1<u32>,
         norms: &mut Array1<f64>,
-        adj: &Adjacency,
+        adj: &ConnectivityMatrix,
     ) -> Result<(), Error> {
         self.correlation_improvements(
             masks, cfg, solved, quality_ok, c_zncc, p, displacements, iterations, norms,
@@ -1348,7 +1571,7 @@ impl Mesh {
 
         // Merge and sort ascending by R — mildest displacement-magnitude
         // anomalies corrected first (not worst-first: `r_ids` flags only
-        // *upper*-tail IQR outliers in `r_calc`, so ascending-R means the
+        // *upper*-tail IQR outliers in `r_stats`, so ascending-R means the
         // more-plausible flagged nodes get fixed first, giving the wilder
         // ones better-informed neighbours to precondition from later in
         // this same loop).
@@ -1356,7 +1579,7 @@ impl Mesh {
             let s: HashSet<usize> = flow_ids.iter().chain(r_ids.iter()).copied().collect();
             s.into_iter().collect()
         };
-        // A node can enter `full_id` via `flow_ids` alone: flow_calc
+        // A node can enter `full_id` via `flow_ids` alone: neighbour_alignment
         // substitutes a *finite* sentinel (-1.0) for a non-finite
         // displacement, so such a node can clear the flow fence even
         // though its own `r_vals` entry (raw displacement magnitude, no
@@ -1378,11 +1601,11 @@ impl Mesh {
                 if r_ids.contains(&j) {
                     return false;
                 }
-                let f = flow_calc_excluding(
+                let f = neighbour_alignment(
                     j,
-                    &full_id_set,
                     adj,
                     displacements.view(),
+                    &full_id_set,
                     None,
                 );
                 f > flow_lq - 2.5 * flow_iqr
@@ -1407,6 +1630,14 @@ impl Mesh {
                 &self.subset_at(j, masks, cfg.subset_order)?,
                 j, &trusted, c_zncc, p, cfg, None,
             )?;
+            let shift = (result.warp[0] - displacements[[j, 0]]).hypot(result.warp[1] - displacements[[j, 1]]);
+            {
+                let mut st = self.stats.lock().expect("stats lock");
+                st.awvc += 1;
+                st.awvc_quality_ok += result.quality_ok as usize;
+                st.awvc_shift_max = st.awvc_shift_max.max(shift);
+                st.awvc_shift_sum += shift;
+            }
             store_result(j, &result, quality_ok, c_zncc, p, displacements, iterations, norms);
             solved[j] = true;
         }
@@ -1414,12 +1645,13 @@ impl Mesh {
     }
 
     /// Compatibility check: reject mesh if any element has det(F) ≤ 0 (fold-over).
-    fn check_compatibility(&self, warps: &Array2<f64>, centroids: &Array2<f64>) -> Result<(), Error> {
-        for e in 0..warps.nrows() {
-            let j00 = 1.0 + warps[[e, 2]]; // 1 + du/dx
-            let j01 =       warps[[e, 3]]; //     dv/dx
-            let j10 =       warps[[e, 4]]; //     du/dy
-            let j11 = 1.0 + warps[[e, 5]]; // 1 + dv/dy
+    fn check_compatibility(&self, element_displacements: &Displacements, centroids: &Array2<f64>) -> Result<(), Error> {
+        let g = &element_displacements.gradients;
+        for e in 0..element_displacements.len() {
+            let j00 = 1.0 + g[[e, 0, 0]]; // 1 + du/dx
+            let j01 =       g[[e, 1, 0]]; //     dv/dx
+            let j10 =       g[[e, 0, 1]]; //     du/dy
+            let j11 = 1.0 + g[[e, 1, 1]]; // 1 + dv/dy
             let det = j00 * j11 - j01 * j10;
             if det <= 0.0 {
                 let cx = centroids[[e, 0]];
@@ -1465,7 +1697,7 @@ impl Mesh {
 
 /// Signed element areas: `0.5 * det(M)` where M has ones in col 0,
 /// x-coords in col 1, y-coords in col 2 (rows = corner nodes).
-pub fn element_area(nodes: &Array2<f64>, elements: &Array2<usize>) -> Array1<f64> {
+pub fn element_areas(nodes: &Array2<f64>, elements: &Array2<usize>) -> Array1<f64> {
     let n_elems = elements.nrows();
     let mut areas = Array1::<f64>::zeros(n_elems);
     for e in 0..n_elems {
@@ -1479,37 +1711,59 @@ pub fn element_area(nodes: &Array2<f64>, elements: &Array2<usize>) -> Array1<f64
     areas
 }
 
-/// Shape functions at the element centroid for the given mesh order.
+/// Element shape functions and their derivatives at area (barycentric)
+/// coordinates `(zeta, eta, theta)`; the element centroid is `(1/3, 1/3, 1/3)`.
 ///
-/// Returns `(N, dN, d2N)`:
-/// - Order-1: `N` (3,), `dN` (2,3), `d2N = None`
-/// - Order-2: `N` (6,), `dN` (2,6), `d2N = Some` (3,6)
-pub fn shape_function(
+/// Replicates `Particle._shape_function` (and, at the centroid,
+/// `MeshBase._shape_function`).
+///
+/// # Returns
+/// * `n`   — shape values, length 3 (order-1) or 6 (order-2)
+/// * `dn`  — `(2, 3 or 6)` first derivatives w.r.t. (zeta, eta)
+/// * `d2n` — `Some((3, 6))` second derivatives (order-2 only), else `None`
+pub fn shape_functions(
     mesh_order: u8,
-) -> (Vec<f64>, Vec<Vec<f64>>, Option<Vec<Vec<f64>>>) {
-    match mesh_order {
-        1 => {
-            let n = vec![1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0];
-            let dn = vec![
-                vec![1.0, 0.0, -1.0],
-                vec![0.0, 1.0, -1.0],
-            ];
-            (n, dn, None)
-        }
-        2 => {
-            let n = vec![-1.0 / 9.0, -1.0 / 9.0, -1.0 / 9.0, 4.0 / 9.0, 4.0 / 9.0, 4.0 / 9.0];
-            let dn = vec![
-                vec![1.0/3.0, 0.0, -1.0/3.0, 4.0/3.0, -4.0/3.0, 0.0],
-                vec![0.0, 1.0/3.0, -1.0/3.0, 4.0/3.0, 0.0, -4.0/3.0],
-            ];
-            let d2n = vec![
-                vec![4.0, 0.0, 4.0, 0.0, 0.0, -8.0],
-                vec![0.0, 0.0, 4.0, 4.0, -4.0, -4.0],
-                vec![0.0, 4.0, 4.0, 0.0, -8.0, 0.0],
-            ];
-            (n, dn, Some(d2n))
-        }
-        _ => panic!("mesh_order must be 1 or 2"),
+    zeta: f64,
+    eta: f64,
+    theta: f64,
+) -> (Array1<f64>, Array2<f64>, Option<Array2<f64>>) {
+    if mesh_order == 1 {
+        let n = Array1::from_vec(vec![zeta, eta, theta]);
+        #[rustfmt::skip]
+        let dn = Array2::from_shape_vec(
+            (2, 3),
+            vec![1.0, 0.0, -1.0, 0.0, 1.0, -1.0],
+        ).unwrap();
+        (n, dn, None)
+    } else {
+        let n = Array1::from_vec(vec![
+            zeta  * (2.0 * zeta  - 1.0),
+            eta   * (2.0 * eta   - 1.0),
+            theta * (2.0 * theta - 1.0),
+            4.0 * zeta * eta,
+            4.0 * eta  * theta,
+            4.0 * theta * zeta,
+        ]);
+        #[rustfmt::skip]
+        let dn = Array2::from_shape_vec(
+            (2, 6),
+            vec![
+                4.0*zeta - 1.0,  0.0,             1.0 - 4.0*theta,
+                4.0*eta,         -4.0*eta,         4.0*(theta - zeta),
+                0.0,             4.0*eta - 1.0,   1.0 - 4.0*theta,
+                4.0*zeta,        4.0*(theta - eta), -4.0*zeta,
+            ],
+        ).unwrap();
+        #[rustfmt::skip]
+        let d2n = Array2::from_shape_vec(
+            (3, 6),
+            vec![
+                4.0, 0.0, 4.0, 0.0,  0.0, -8.0,
+                0.0, 0.0, 4.0, 4.0, -4.0, -4.0,
+                0.0, 4.0, 4.0, 0.0, -8.0,  0.0,
+            ],
+        ).unwrap();
+        (n, dn, Some(d2n))
     }
 }
 
@@ -1542,21 +1796,22 @@ pub fn local_coordinates(nodes: &Array2<f64>, elements: &Array2<usize>) -> Vec<[
     a
 }
 
-/// Element warp vectors `(n_elems, 12)`, translating `MeshBase._element_strains`.
-///
-/// Indices 0-1: mean displacement; 2-5: 1st-order strain; 6-11: 2nd-order strain
-/// (always zero for mesh_order == 1).
+/// Displacement, gradient and second gradient at each element's centroid,
+/// from the node displacements through the element shape functions;
+/// translates `MeshBase._element_strains`. Second gradients are zero for
+/// `mesh_order == 1`. Assembled in the warp layout and split once at the end.
 ///
 /// The 2×2 Jacobian `J_x_T = dN @ x` is inverted analytically for order-1 and
 /// numerically for order-2.
-pub fn element_strains(
+pub fn element_displacements(
     nodes: &Array2<f64>,
     elements: &Array2<usize>,
     displacements: &Array2<f64>,
     mesh_order: u8,
-) -> Result<Array2<f64>, Error> {
+) -> Result<Displacements, Error> {
     let n_elems = elements.nrows();
-    let (n_sf, dn, d2n) = shape_function(mesh_order);
+    let third = 1.0 / 3.0;
+    let (n_sf, dn, d2n) = shape_functions(mesh_order, third, third, third);
     let n_sf_len = n_sf.len(); // 3 or 6
     let mut warps = Array2::<f64>::zeros((n_elems, 12));
     let a = local_coordinates(nodes, elements);
@@ -1582,9 +1837,9 @@ pub fn element_strains(
         for row in 0..2 {
             for col in 0..2 {
                 j_x[row][col] =
-                    dn[row].iter().zip(&x).map(|(&d, xi)| d * xi[col]).sum();
+                    dn.row(row).iter().zip(&x).map(|(&d, xi)| d * xi[col]).sum();
                 j_u[row][col] =
-                    dn[row].iter().zip(&u).map(|(&d, ui)| d * ui[col]).sum();
+                    dn.row(row).iter().zip(&u).map(|(&d, ui)| d * ui[col]).sum();
             }
         }
         // 2×2 analytic inverse.
@@ -1615,7 +1870,7 @@ pub fn element_strains(
             for row in 0..3 {
                 for col in 0..2 {
                     k_u[row][col] =
-                        d2n_mat[row].iter().zip(&u).map(|(&d, ui)| d * ui[col]).sum();
+                        d2n_mat.row(row).iter().zip(&u).map(|(&d, ui)| d * ui[col]).sum();
                 }
             }
             // dz = 2×2 matrix from corner node coords.
@@ -1661,11 +1916,11 @@ pub fn element_strains(
             }
         }
     }
-    Ok(warps)
+    Ok(Displacements::from_warps(warps.view()))
 }
 
 /// Compute element centroids (mean of corner node positions).
-pub fn compute_centroids(nodes: &Array2<f64>, elements: &Array2<usize>) -> Array2<f64> {
+pub fn element_centroid_positions(nodes: &Array2<f64>, elements: &Array2<usize>) -> Array2<f64> {
     let n_elem = elements.nrows();
     let mut centroids = Array2::<f64>::zeros((n_elem, 2));
     for i in 0..n_elem {
@@ -1679,7 +1934,7 @@ pub fn compute_centroids(nodes: &Array2<f64>, elements: &Array2<usize>) -> Array
 }
 
 /// Find the node index closest to `seed_coord`.
-pub fn find_seed_node(nodes: &Array2<f64>, seed_coord: [f64; 2]) -> usize {
+pub fn nearest_node(nodes: &Array2<f64>, seed_coord: [f64; 2]) -> usize {
     (0..nodes.nrows())
         .min_by(|&a, &b| {
             let da = dist2(nodes, a, seed_coord);
@@ -1696,82 +1951,9 @@ fn dist2(nodes: &Array2<f64>, idx: usize, coord: [f64; 2]) -> f64 {
     dx * dx + dy * dy
 }
 
-/// Return node indices connected to `idx`.
-///
-/// - Order-1 or `full=true`: all unique nodes sharing an element with `idx`,
-///   excluding `idx` itself.
-/// - Order-2, `full=false`: midpoint neighbours if `idx` is a corner; corner
-///   neighbours if `idx` is a midpoint (based on column position in element).
-pub fn connectivity(
-    elements: &Array2<usize>,
-    mesh_order: u8,
-    idx: usize,
-    full: bool,
-) -> Vec<usize> {
-    if mesh_order == 1 || full {
-        let mut result: HashSet<usize> = HashSet::new();
-        for e in 0..elements.nrows() {
-            let n_cols = elements.ncols();
-            let mut found = false;
-            for k in 0..n_cols {
-                if elements[[e, k]] == idx {
-                    found = true;
-                    break;
-                }
-            }
-            if found {
-                for k in 0..n_cols {
-                    let nb = elements[[e, k]];
-                    if nb != idx {
-                        result.insert(nb);
-                    }
-                }
-            }
-        }
-        let mut v: Vec<usize> = result.into_iter().collect();
-        v.sort_unstable();
-        v
-    } else {
-        // Order-2, full=false: edge-adjacent connectivity only.
-        let mut result: HashSet<usize> = HashSet::new();
-        for e in 0..elements.nrows() {
-            let ncols = elements.ncols();
-            for col in 0..ncols {
-                if elements[[e, col]] != idx {
-                    continue;
-                }
-                // Append based on which column position idx occupies.
-                let row = &elements.row(e);
-                let adds: &[usize] = match col {
-                    0 => &[row[3], row[5]],     // corner 0 → mid01, mid20
-                    1 => &[row[3], row[4]],     // corner 1 → mid01, mid12
-                    2 => &[row[4], row[5]],     // corner 2 → mid12, mid20
-                    3 => &[row[0], row[1]],     // mid01 → corner 0, corner 1
-                    4 => &[row[1], row[2]],     // mid12 → corner 1, corner 2
-                    5 => &[row[0], row[2]],     // mid20 → corner 0, corner 2
-                    _ => &[],
-                };
-                for &nb in adds {
-                    if nb != idx {
-                        result.insert(nb);
-                    }
-                }
-            }
-        }
-        let mut v: Vec<usize> = result.into_iter().collect();
-        v.sort_unstable();
-        v
-    }
-}
-
-/// `node_id -> [element row indices containing it]`, built once per
-/// `Mesh::solve()` call (O(n_elements)) so that the solve pipeline's many
-/// per-node/per-element [`connectivity_indexed`] lookups don't each rescan
-/// the whole element array ([`connectivity`]'s brute-force scan is fine for the occasional one-off
-/// lookup `python/src/py_mesh.rs` exposes, but made the whole solve
-/// pipeline O(n_nodes * n_elements) when called ~once per node throughout
-/// propagation/corrections -- this index turns each lookup into
-/// O(node degree) instead).
+/// `node_id -> [element row indices containing it]`, built in one pass over
+/// the elements (O(n_elements)), so each node's neighbours are found from
+/// its own few elements instead of a rescan of every element.
 fn build_node_element_index(elements: &Array2<usize>, n_nodes: usize) -> Vec<Vec<usize>> {
     let mut index = vec![Vec::new(); n_nodes];
     for e in 0..elements.nrows() {
@@ -1782,12 +1964,13 @@ fn build_node_element_index(elements: &Array2<usize>, n_nodes: usize) -> Vec<Vec
     index
 }
 
-/// Identical output to [`connectivity`] for the same `(elements, mesh_order,
-/// idx, full)` -- only iterates the elements `incident[idx]` already says
-/// contain `idx` (from [`build_node_element_index`]) instead of rescanning
-/// every element to rediscover that membership. See
-/// `test_connectivity_indexed_matches_connectivity` for a direct
-/// equivalence check against the original.
+/// Nodes connected to `idx`, from the elements `incident[idx]` (see
+/// [`build_node_element_index`]), ascending.
+///
+/// - Order-1 or `full=true`: all unique nodes sharing an element with `idx`,
+///   excluding `idx` itself.
+/// - Order-2, `full=false`: midpoint neighbours if `idx` is a corner; corner
+///   neighbours if `idx` is a midpoint (based on column position in element).
 fn connectivity_indexed(
     elements: &Array2<usize>,
     mesh_order: u8,
@@ -1836,21 +2019,21 @@ fn connectivity_indexed(
     v
 }
 
-/// Per-node adjacency lists, precomputed once per `solve_impl`
-/// (`geopyv_dev_fresh/layer_rg_plan.md` §11.6). [`connectivity_indexed`]
-/// builds a `HashSet` + sorts on every call and is hit ~5–10× per node
-/// across propagation and corrections; this hoists all of that to O(n) up
-/// front. `full[i]` = every node sharing an element with `i` (the relation
+/// Every node's neighbours, built once per mesh by [`connectivity_matrix`]
+/// (`geopyv_dev_fresh/layer_rg_plan.md` §11.6) and reused by every caller.
+/// Stored as one neighbour list per node, not a dense `n x n` matrix.
+/// `full[i]` = every node sharing an element with `i` (the relation
 /// `trusted` and the corrections stats use); `edge[i]` = edge-adjacent
 /// only (order-2 `full=false`; identical to `full` for order-1). Both
-/// ascending-sorted, byte-for-byte what `connectivity_indexed` returned.
-pub struct Adjacency {
+/// ascending.
+pub struct ConnectivityMatrix {
     full: Vec<Vec<usize>>,
     edge: Vec<Vec<usize>>,
 }
 
-impl Adjacency {
-    fn build(elements: &Array2<usize>, mesh_order: u8, n_nodes: usize) -> Self {
+/// Build the [`ConnectivityMatrix`] of a mesh: one pass over the elements,
+/// then each node's neighbours from its own elements.
+pub fn connectivity_matrix(elements: &Array2<usize>, mesh_order: u8, n_nodes: usize) -> ConnectivityMatrix {
         let incident = build_node_element_index(elements, n_nodes);
         let full: Vec<Vec<usize>> = (0..n_nodes)
             .map(|i| connectivity_indexed(elements, mesh_order, i, true, &incident))
@@ -1862,9 +2045,10 @@ impl Adjacency {
                 .map(|i| connectivity_indexed(elements, mesh_order, i, false, &incident))
                 .collect()
         };
-        Adjacency { full, edge }
-    }
+        ConnectivityMatrix { full, edge }
+}
 
+impl ConnectivityMatrix {
     #[inline]
     fn get(&self, idx: usize, full: bool) -> &[usize] {
         if full { &self.full[idx] } else { &self.edge[idx] }
@@ -1876,12 +2060,12 @@ impl Adjacency {
 ///
 /// `candidates` must be sorted ascending. Each node is visited in that
 /// order and assigned the lowest colour not already used by one of its
-/// already-coloured `candidates` neighbours. Deterministic: [`Adjacency`]
+/// already-coloured `candidates` neighbours. Deterministic: [`ConnectivityMatrix`]
 /// lists are sorted and the visit order is fixed, so the same input always
 /// yields the same `Vec`.
 ///
 /// Returned: `colour[i]` for `candidates[i]`, in `0..k`.
-fn greedy_graph_colour(adj: &Adjacency, candidates: &[usize]) -> Vec<usize> {
+fn greedy_graph_colour(adj: &ConnectivityMatrix, candidates: &[usize]) -> Vec<usize> {
     let mut colour = vec![usize::MAX; candidates.len()];
     let mut used: Vec<bool> = Vec::new();
     for i in 0..candidates.len() {
@@ -1904,7 +2088,7 @@ fn greedy_graph_colour(adj: &Adjacency, candidates: &[usize]) -> Vec<usize> {
 
 /// IQR-based outlier detection on C_ZNCC scores.
 /// Returns indices where `C_ZNCC < LQ - 2.5 * IQR`.
-pub fn corr(c_zncc: ArrayView1<f64>) -> Vec<usize> {
+pub fn low_correlation_outliers(c_zncc: ArrayView1<f64>) -> Vec<usize> {
     let vals: Vec<f64> = c_zncc.iter().copied().collect();
     corr_1d(&vals)
 }
@@ -1931,50 +2115,13 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
-/// Flow for node `i`: dot(unit(disp_i), unit(mean_neighbour_disp)).
+/// How well node `idx`'s displacement direction agrees with the mean
+/// displacement of its neighbours (leaving out `exclude` and non-finite
+/// ones): dot(unit(disp_idx), unit(mean_neighbour_disp)), in [-1, 1].
 /// Returns `-1` if there are no valid neighbours.
-pub fn flow_calc(
+fn neighbour_alignment(
     idx: usize,
-    elements: &Array2<usize>,
-    mesh_order: u8,
-    displacements: ArrayView2<f64>,
-    exclude: &HashSet<usize>,
-    displacement_override: Option<[f64; 2]>,
-) -> f64 {
-    let disp = displacement_override
-        .unwrap_or([displacements[[idx, 0]], displacements[[idx, 1]]]);
-    if !disp[0].is_finite() || !disp[1].is_finite() {
-        return -1.0;
-    }
-    let neighbours = connectivity(elements, mesh_order, idx, true);
-    let valid: Vec<usize> = neighbours
-        .into_iter()
-        .filter(|nb| !exclude.contains(nb))
-        .filter(|nb| displacements[[*nb, 0]].is_finite() && displacements[[*nb, 1]].is_finite())
-        .collect();
-    if valid.is_empty() {
-        return -1.0;
-    }
-    let n = valid.len() as f64;
-    let vx: f64 = valid.iter().map(|&nb| displacements[[nb, 0]]).sum::<f64>() / n;
-    let vy: f64 = valid.iter().map(|&nb| displacements[[nb, 1]]).sum::<f64>() / n;
-    let v_mag = (vx * vx + vy * vy).sqrt();
-    let d_mag = (disp[0] * disp[0] + disp[1] * disp[1]).sqrt();
-    if v_mag < f64::EPSILON || d_mag < f64::EPSILON {
-        return -1.0;
-    }
-    (disp[0] * vx + disp[1] * vy) / (d_mag * v_mag)
-}
-
-/// Same as [`flow_calc`] but takes a precomputed `incident` index
-/// ([`build_node_element_index`]) and uses [`connectivity_indexed`] instead
-/// of [`connectivity`]'s per-call element rescan. `flow_calc` itself stays
-/// untouched for its one external caller (`python/src/py_mesh.rs`'s
-/// single-node lookup); this variant is for the solve pipeline's hot loops
-/// (`flow_stats`, `flow_calc_excluding`), called ~once per node.
-fn flow_calc_indexed(
-    idx: usize,
-    adj: &Adjacency,
+    adj: &ConnectivityMatrix,
     displacements: ArrayView2<f64>,
     exclude: &HashSet<usize>,
     displacement_override: Option<[f64; 2]>,
@@ -2005,30 +2152,15 @@ fn flow_calc_indexed(
     (disp[0] * vx + disp[1] * vy) / (d_mag * v_mag)
 }
 
-fn flow_calc_excluding(
-    idx: usize,
-    exclude: &HashSet<usize>,
-    adj: &Adjacency,
-    displacements: ArrayView2<f64>,
-    displacement_override: Option<[f64; 2]>,
-) -> f64 {
-    flow_calc_indexed(idx, adj, displacements, exclude, displacement_override)
-}
-
-/// Absolute displacement magnitude.
-pub fn r_calc(displacement: [f64; 2]) -> f64 {
-    (displacement[0] * displacement[0] + displacement[1] * displacement[1]).sqrt()
-}
-
 /// Flow outlier IDs, LQ, IQR for the full mesh (no exclusions).
 fn flow_stats(
-    adj: &Adjacency,
+    adj: &ConnectivityMatrix,
     displacements: ArrayView2<f64>,
 ) -> (Vec<f64>, Vec<usize>, f64, f64) {
     let n = displacements.nrows();
     let empty = HashSet::new();
     let flow: Vec<f64> = (0..n)
-        .map(|i| flow_calc_indexed(i, adj, displacements, &empty, None))
+        .map(|i| neighbour_alignment(i, adj, displacements, &empty, None))
         .collect();
     let mut sorted: Vec<f64> = flow.iter().copied().filter(|f| f.is_finite()).collect();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -2042,14 +2174,14 @@ fn flow_stats(
 
 /// R (displacement magnitude) outlier IDs using element-local IQR.
 fn r_stats(
-    adj: &Adjacency,
+    adj: &ConnectivityMatrix,
     elements: &Array2<usize>,
     _nodes: &Array2<f64>,
     displacements: ArrayView2<f64>,
 ) -> (Vec<f64>, HashSet<usize>) {
     let n = displacements.nrows();
     let r: Vec<f64> = (0..n)
-        .map(|i| r_calc([displacements[[i, 0]], displacements[[i, 1]]]))
+        .map(|i| (displacements[[i, 0]] * displacements[[i, 0]] + displacements[[i, 1]] * displacements[[i, 1]]).sqrt())
         .collect();
     let mut r_ids: HashSet<usize> = HashSet::new();
     for e in 0..elements.nrows() {
@@ -2098,19 +2230,19 @@ fn r_stats(
 /// Project warp `p` by a Taylor expansion over displacement `(dx, dy)`
 /// from the node `p` was solved at to the target position (mirrors
 /// `Mesh._neighbours` attempt 2).
-fn project_warp(p: &[f64], dx: f64, dy: f64) -> Vec<f64> {
-    let mut p_proj = p.to_vec();
-    if p.len() >= 6 {
-        p_proj[0] = p[0] + p[2] * dx + p[4] * dy;
-        p_proj[1] = p[1] + p[3] * dx + p[5] * dy;
+fn project_warp(warp: &[f64], dx: f64, dy: f64) -> Vec<f64> {
+    let mut p_proj = warp.to_vec();
+    if warp.len() >= 6 {
+        p_proj[0] = warp[0] + warp[2] * dx + warp[4] * dy;
+        p_proj[1] = warp[1] + warp[3] * dx + warp[5] * dy;
     }
-    if p.len() >= 12 {
-        p_proj[0] += 0.5 * p[6] * dx * dx + p[8] * dx * dy + 0.5 * p[10] * dy * dy;
-        p_proj[1] += 0.5 * p[7] * dx * dx + p[9] * dx * dy + 0.5 * p[11] * dy * dy;
-        p_proj[2] = p[2] + p[6] * dx + p[8] * dy;
-        p_proj[3] = p[3] + p[7] * dx + p[9] * dy;
-        p_proj[4] = p[4] + p[8] * dx + p[10] * dy;
-        p_proj[5] = p[5] + p[9] * dx + p[11] * dy;
+    if warp.len() >= 12 {
+        p_proj[0] += 0.5 * warp[6] * dx * dx + warp[8] * dx * dy + 0.5 * warp[10] * dy * dy;
+        p_proj[1] += 0.5 * warp[7] * dx * dx + warp[9] * dx * dy + 0.5 * warp[11] * dy * dy;
+        p_proj[2] = warp[2] + warp[6] * dx + warp[8] * dy;
+        p_proj[3] = warp[3] + warp[7] * dx + warp[9] * dy;
+        p_proj[4] = warp[4] + warp[8] * dx + warp[10] * dy;
+        p_proj[5] = warp[5] + warp[9] * dx + warp[11] * dy;
     }
     p_proj
 }
@@ -2394,11 +2526,11 @@ fn store_result(
 ) {
     quality_ok[idx] = result.quality_ok;
     c_zncc[idx] = result.c_zncc.max(0.0);
-    for (k, &v) in result.p.iter().enumerate() {
+    for (k, &v) in result.warp.iter().enumerate() {
         p[[idx, k]] = v;
     }
-    displacements[[idx, 0]] = result.p[0];
-    displacements[[idx, 1]] = result.p[1];
+    displacements[[idx, 0]] = result.warp[0];
+    displacements[[idx, 1]] = result.warp[1];
     iterations[idx] = result.iterations as u32;
     norms[idx] = result.history.last().map(|h| h.1).unwrap_or(0.0);
 }
@@ -2515,21 +2647,21 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // element_area
+    // element_areas
     // -----------------------------------------------------------------------
 
     #[test]
     fn element_area_unit_triangle() {
         let nodes = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
         let elements = array![[0usize, 1, 2]];
-        let areas = element_area(&nodes, &elements);
+        let areas = element_areas(&nodes, &elements);
         assert!((areas[0] - 0.5).abs() < 1e-12);
     }
 
     #[test]
     fn element_area_two_triangles() {
         let (nodes, elements) = unit_triangle_mesh();
-        let areas = element_area(&nodes, &elements);
+        let areas = element_areas(&nodes, &elements);
         assert_eq!(areas.len(), 2);
         for a in areas.iter() {
             assert!((a.abs() - 0.5).abs() < 1e-12);
@@ -2540,29 +2672,29 @@ mod tests {
     fn element_area_scaled_triangle() {
         let nodes = array![[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]];
         let elements = array![[0usize, 1, 2]];
-        let areas = element_area(&nodes, &elements);
+        let areas = element_areas(&nodes, &elements);
         assert!((areas[0] - 2.0).abs() < 1e-12);
     }
 
     // -----------------------------------------------------------------------
-    // shape_function
+    // shape_functions
     // -----------------------------------------------------------------------
 
     #[test]
     fn shape_function_order1_n_sums_to_one() {
-        let (n, _, _) = shape_function(1);
+        let (n, _, _) = shape_functions(1, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
         assert!((n.iter().sum::<f64>() - 1.0).abs() < 1e-12);
     }
 
     #[test]
     fn shape_function_order1_d2n_none() {
-        let (_, _, d2n) = shape_function(1);
+        let (_, _, d2n) = shape_functions(1, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
         assert!(d2n.is_none());
     }
 
     #[test]
     fn shape_function_order2_n_values() {
-        let (n, _, _) = shape_function(2);
+        let (n, _, _) = shape_functions(2, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
         let expected = [-1.0/9.0, -1.0/9.0, -1.0/9.0, 4.0/9.0, 4.0/9.0, 4.0/9.0];
         for (a, b) in n.iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-12);
@@ -2571,20 +2703,20 @@ mod tests {
 
     #[test]
     fn shape_function_order2_has_d2n() {
-        let (_, _, d2n) = shape_function(2);
+        let (_, _, d2n) = shape_functions(2, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
         assert!(d2n.is_some());
-        assert_eq!(d2n.unwrap().len(), 3);
+        assert_eq!(d2n.unwrap().nrows(), 3);
     }
 
     // -----------------------------------------------------------------------
-    // element_strains
+    // element_displacements
     // -----------------------------------------------------------------------
 
     #[test]
-    fn element_strains_pure_translation_order1() {
+    fn element_displacements_pure_translation_order1() {
         let (nodes, elements) = unit_triangle_mesh();
         let disps = array![[3.5, -2.1], [3.5, -2.1], [3.5, -2.1], [3.5, -2.1]];
-        let warps = element_strains(&nodes, &elements, &disps, 1).unwrap();
+        let warps = element_displacements(&nodes, &elements, &disps, 1).unwrap().to_warps();
         // Displacement centroid = (3.5, -2.1), strains = 0.
         for e in 0..2 {
             assert!((warps[[e, 0]] - 3.5).abs() < 1e-10);
@@ -2596,31 +2728,34 @@ mod tests {
     }
 
     #[test]
-    fn element_strains_x_shear_order1() {
+    fn element_displacements_x_shear_order1() {
         let nodes = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
         let elements = array![[0usize, 1, 2]];
         let disps = array![[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]];
-        let warps = element_strains(&nodes, &elements, &disps, 1).unwrap();
+        let warps = element_displacements(&nodes, &elements, &disps, 1).unwrap();
+        let d = warps.get(0);
         // Centroid u = 1/3.
-        assert!((warps[[0, 0]] - 1.0 / 3.0).abs() < 1e-12);
-        assert!(warps[[0, 1]].abs() < 1e-12);
+        assert!((d.displacement[0] - 1.0 / 3.0).abs() < 1e-12);
+        assert!(d.displacement[1].abs() < 1e-12);
         // du/dx = 1, rest = 0.
-        assert!((warps[[0, 2]] - 1.0).abs() < 1e-10);
-        assert!(warps[[0, 3]].abs() < 1e-10);
-        assert!(warps[[0, 4]].abs() < 1e-10);
-        assert!(warps[[0, 5]].abs() < 1e-10);
+        assert!((d.gradient[0][0] - 1.0).abs() < 1e-10);
+        assert!(d.gradient[0][1].abs() < 1e-10);
+        assert!(d.gradient[1][0].abs() < 1e-10);
+        assert!(d.gradient[1][1].abs() < 1e-10);
     }
 
     #[test]
-    fn element_strains_shape_order1() {
+    fn element_displacements_shape_order1() {
         let (nodes, elements) = unit_triangle_mesh();
         let disps = Array2::<f64>::zeros((4, 2));
-        let warps = element_strains(&nodes, &elements, &disps, 1).unwrap();
-        assert_eq!(warps.shape(), &[2, 12]);
+        let d = element_displacements(&nodes, &elements, &disps, 1).unwrap();
+        assert_eq!(d.displacements.shape(), &[2, 2]);
+        assert_eq!(d.gradients.shape(), &[2, 2, 2]);
+        assert_eq!(d.second_gradients.unwrap().shape(), &[2, 2, 2, 2]);
     }
 
     #[test]
-    fn element_strains_pure_translation_order2() {
+    fn element_displacements_pure_translation_order2() {
         // 9-node mesh: 4 corners + 5 midpoints
         let nodes = array![
             [0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0],
@@ -2634,7 +2769,7 @@ mod tests {
             [1.0, 2.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0],
             [1.0, 2.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0]
         ];
-        let warps = element_strains(&nodes, &elements, &disps, 2).unwrap();
+        let warps = element_displacements(&nodes, &elements, &disps, 2).unwrap().to_warps();
         // Pure translation: centroid disp = (1,2), all strains = 0.
         for e in 0..2 {
             assert!((warps[[e, 0]] - 1.0).abs() < 1e-10);
@@ -2650,87 +2785,58 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // connectivity
+    // connectivity_matrix
     // -----------------------------------------------------------------------
 
     #[test]
     fn connectivity_order1_corner() {
         let elements = array![[0usize, 1, 2], [1, 3, 2]];
-        let result = connectivity(&elements, 1, 0, false);
-        assert_eq!(result, vec![1, 2]);
+        assert_eq!(connectivity_matrix(&elements, 1, 4).get(0, false), &[1, 2]);
     }
 
     #[test]
     fn connectivity_order1_shared_node() {
         let elements = array![[0usize, 1, 2], [1, 3, 2]];
-        let result = connectivity(&elements, 1, 1, false);
-        assert_eq!(result, vec![0, 2, 3]);
+        assert_eq!(connectivity_matrix(&elements, 1, 4).get(1, false), &[0, 2, 3]);
     }
 
     #[test]
     fn connectivity_order2_corner_gets_midpoints() {
         // elem 0 = [0,1,2,4,5,6] — corner 0 at position 0 → mids at positions 3 and 5: [4,6]
         let elements = array![[0usize, 1, 2, 4, 5, 6], [1, 3, 2, 7, 8, 5]];
-        let result = connectivity(&elements, 2, 0, false);
-        assert_eq!(result, vec![4, 6]);
+        assert_eq!(connectivity_matrix(&elements, 2, 9).get(0, false), &[4, 6]);
     }
 
     #[test]
     fn connectivity_order2_midpoint_gets_corners() {
         // elem 0 = [0,1,2,4,5,6] — midpoint 4 at position 3 → corners [:2] = [0,1]
         let elements = array![[0usize, 1, 2, 4, 5, 6], [1, 3, 2, 7, 8, 5]];
-        let result = connectivity(&elements, 2, 4, false);
-        assert_eq!(result, vec![0, 1]);
+        assert_eq!(connectivity_matrix(&elements, 2, 9).get(4, false), &[0, 1]);
     }
 
-    /// [`connectivity_indexed`] (used throughout the solve pipeline to avoid
-    /// connectivity's O(n_elements)-per-call rescan, see
-    /// `build_node_element_index`'s doc comment) must return byte-identical
-    /// results to the original [`connectivity`] for every node and both
-    /// `full` settings, in both mesh orders -- this is the correctness
-    /// guarantee the perf fix rests on.
     #[test]
-    fn test_connectivity_indexed_matches_connectivity() {
-        let elements1 = array![[0usize, 1, 2], [1, 3, 2]];
-        let incident1 = build_node_element_index(&elements1, 4);
-        for idx in 0..4 {
-            for &full in &[false, true] {
-                assert_eq!(
-                    connectivity_indexed(&elements1, 1, idx, full, &incident1),
-                    connectivity(&elements1, 1, idx, full),
-                    "order=1 idx={idx} full={full}",
-                );
-            }
-        }
-
-        let elements2 = array![[0usize, 1, 2, 4, 5, 6], [1, 3, 2, 7, 8, 5]];
-        let incident2 = build_node_element_index(&elements2, 9);
-        for idx in 0..9 {
-            for &full in &[false, true] {
-                assert_eq!(
-                    connectivity_indexed(&elements2, 2, idx, full, &incident2),
-                    connectivity(&elements2, 2, idx, full),
-                    "order=2 idx={idx} full={full}",
-                );
-            }
-        }
+    fn connectivity_full_is_every_element_neighbour() {
+        let elements = array![[0usize, 1, 2, 4, 5, 6], [1, 3, 2, 7, 8, 5]];
+        let m = connectivity_matrix(&elements, 2, 9);
+        assert_eq!(m.get(1, true), &[0, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(m.get(4, true), &[0, 1, 2, 5, 6]);
     }
 
     // -----------------------------------------------------------------------
-    // find_seed_node
+    // nearest_node
     // -----------------------------------------------------------------------
 
     #[test]
-    fn find_seed_node_exact() {
+    fn nearest_node_exact() {
         let nodes = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-        assert_eq!(find_seed_node(&nodes, [1.0, 0.0]), 1);
+        assert_eq!(nearest_node(&nodes, [1.0, 0.0]), 1);
     }
 
     #[test]
-    fn find_seed_node_nearest() {
+    fn nearest_node_nearest() {
         let nodes = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
         // (0.4, 0.4): d0=0.566, d1=0.721, d2=0.721, d3=0.849 → node 0
-        assert_eq!(find_seed_node(&nodes, [0.4, 0.4]), 0);
+        assert_eq!(nearest_node(&nodes, [0.4, 0.4]), 0);
     }
 
     // -----------------------------------------------------------------------
@@ -2752,48 +2858,36 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // flow_calc
+    // neighbour_alignment
     // -----------------------------------------------------------------------
 
     #[test]
-    fn flow_calc_aligned_returns_one() {
+    fn neighbour_alignment_aligned_returns_one() {
         let elements = array![[0usize, 1, 2], [1, 3, 2]];
         let disps = array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]];
-        let result = flow_calc(0, &elements, 1, disps.view(), &HashSet::new(), None);
+        let adj = connectivity_matrix(&elements, 1, 4);
+        let result = neighbour_alignment(0, &adj, disps.view(), &HashSet::new(), None);
         assert!((result - 1.0).abs() < 1e-10);
     }
 
     #[test]
-    fn flow_calc_anti_aligned_returns_minus_one() {
+    fn neighbour_alignment_anti_aligned_returns_minus_one() {
         let elements = array![[0usize, 1, 2], [1, 3, 2]];
         let disps = array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]];
-        let result =
-            flow_calc(0, &elements, 1, disps.view(), &HashSet::new(), Some([-1.0, 0.0]));
+        let adj = connectivity_matrix(&elements, 1, 4);
+        let result = neighbour_alignment(0, &adj, disps.view(), &HashSet::new(), Some([-1.0, 0.0]));
         assert!((result - (-1.0)).abs() < 1e-10);
     }
 
     #[test]
-    fn flow_calc_no_neighbours_returns_minus_one() {
+    fn neighbour_alignment_no_neighbours_returns_minus_one() {
         let elements = array![[0usize, 1, 2], [1, 3, 2]];
         let disps = array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]];
         // Exclude all of node 0's neighbours.
         let exclude: HashSet<usize> = [1, 2].iter().copied().collect();
-        let result = flow_calc(0, &elements, 1, disps.view(), &exclude, None);
+        let adj = connectivity_matrix(&elements, 1, 4);
+        let result = neighbour_alignment(0, &adj, disps.view(), &exclude, None);
         assert_eq!(result, -1.0);
-    }
-
-    // -----------------------------------------------------------------------
-    // r_calc
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn r_calc_unit() {
-        assert!((r_calc([1.0, 0.0]) - 1.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn r_calc_pythagorean() {
-        assert!((r_calc([3.0, 4.0]) - 5.0).abs() < 1e-12);
     }
 
     // -----------------------------------------------------------------------
@@ -2893,7 +2987,7 @@ mod tests {
             [0.05, 0.0],
             [0.05, 0.0],
         ];
-        let adj = Adjacency::build(&elements, 1, nodes.nrows());
+        let adj = connectivity_matrix(&elements, 1, nodes.nrows());
         let (r, r_ids) = r_stats(&adj, &elements, &nodes, displacements.view());
         assert!(r[1].is_nan());
         assert!(!r_ids.contains(&1));
@@ -3083,6 +3177,11 @@ mod tests {
             solution: None,
             still: None,
             soil_properties: None,
+            initial_warps: None,
+            stats: Mutex::new(SolveStats::default()),
+            element_size: (1.0, 1000.0),
+            target_number_subsets: 0,
+            region: None,
         };
 
         // Seeded well clear of the y=50 discontinuity (circle(6) subsets,
@@ -3121,8 +3220,8 @@ mod tests {
         let b = Arc::clone(m_lrg.solution().unwrap());
 
         assert_eq!(a.seed_node, b.seed_node, "seed node must match");
-        assert_eq!(a.p.nrows(), b.p.nrows());
-        for i in 0..a.p.nrows() {
+        assert_eq!(a.warps.nrows(), b.warps.nrows());
+        for i in 0..a.warps.nrows() {
             let du = (a.displacements[[i, 0]] - b.displacements[[i, 0]]).abs();
             let dv = (a.displacements[[i, 1]] - b.displacements[[i, 1]]).abs();
             let scale = a.displacements[[i, 0]].abs().max(a.displacements[[i, 1]].abs()).max(1.0);
@@ -3145,7 +3244,7 @@ mod tests {
             m.solve(&local_mask, &seed, &layer_rg_cfg(&cfg, 4, 0.02), None).unwrap();
             let sol = Arc::clone(m.solution().unwrap());
             if let Some(p) = &prev {
-                assert_eq!(p.p, sol.p, "LayerRg p not run-to-run identical");
+                assert_eq!(p.warps, sol.warps, "LayerRg p not run-to-run identical");
                 assert_eq!(p.c_zncc, sol.c_zncc, "LayerRg c_zncc not run-to-run identical");
                 assert_eq!(p.iterations, sol.iterations);
             }
@@ -3166,7 +3265,7 @@ mod tests {
         m_lrg.solve(&local_mask, &seed2, &layer_rg_cfg(&cfg2, 1, 0.0), None).unwrap();
         let b = Arc::clone(m_lrg.solution().unwrap());
 
-        for i in 0..a.p.nrows() {
+        for i in 0..a.warps.nrows() {
             assert!((a.c_zncc[i] - b.c_zncc[i]).abs() <= 1e-5, "node {i} c_zncc");
         }
     }
@@ -3176,7 +3275,7 @@ mod tests {
     #[test]
     fn greedy_graph_colour_is_proper_and_deterministic() {
         let (mesh, _seed, _cfg) = make_test_mesh_and_solve_inputs();
-        let adj = Adjacency::build(&mesh.elements, mesh.mesh_order, mesh.nodes.nrows());
+        let adj = connectivity_matrix(&mesh.elements, mesh.mesh_order, mesh.nodes.nrows());
         // Use every node as a candidate — the densest possible conflict graph.
         let candidates: Vec<usize> = (0..mesh.nodes.nrows()).collect();
         let c1 = greedy_graph_colour(&adj, &candidates);
@@ -3202,11 +3301,11 @@ mod warp_convention_tests {
     use crate::particle::warp_convention_tests::{element, quad_warp};
 
     #[test]
-    fn element_strains_order2_every_slot() {
+    fn element_displacements_order2_every_slot() {
         let nodes = element();
         let el = Array2::from_shape_vec((1, 6), vec![0usize, 1, 2, 3, 4, 5]).unwrap();
         let d = Array2::from_shape_fn((6, 2), |(k, j)| quad_warp(nodes[[k, 0]], nodes[[k, 1]])[j]);
-        let w = element_strains(&nodes, &el, &d, 2).unwrap();
+        let w = element_displacements(&nodes, &el, &d, 2).unwrap().to_warps();
         let c = [(nodes[[0, 0]] + nodes[[1, 0]] + nodes[[2, 0]]) / 3.0, (nodes[[0, 1]] + nodes[[1, 1]] + nodes[[2, 1]]) / 3.0];
         let want = quad_warp(c[0], c[1]);
         for k in 0..12 {

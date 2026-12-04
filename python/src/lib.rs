@@ -53,7 +53,24 @@ fn _geopyv_dev(m: &Bound<'_, PyModule>) -> PyResult<()> {
     py_io::register(m)?;
     py_validation::register(m)?;
     py_speckle::register(m)?;
+    // Helper functions for the package's own tests; not part of the API.
+    let internal = PyModule::new_bound(m.py(), "_internal")?;
+    py_image::register_internal(&internal)?;
+    py_geometry::register_internal(&internal)?;
+    py_mesh::register_internal(&internal)?;
+    py_particle::register_internal(&internal)?;
+    py_field::register_internal(&internal)?;
+    m.add_submodule(&internal)?;
     #[cfg(feature = "gui")]
     py_gui::register(m)?;
     Ok(())
+}
+
+// Typed description of every class and function above, for the `.pyi`
+// stubs (see `src/bin/stub_gen.rs` and `tools/generate_stubs.py`).
+// The macro `define_stub_info_gatherer!` looks for pyproject.toml beside this
+// crate's manifest; ours is one level up.
+pub fn stub_info() -> pyo3_stub_gen::Result<pyo3_stub_gen::StubInfo> {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    pyo3_stub_gen::StubInfo::from_pyproject_toml(manifest.join("../pyproject.toml"))
 }

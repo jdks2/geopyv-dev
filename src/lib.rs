@@ -1,4 +1,5 @@
 pub mod calibration;
+pub mod displacement;
 pub mod error;
 pub mod geometry;
 pub mod image;

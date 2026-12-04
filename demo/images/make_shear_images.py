@@ -25,21 +25,17 @@ PSD = np.array([
 ])
 
 speckle = gp.Speckle(
-    image_cfg={"image_dir": str(OUT), "name": "shear", "image_size": (1001, 1001), "file_format": ".png"},
-    speckle_cfg={
-        "soil": "sand",
-        "grains": "distribution", "psd": PSD, "d_p": 8.0,
-        "aspect_ratio": 0.697, "aspect_ratio_sd": 0.117,
-        "matrix_brightness": 122, "matrix_spread": 0.3,
-        "seed_brightness": 60, "seed_spread": 0.3, "asr": 0.14,
-        "blur": 0.4,
-    },
-    progression="deformation",
+    str(OUT), "shear", 5,
+    material=gp.speckle.material.Sand(
+        122, 60, 0.14,  # natural grain brightness, dyed grain brightness, share dyed
+        matrix_spread=0.3, artificial_seeding_spread=0.3,
+        grain_sizes="distribution", particle_size_distribution=PSD, d_p=8.0,
+        aspect_ratio=0.697, aspect_ratio_std=0.117,
+        lens_blur=0.4,
+    ),
     # du/dy = dv/dx = 0.01 about the image centre, reached over 5 images
-    deformation_cfg={"comp": [0.0, 0.0, 0.0, 0.01, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-    noise_cfg=(0.0, 0.0),
-    scale_cfg={"scale": "lin", "n": 5},
+    deformation=gp.speckle.deformation.Uniform(displacement_gradient=[[0.0, 0.01], [0.01, 0.0]]),
 )
 speckle.solve(seed=42)
-gp.save(str(OUT / "speckle_shear.pyv"), speckle)
+speckle.save(str(OUT / "speckle_shear.pyv"))
 print(f"wrote {sorted(p.name for p in OUT.iterdir())}")

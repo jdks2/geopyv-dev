@@ -1,12 +1,14 @@
 //! PyO3 wrapper providing a unified `Mask` Python class for local and global masks.
 
 use ndarray::{Array2, ArrayView2};
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray2};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3_stub_gen::derive::*;
+use numpy::PyArrayMethods;
 
 use geopyv_dev::{
-    geometry::meshing::mask_image,
+    geometry::meshing::region_mask,
     masks::{LocalMask, MaskShape},
 };
 
@@ -44,8 +46,8 @@ pub(crate) enum MaskInner {
 ///         pixels. Default 25.
 ///
 /// For ``mask_type="global"``:
-///     f_img : Image
-///         Reference image used to compute the binary mask.
+///     reference_image : Image
+///         Reference image used to compute the binary mask (only its size is used).
 ///     boundary : CircleRegion, PathRegion, or ndarray (N, 2)
 ///         Boundary region defining the active area.
 ///     exclusions : list[CircleRegion | PathRegion | ndarray], optional
@@ -54,7 +56,8 @@ pub(crate) enum MaskInner {
 /// Examples
 /// --------
 /// >>> local_mask  = Mask(mask_type="local",  shape="circle", size=30)
-/// >>> global_mask = Mask(mask_type="global", f_img=f_img, boundary=boundary)
+/// >>> global_mask = Mask(mask_type="global", reference_image=image, boundary=boundary)
+#[gen_stub_pyclass]
 #[pyclass(name = "Mask")]
 pub struct PyMask {
     pub(crate) inner: MaskInner,
@@ -84,16 +87,18 @@ impl PyMask {
     }
 }
 
+#[gen_stub_pymethods]
+
 #[pymethods]
 impl PyMask {
     #[new]
-    #[pyo3(signature = (mask_type, shape=None, size=25, f_img=None, boundary=None, exclusions=None))]
+    #[pyo3(signature = (mask_type, shape=None, size=25, reference_image=None, boundary=None, exclusions=None))]
     fn new(
         _py: Python<'_>,
         mask_type: &str,
         shape: Option<&str>,
         size: usize,
-        f_img: Option<&Bound<'_, PyImage>>,
+        reference_image: Option<&Bound<'_, PyImage>>,
         boundary: Option<&Bound<'_, PyAny>>,
         exclusions: Option<Vec<Bound<'_, PyAny>>>,
     ) -> PyResult<Self> {
@@ -116,23 +121,24 @@ impl PyMask {
                 Ok(PyMask { inner: MaskInner::Local(lm) })
             }
             "global" => {
-                let f_img_bound = f_img.ok_or_else(|| {
-                    PyValueError::new_err("f_img is required for mask_type='global'")
+                let image_bound = reference_image.ok_or_else(|| {
+                    PyValueError::new_err("reference_image is required for mask_type='global'")
                 })?;
                 let boundary_obj = boundary.ok_or_else(|| {
                     PyValueError::new_err("boundary is required for mask_type='global'")
                 })?;
-                let (boundary_nodes, boundary_hard) = extract_region(boundary_obj)?;
-                let excl_owned: Vec<Array2<f64>> = exclusions
+                let boundary = extract_region(boundary_obj)?;
+                let (boundary_nodes, boundary_hard) = (boundary.positions, boundary.region_mask_subsets);
+                let excl_regions = exclusions
                     .unwrap_or_default()
                     .iter()
-                    .map(|obj| extract_region(obj).map(|(nodes, _)| nodes))
+                    .map(|obj| extract_region(obj))
                     .collect::<PyResult<Vec<_>>>()?;
-                let excl_views: Vec<_> = excl_owned.iter().map(|a| a.view()).collect();
-                let excl_hard: Vec<bool> = vec![true; excl_owned.len()];
-                let f_ref = f_img_bound.borrow();
+                let excl_views: Vec<_> = excl_regions.iter().map(|r| r.positions.view()).collect();
+                let excl_hard: Vec<bool> = excl_regions.iter().map(|r| r.region_mask_subsets).collect();
+                let f_ref = image_bound.borrow();
                 let img_shape = f_ref.inner.image_gs.dim();
-                let binary = mask_image(
+                let binary = region_mask(
                     img_shape,
                     boundary_nodes.view(),
                     boundary_hard,
@@ -257,7 +263,8 @@ impl PyMask {
     ///     Centre coordinates (integer pixel).
     /// mask : np.ndarray (H, W), dtype uint8
     ///     Binary image mask: 0 = inactive, 1 = active.
-    fn mask(&mut self, centre: [f64; 2], mask: PyReadonlyArray2<u8>) -> PyResult<()> {
+    fn mask(&mut self, centre: [f64; 2], mask: Bound<'_, numpy::PyArray2<u8>>) -> PyResult<()> {
+        let mask = mask.try_readonly()?;
         match &mut self.inner {
             MaskInner::Local(lm) => {
                 lm.mask_update(centre, mask.as_array());

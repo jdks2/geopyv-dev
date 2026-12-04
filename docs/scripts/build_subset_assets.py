@@ -192,10 +192,10 @@ def build_quality_figure():
     img_path = os.path.join(quality_img_dir, "quality_speckle.jpg")
     PILImage.fromarray(canvas).save(img_path, quality=95)
 
-    f_img = gp.Image(filepath=img_path)
+    f_img = gp.Image(path=img_path)
     mask = gp.Mask(mask_type="local", shape="circle", size=45)
-    good_sub = gp.Subset(coord=GOOD_COORD, local_mask=mask, f_img=f_img, g_img=f_img, subset_order=1)
-    poor_sub = gp.Subset(coord=POOR_COORD, local_mask=mask, f_img=f_img, g_img=f_img, subset_order=1)
+    good_sub = gp.Subset(GOOD_COORD, mask, f_img, f_img, subset_order=1)
+    poor_sub = gp.Subset(POOR_COORD, mask, f_img, f_img, subset_order=1)
 
     disp_img = load_downsampled(img_path, size=500, blur=0.4)
 
@@ -228,5 +228,5 @@ def build_quality_figure():
 if __name__ == "__main__":
     build_shape_order_gif()
     _, good_sub, poor_sub = build_quality_figure()
-    print("good sssig", good_sub.sssig, "sigma", good_sub.sigma_intensity)
-    print("poor sssig", poor_sub.sssig, "sigma", poor_sub.sigma_intensity)
+    print("good sssig", good_sub._sssig, "sigma", good_sub.pixel_intensity_std)
+    print("poor sssig", poor_sub._sssig, "sigma", poor_sub.pixel_intensity_std)

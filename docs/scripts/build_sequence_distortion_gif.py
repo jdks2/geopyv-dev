@@ -1,9 +1,9 @@
 """Build the "mesh that never gets re-triangulated" distortion gif for
 docs/tutorials/04_sequence.rst.
 
-Solves the real committed images/SB/* series (6 frames) with sync=True, so the
-same node connectivity is reused for every pair rather than being regenerated —
-then replays that one triangulation at each frame's accumulated node position.
+Solves the real committed images/SB/* series (6 images); while the reference
+stays image 0 every pair reuses the same mesh, so this replays that one
+triangulation at each image's accumulated subset positions.
 Demonstrates why large accumulated strain needs periodic re-meshing: the
 elements visibly skew even though the DIC correlation itself stays healthy
 (high C_ZNCC throughout — this is a geometry problem, not a correlation one).
@@ -28,33 +28,30 @@ BOUNDARY = np.array([[300.0, 300.0], [300.0, 700.0], [700.0, 700.0], [700.0, 300
 
 
 def solve_sequence():
-    boundary = gp.PathRegion(nodes=BOUNDARY, hard=False)
+    boundary = gp.PathRegion(BOUNDARY, region_mask_subsets=False)
     local_mask = gp.Mask(mask_type="local", shape="circle", size=25)
-    seq = gp.Sequence(image_dir=SB_DIR, boundary=boundary, target_nodes=70,
-                       size=(15., 70.), mesh_order=1)
-    seq.solve(local_mask=local_mask, seed_coord=[500.0, 500.0], seed_warp=[0.0] * 6,
-              subset_order=1, tolerance=0.75, seed_tolerance=0.9, method="icgn",
-              options=gp.SequenceOptions(guide=True, sync=True, sequential=False))
+    seq = gp.Sequence(image_dir=SB_DIR, boundary=boundary, target_number_subsets=70,
+                      element_size=(15., 70.), mesh_order=1)
+    seq.solve(local_mask, [500.0, 500.0], subset_order=1, min_c_zncc=0.75,
+              seed_min_c_zncc=0.9, solver="icgn")
     return seq
 
 
 def frame_positions(seq):
-    """Accumulate each pair's displacement onto frame 0's fixed node positions.
+    """Each pair's displacement (from image 0) on image 0's subset positions.
 
-    Only walks pairs up to (but not including) the first automatic reference
-    catch-up (see the Sequence::solve flow diagram): that fallback resets
-    `sync_sol`, so the mesh actually gets re-triangulated there — a different
-    node count — which is a second, *good* example of the fix this page is
-    building up to, not something this "never re-meshed" demo should paper
-    over by re-indexing across it.
+    Only walks the pairs measured against image 0: at the first reference
+    update the sequence builds a fresh mesh over the tracked region — a
+    different number of subsets — which is the fix this page is building up
+    to, not something this "never re-meshed" demo should paper over.
     """
-    nodes0 = np.asarray(seq.nodes(0))
-    updates = seq.reference_updates
-    n_fixed_pairs = updates.index(True) if True in updates else seq.n_pairs
-    cum = [np.zeros_like(nodes0)]
+    positions0 = np.asarray(seq.mesh_at(0).positions)
+    references = seq.reference_image_indices[1:]
+    n_fixed_pairs = next((i for i, r in enumerate(references) if r != 0), seq.n_pairs)
+    cum = [np.zeros_like(positions0)]
     for i in range(n_fixed_pairs):
-        cum.append(np.asarray(seq.displacements(i)))
-    return nodes0, cum
+        cum.append(np.asarray(seq.mesh_at(i).displacements))
+    return positions0, cum
 
 
 def min_angle_deg(nodes, elements):
@@ -75,7 +72,7 @@ def min_angle_deg(nodes, elements):
 
 def build_frames(seq):
     nodes0, cum = frame_positions(seq)
-    elements = np.asarray(seq.elements(0))[:, :3]
+    elements = np.asarray(seq.mesh_at(0).elements)[:, :3]
     bx0, bx1 = BOUNDARY[:, 0].min() - 40, BOUNDARY[:, 0].max() + 40
     by0, by1 = BOUNDARY[:, 1].min() - 40, BOUNDARY[:, 1].max() + 40
     r_max = max(np.sqrt((c ** 2).sum(axis=1)).max() for c in cum) or 1.0
@@ -98,7 +95,7 @@ def build_frames(seq):
         ax.set_xticks([]); ax.set_yticks([])
         for sp in ax.spines.values():
             sp.set_visible(False)
-        ax.set_title(f"frame {k}  —  same triangulation every frame\n"
+        ax.set_title(f"image {k}  —  same triangulation every image\n"
                      f"worst element angle: {ang:4.1f}°", fontsize=9)
         plt.tight_layout(pad=0.4)
 

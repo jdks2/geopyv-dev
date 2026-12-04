@@ -29,22 +29,30 @@ sequence = gp.load(str(OUTPUT / "sequence.pyv"))
 # ---------------------------------------------------------------------------
 print("=== 1. Following one point ===")
 particle = gp.Particle(
-    source=sequence,  # A solved Sequence (or a single Mesh).
-    coordinate=[400.0, 650.0],  # Where it starts, px; it need not be a mesh node.
-    track=True,  # True: follow the material (Lagrangian); False: stay at this spot (Eulerian).
+    sequence,  # A solved Sequence (or a single Mesh).
+    [400.0, 650.0],  # Where it starts, px; it need not be a mesh node.
+    description="lagrangian",  # Follow the material; "eulerian": stay at this spot.
 )
 particle.solve()
 print(particle)
-print("Row 0 is the start; one row per image after it.")
-for i, (xy, eps) in enumerate(zip(particle.coordinates, particle.strains)):
-    print(f"  image {i}: at ({xy[0]:7.2f}, {xy[1]:7.2f}) px, shear strain eps_xy = {eps[5]: .5f}")
-print(f"Final volumetric strain: {particle.vol_strains[-1]:.1e} (shear alone hardly changes the area)")
+print("One row per image; row 0 is the first image.")
+# Strains are worked out from the measured steps when asked for:
+# measure "true" (default), "small", "green_lagrange" or "hencky";
+# frame "cartesian" [eps_xx, eps_yy, eps_xy, eps_vol] or "principal"
+# [eps_1, eps_2, gamma_max, theta_principal, eps_vol]. Compression is positive.
+eps = particle.strain(measure="true", frame="cartesian")
+xy = particle.initial_position + particle.displacements  # Lagrangian, so it moves with the material
+for i in range(len(eps)):
+    print(f"  image {i}: at ({xy[i, 0]:7.2f}, {xy[i, 1]:7.2f}) px, shear strain eps_xy = {eps[i, 2]: .5f}")
+print(f"Final volumetric strain: {eps[-1, 3]:.1e} (shear alone hardly changes the area)")
+print(f"Final deformation gradient F:\n{particle.deformation_gradients[-1].round(4)}")
 print("The images were sheared so that eps_xy reaches 0.01 in size; see the last row.")
 
 particle.inspect()  # Where it starts, on the reference image.
-particle.history(quantity="warps", components=[0, 1])  # u and v against time.
-particle.history(quantity="strains", rate=True, mode="sequential")  # Strain rates, /s, per step.
-particle.trace(quantity="strains", component=5)  # Its path, coloured by eps_xy.
+particle.history(["u", "v"])  # Displacement against time.
+particle.history(["eps_xx_rate", "eps_yy_rate", "eps_xy_rate"])  # Strain rates, /s, image to image.
+particle.trace("eps_xy")  # Its path, each step coloured by the shear strain over that step.
+particle.trace("time")  # ... or by when it got there.
 
 # ---------------------------------------------------------------------------
 # 2. Save and reload

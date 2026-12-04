@@ -3,13 +3,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ndarray::Array1;
 use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::types::{PyDict, PyList};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3_stub_gen::derive::*;
 
 use geopyv_dev::{
+    displacement::PointDisplacement,
     image::Image,
+    mesh::{SolveMethod, Texture},
     io::{self as gp_io, GeopyvObject},
     subset::{Subset, SubsetSolution, SolveResult},
     masks::{LocalMask, MaskShape},
@@ -25,6 +29,8 @@ use crate::{
 // ---------------------------------------------------------------------------
 // Python class
 // ---------------------------------------------------------------------------
+
+#[gen_stub_pyclass]
 
 #[pyclass(name = "Subset")]
 pub struct PySubset {
@@ -48,7 +54,7 @@ pub struct PySubset {
 impl PySubset {
     /// Reconstruct a `PySubset` from a loaded `SubsetSolution`.
     pub(crate) fn from_solution(py: Python<'_>, sol: SubsetSolution) -> PyResult<Self> {
-        let order = (sol.result.p.len() / 6).max(1);
+        let order = (sol.result.warp.len() / 6).max(1);
 
         // Reconstruct LocalMask from template summary; the subset itself uses
         // the template with any seam cuts reapplied.
@@ -66,7 +72,7 @@ impl PySubset {
             Image::from_file(&sol.ref_image, 20).ok().map(|img| {
                 Py::new(py, PyImage {
                     inner: Arc::new(img),
-                    filepath: Some(sol.ref_image.to_string_lossy().into_owned()),
+                    path: Some(sol.ref_image.to_string_lossy().into_owned()),
                 })
             }).transpose()?;
 
@@ -75,7 +81,7 @@ impl PySubset {
             Image::from_file(&sol.target_image, 20).ok().map(|img| {
                 Py::new(py, PyImage {
                     inner: Arc::new(img),
-                    filepath: Some(sol.target_image.to_string_lossy().into_owned()),
+                    path: Some(sol.target_image.to_string_lossy().into_owned()),
                 })
             }).transpose()?;
 
@@ -112,12 +118,12 @@ impl PySubset {
         // Prefer the wrapper's own image handles (may have been swapped since
         // the solve) over whatever was baked into the stored solution.
         if let Some(f_img_path) = self.f_img.as_ref()
-            .and_then(|img| img.bind(py).borrow().filepath.clone())
+            .and_then(|img| img.bind(py).borrow().path.clone())
         {
             sol.ref_image = PathBuf::from(f_img_path);
         }
         if let Some(g_img_path) = self.g_img.as_ref()
-            .and_then(|img| img.bind(py).borrow().filepath.clone())
+            .and_then(|img| img.bind(py).borrow().path.clone())
         {
             sol.target_image = PathBuf::from(g_img_path);
         }
@@ -147,25 +153,51 @@ impl PySubset {
     }
 }
 
+fn not_solved() -> PyErr {
+    PyRuntimeError::new_err("Subset has not been solved; call solve() first")
+}
+
 // ---------------------------------------------------------------------------
 // pymethods
 // ---------------------------------------------------------------------------
 
+#[gen_stub_pymethods]
+
 #[pymethods]
 impl PySubset {
+    /// A subset: the pixels of ``local_mask`` around ``position`` in
+    /// ``reference_image``, to be found in ``target_image`` by :meth:`solve`.
+    ///
+    /// Parameters
+    /// ----------
+    /// position : (float, float)
+    ///     Subset centre ``[x, y]`` in px.
+    /// local_mask : Mask
+    ///     A local Mask (shape and size of the subset).
+    /// reference_image, target_image : Image
+    /// subset_order : int, optional
+    ///     0 (translation), 1 (affine, default) or 2 (quadratic).
+    /// global_mask : Mask, optional
+    ///     A global Mask: pixels it excludes are left out of the subset.
+    /// time : float or (float, float), optional
+    ///     Seconds between the images, or each image's time; ``None`` reads
+    ///     timestamps from the file names when every name has one.
+    /// soil_properties : Sand or Clay, optional
+    ///     The soil, as ``gp.speckle.material.Sand`` or ``Clay`` (its grain
+    ///     settings are used by ``rigid_grains``).
     #[new]
-    #[pyo3(signature = (coord, local_mask, f_img, g_img, subset_order = 1, global_mask = None, time = None, soil_properties = None))]
+    #[pyo3(signature = (position, local_mask, reference_image, target_image, *, subset_order = 1, global_mask = None, time = None, soil_properties = None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
-        coord: [f64; 2],
+        position: [f64; 2],
         local_mask: &Bound<'_, PyAny>,
-        f_img: &Bound<'_, PyImage>,
-        g_img: &Bound<'_, PyImage>,
+        reference_image: &Bound<'_, PyImage>,
+        target_image: &Bound<'_, PyImage>,
         subset_order: usize,
         global_mask: Option<Py<PyMask>>,
         time: Option<&Bound<'_, PyAny>>,
-        soil_properties: Option<&Bound<'_, PyDict>>,
+        soil_properties: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let time = crate::utils::extract_time_input(time)?;
         let soil = crate::py_speckle::soil_properties_arg(soil_properties)?;
@@ -184,10 +216,10 @@ impl PySubset {
             let lm = lm_ref.local_mask_ref()?;
             let gm_guard = global_mask.as_ref().map(|gm| gm.bind(py).borrow());
             let gm_view = gm_guard.as_ref().and_then(|g| g.global_view());
-            let f_img_ref = f_img.borrow();
-            let g_img_ref = g_img.borrow();
+            let f_img_ref = reference_image.borrow();
+            let g_img_ref = target_image.borrow();
             Subset::new(
-                coord,
+                position,
                 lm,
                 gm_view,
                 Arc::clone(&f_img_ref.inner),
@@ -198,73 +230,93 @@ impl PySubset {
         inner.set_time(time.as_ref()).map_err(Error::from)?;
         inner.soil_properties = soil;
 
-        let lm_py: Py<PyMask> = lm_bound.clone().unbind();
-        let f_img_py: Py<PyImage> = f_img.clone().unbind();
-        let g_img_py: Py<PyImage> = g_img.clone().unbind();
-
         Ok(PySubset {
             inner,
-            local_mask: Some(lm_py),
+            local_mask: Some(lm_bound.clone().unbind()),
             global_mask,
-            f_img: Some(f_img_py),
-            g_img: Some(g_img_py),
+            f_img: Some(reference_image.clone().unbind()),
+            g_img: Some(target_image.clone().unbind()),
         })
     }
 
     // -----------------------------------------------------------------------
-    // Solvers
+    // Solve
     // -----------------------------------------------------------------------
 
-    /// Inverse Compositional Gauss-Newton solver. Mutates object; returns None.
-    #[pyo3(signature = (p_0 = None, max_norm = 1e-3, max_iterations = 50, tolerance = 0.75, masking = "uniform", texture = "deformable"))]
+    /// Find the subset in the target image. Mutates the subset; returns ``None``.
+    ///
+    /// Parameters
+    /// ----------
+    /// initial_displacement : (float, float), optional
+    ///     Starting guess for ``[u, v]`` in px. Default zero.
+    /// initial_displacement_gradient : 2x2 array, optional
+    ///     Starting guess for the displacement gradient, ``[i][j] = du_i/dx_j``.
+    ///     Default zero.
+    /// solver : {"icgn", "fagn"}, optional
+    ///     Inverse compositional (default) or forward additive Gauss-Newton.
+    /// max_update_norm : float, optional
+    ///     Converged when the size of an update falls below this. Default 1e-5.
+    /// max_iterations : int, optional
+    ///     Iteration limit. Default 50.
+    /// min_c_zncc : float, optional
+    ///     Lowest C_ZNCC accepted as a good match. Default 0.75.
+    /// subset_adaptivity : bool, optional
+    ///     After the solve, look for a band edge or bending the order-1 warp
+    ///     misses and correct for it (move the subset off a line through its
+    ///     centre, cut along the line, or re-solve at order 2). Lossless
+    ///     images only. Needs ``subset_order=1``: another order is rebuilt
+    ///     at order 1, with a warning. Default False.
+    /// rigid_grains : bool, optional
+    ///     The speckles are rigid grains (moving with the material but
+    ///     keeping their shape) rather than painted speckle; the reference is
+    ///     corrected for the mismatch this leaves. Default False.
+    #[pyo3(signature = (*, initial_displacement = None, initial_displacement_gradient = None, solver = "icgn", max_update_norm = 1e-5, max_iterations = 50, min_c_zncc = 0.75, subset_adaptivity = false, rigid_grains = false))]
     #[allow(clippy::too_many_arguments)]
-    fn solve_icgn(
+    fn solve(
         &mut self,
         py: Python<'_>,
-        p_0: Option<Vec<f64>>,
-        max_norm: f64,
+        initial_displacement: Option<[f64; 2]>,
+        initial_displacement_gradient: Option<[[f64; 2]; 2]>,
+        solver: &str,
+        max_update_norm: f64,
         max_iterations: usize,
-        tolerance: f64,
-        masking: &str,
-        texture: &str,
+        min_c_zncc: f64,
+        subset_adaptivity: bool,
+        rigid_grains: bool,
     ) -> PyResult<()> {
-        let texture = crate::py_mesh::check_texture(texture)?;
-        self.inner
-            .solve_icgn(p_0.as_deref(), tolerance, max_norm, max_iterations, texture)
-            .map_err(Error::from)?;
-        if crate::py_mesh::check_masking(masking)? == geopyv_dev::mesh::Masking::Adaptive {
+        let method = crate::py_mesh::check_solver(solver)?;
+        if subset_adaptivity && self.inner.subset_order != 1 {
+            PyErr::warn_bound(
+                py,
+                &py.get_type_bound::<pyo3::exceptions::PyUserWarning>(),
+                "subset_adaptivity needs subset_order=1; rebuilding the subset at order 1 \
+                 (order 2 is applied where bending is found)",
+                1,
+            )?;
+            self.rebuild_at_order(py, 1)?;
+        }
+        let texture = if rigid_grains { Texture::Rigid } else { Texture::Deformable };
+        let initial = (initial_displacement.is_some() || initial_displacement_gradient.is_some()).then(|| {
+            let d = PointDisplacement {
+                displacement: initial_displacement.unwrap_or([0.0; 2]),
+                gradient: initial_displacement_gradient.unwrap_or([[0.0; 2]; 2]),
+                second_gradient: None,
+            };
+            d.to_warp(warp_len(self.inner.subset_order))
+        });
+        let p_0 = initial.as_deref();
+        match method {
+            SolveMethod::Fagn => self.inner.solve_fagn(p_0, min_c_zncc, max_update_norm, max_iterations, texture),
+            SolveMethod::Icgn => self.inner.solve_icgn(p_0, min_c_zncc, max_update_norm, max_iterations, texture),
+        }
+        .map_err(Error::from)?;
+        if subset_adaptivity {
             self.correct_seams(py)?;
         }
         Ok(())
     }
 
-    /// Forward Additive Gauss-Newton solver. Mutates object; returns None.
-    #[pyo3(signature = (p_0 = None, max_norm = 1e-3, max_iterations = 50, tolerance = 0.75, masking = "uniform", texture = "deformable"))]
-    #[allow(clippy::too_many_arguments)]
-    fn solve_fagn(
-        &mut self,
-        py: Python<'_>,
-        p_0: Option<Vec<f64>>,
-        max_norm: f64,
-        max_iterations: usize,
-        tolerance: f64,
-        masking: &str,
-        texture: &str,
-    ) -> PyResult<()> {
-        let texture = crate::py_mesh::check_texture(texture)?;
-        self.inner
-            .solve_fagn(p_0.as_deref(), tolerance, max_norm, max_iterations, texture)
-            .map_err(Error::from)?;
-        if crate::py_mesh::check_masking(masking)? == geopyv_dev::mesh::Masking::Adaptive {
-            self.correct_seams(py)?;
-        }
-        Ok(())
-    }
-
-    // -----------------------------------------------------------------------
-    // Save
-    // -----------------------------------------------------------------------
-
+    /// Save the solved subset to a ``.pyv`` file.
     fn save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
         if !self.inner.solved() {
             return Err(PyRuntimeError::new_err(
@@ -277,47 +329,54 @@ impl PySubset {
     }
 
     // -----------------------------------------------------------------------
-    // Warp-adequacy diagnostic
+    // Construction settings
     // -----------------------------------------------------------------------
 
-    /// Recompute the converged per-pixel zero-normalised image residual for
-    /// this subset's stored solution -- not persisted anywhere (only the
-    /// scalar `eta_u`/`eta_v` are), recomputed on demand from the subset's
-    /// own already-held reference data plus the converged `p`. Backs
-    /// `Subset.inspect(residual=True)`.
-    ///
-    /// Raises if the subset hasn't been solved, or if its images are
-    /// unavailable (e.g. loaded from a `.pyv` whose original image files are
-    /// no longer found on disk).
-    fn residual_map<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let residual = self.inner.residual_map().map_err(Error::from)?;
-        Ok(residual.into_pyarray_bound(py))
+    /// Subset centre ``[x, y]`` in px.
+    #[getter]
+    fn position(&self) -> [f64; 2] { self.inner.coord }
+
+    /// The local Mask (shape and size of the subset).
+    #[getter]
+    fn local_mask(&self, py: Python<'_>) -> Option<PyObject> {
+        self.local_mask.as_ref().map(|m| m.clone_ref(py).into_any())
     }
 
-    // -----------------------------------------------------------------------
-    // Always-available getters
-    // -----------------------------------------------------------------------
-
-    /// The soil properties given at instantiation (the grain and brightness
-    /// settings, as a dict), or ``None``.
+    /// The global Mask given at construction, or ``None``.
     #[getter]
-    fn soil_properties<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        self.inner.soil_properties.as_ref().map(|c| crate::py_speckle::soil_properties_dict(py, c)).transpose()
+    fn global_mask(&self, py: Python<'_>) -> Option<PyObject> {
+        self.global_mask.as_ref().map(|m| m.clone_ref(py).into_any())
     }
 
+    /// The reference Image (read from its path on first use for a loaded subset; ``None`` if the file is gone).
     #[getter]
-    fn coord(&self) -> [f64; 2] { self.inner.coord }
+    fn reference_image(&self, py: Python<'_>) -> Option<PyObject> {
+        self.f_img.as_ref().map(|img| img.clone_ref(py).into_any())
+    }
 
+    /// The target Image (read from its path on first use for a loaded subset; ``None`` if the file is gone).
     #[getter]
-    fn n_px(&self) -> usize { self.inner.n_px() }
+    fn target_image(&self, py: Python<'_>) -> Option<PyObject> {
+        self.g_img.as_ref().map(|img| img.clone_ref(py).into_any())
+    }
 
+    /// File of the reference image, or ``None``.
+    #[getter]
+    fn reference_image_path(&self, py: Python<'_>) -> Option<String> {
+        self.f_img.as_ref().and_then(|img| img.bind(py).borrow().path.clone())
+    }
+
+    /// File of the target image, or ``None``.
+    #[getter]
+    fn target_image_path(&self, py: Python<'_>) -> Option<String> {
+        self.g_img.as_ref().and_then(|img| img.bind(py).borrow().path.clone())
+    }
+
+    /// 0, 1 or 2.
     #[getter]
     fn subset_order(&self) -> usize { self.inner.subset_order }
 
-    #[getter]
-    fn sssig(&self) -> f64 { self.inner.sssig }
-
-    /// ``(f_time, g_time)`` of the image pair in seconds, or ``None``.
+    /// ``(reference, target)`` image times in seconds, or ``None``.
     #[getter]
     fn time(&self) -> Option<(f64, f64)> { self.inner.time }
 
@@ -325,142 +384,171 @@ impl PySubset {
     #[getter]
     fn time_source(&self) -> String { self.inner.time_source.describe() }
 
+    /// The soil properties given at construction (as a dict), or ``None``.
+    #[getter]
+    fn soil_properties(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+        self.inner.soil_properties.as_ref().map(|c| crate::py_speckle::soil_properties_object(py, c)).transpose()
+    }
+
+    /// Number of pixels in the subset.
+    #[getter]
+    fn pixel_count(&self) -> usize { self.inner.n_px() }
+
+    /// Standard deviation of the reference pixel intensities in the subset,
+    /// or ``None`` without image data.
+    #[getter]
+    fn pixel_intensity_std(&self) -> Option<f64> { self.inner.sigma_intensity }
+
+    // -----------------------------------------------------------------------
+    // Solve settings (what was used; None until solved)
+    // -----------------------------------------------------------------------
+
+    /// Whether :meth:`solve` has run (or a solved object was loaded).
     #[getter]
     fn solved(&self) -> bool { self.inner.solved() }
 
+    /// The ``initial_displacement`` the solve started from.
     #[getter]
-    fn template_shape(&self) -> String {
-        match &self.inner.mask.shape {
-            MaskShape::Circle => "circle".to_string(),
-            MaskShape::Square => "square".to_string(),
-            MaskShape::Semicircle => "semicircle".to_string(),
-        }
+    fn initial_displacement(&self) -> Option<[f64; 2]> {
+        self.initial().map(|d| d.displacement)
     }
 
+    /// The ``initial_displacement_gradient`` the solve started from.
     #[getter]
-    fn template_size(&self) -> usize { self.inner.mask.size }
-
-    #[getter]
-    fn template_n_px(&self) -> usize { self.inner.mask.n_px }
-
-    #[getter]
-    fn f_img(&self, py: Python<'_>) -> Option<PyObject> {
-        self.f_img.as_ref().map(|img| img.clone_ref(py).into_any())
+    fn initial_displacement_gradient(&self) -> Option<[[f64; 2]; 2]> {
+        self.initial().map(|d| d.gradient)
     }
 
+    /// ``"icgn"`` or ``"fagn"``.
     #[getter]
-    fn g_img(&self, py: Python<'_>) -> Option<PyObject> {
-        self.g_img.as_ref().map(|img| img.clone_ref(py).into_any())
+    fn solver(&self) -> Option<&'static str> {
+        self.result().map(|r| match r.method { SolveMethod::Fagn => "fagn", SolveMethod::Icgn => "icgn" })
     }
 
+    /// The ``max_update_norm`` the solve used (``None`` before :meth:`solve`).
     #[getter]
-    fn local_mask(&self, py: Python<'_>) -> Option<PyObject> {
-        self.local_mask.as_ref().map(|m| m.clone_ref(py).into_any())
+    fn max_update_norm(&self) -> Option<f64> { self.result().map(|r| r.max_norm) }
+
+    /// The ``max_iterations`` the solve used (``None`` before :meth:`solve`).
+    #[getter]
+    fn max_iterations(&self) -> Option<usize> { self.result().map(|r| r.max_iterations) }
+
+    /// The ``min_c_zncc`` the solve used (``None`` before :meth:`solve`).
+    #[getter]
+    fn min_c_zncc(&self) -> Option<f64> { self.result().map(|r| r.tolerance) }
+
+    /// Whether subset adaptivity ran.
+    #[getter]
+    fn subset_adaptivity(&self) -> Option<bool> {
+        self.inner.solution().map(|s| s.seams.is_some())
     }
 
+    /// Whether the rigid-grain correction was used (``False`` when a rigid
+    /// solve fell back: order 0, or no measurable speckle).
     #[getter]
-    fn f_img_path(&self, py: Python<'_>) -> Option<String> {
-        self.f_img.as_ref()
-            .and_then(|img| img.bind(py).borrow().filepath.clone())
+    fn rigid_grains(&self) -> Option<bool> { self.result().map(|r| r.texture == Texture::Rigid) }
+
+    // -----------------------------------------------------------------------
+    // Results (raise until solved)
+    // -----------------------------------------------------------------------
+
+    /// ``[u, v]`` in px.
+    #[getter]
+    fn displacement(&self) -> PyResult<[f64; 2]> { Ok(self.require_point()?.displacement) }
+
+    /// ``[i][j] = du_i/dx_j`` (``[0][1]`` is du/dy).
+    #[getter]
+    fn displacement_gradient(&self) -> PyResult<[[f64; 2]; 2]> { Ok(self.require_point()?.gradient) }
+
+    /// ``[i][j][k] = d2u_i/dx_j dx_k`` for ``subset_order=2``, else ``None``.
+    #[getter]
+    fn displacement_second_gradient(&self) -> PyResult<Option<[[[f64; 2]; 2]; 2]>> {
+        Ok(self.require_point()?.second_gradient)
     }
 
+    /// Zero-normalised cross-correlation of the solved subset (1 = perfect match).
     #[getter]
-    fn g_img_path(&self, py: Python<'_>) -> Option<String> {
-        self.g_img.as_ref()
-            .and_then(|img| img.bind(py).borrow().filepath.clone())
+    fn c_zncc(&self) -> PyResult<f64> { Ok(self.require_result()?.c_zncc) }
+
+    /// Zero-normalised sum of squared differences of the solved subset (0 = perfect match).
+    #[getter]
+    fn c_znssd(&self) -> PyResult<f64> { Ok(self.require_result()?.c_znssd) }
+
+    /// Whether an update fell below ``max_update_norm`` within ``max_iterations``.
+    #[getter]
+    fn converged(&self) -> PyResult<bool> { Ok(self.require_result()?.converged) }
+
+    /// Iterations the solve took.
+    #[getter]
+    fn iterations(&self) -> PyResult<usize> { Ok(self.require_result()?.iterations) }
+
+    /// Size of the last update (NaN if the solve made none).
+    #[getter]
+    fn update_norm(&self) -> PyResult<f64> {
+        Ok(self.require_result()?.history.last().map_or(f64::NAN, |h| h.1))
+    }
+
+    /// Per-iteration trace: ``{"update_norm", "c_zncc", "c_znssd"}`` arrays.
+    #[getter]
+    fn history<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let r = self.require_result()?;
+        let d = PyDict::new_bound(py);
+        let col = |f: fn(&(usize, f64, f64, f64)) -> f64| Array1::from(r.history.iter().map(f).collect::<Vec<f64>>());
+        d.set_item("update_norm", col(|h| h.1).into_pyarray_bound(py))?;
+        d.set_item("c_zncc", col(|h| h.2).into_pyarray_bound(py))?;
+        d.set_item("c_znssd", col(|h| h.3).into_pyarray_bound(py))?;
+        Ok(d)
     }
 
     // -----------------------------------------------------------------------
-    // Image-dependent getters (None when images missing after load)
+    // Private members used by the plots
     // -----------------------------------------------------------------------
 
-    #[getter]
+    #[getter(_f_coords)]
     fn f_coords<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<f64>>> {
         self.inner.f_coords.clone().map(|fc| fc.into_pyarray_bound(py))
     }
 
-    #[getter]
+    #[getter(_f)]
     fn f<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
         self.inner.f.clone().map(|f| f.into_pyarray_bound(py))
     }
 
-    #[getter]
+    #[getter(_sssig)]
+    fn sssig(&self) -> f64 { self.inner.sssig }
+
+    #[getter(_f_m)]
     fn f_m(&self) -> Option<f64> { self.inner.f_m }
 
-    #[getter]
-    fn delta_f(&self) -> Option<f64> { Some(self.inner.delta_f) }
+    #[getter(_delta_f)]
+    fn delta_f(&self) -> f64 { self.inner.delta_f }
 
-    #[getter]
+    #[getter(_grad_f)]
     fn grad_f<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<f64>>> {
         self.inner.grad_f.clone().map(|gf| gf.into_pyarray_bound(py))
     }
 
-    #[getter]
-    fn sigma_intensity(&self) -> Option<f64> { self.inner.sigma_intensity }
-
-    // -----------------------------------------------------------------------
-    // Getters requiring a solve result (None when unsolved)
-    // -----------------------------------------------------------------------
-
-    #[getter]
-    fn p(&self) -> Option<Vec<f64>> { self.result().map(|r| r.p.clone()) }
-
-    #[getter]
-    fn c_zncc(&self) -> Option<f64> { self.result().map(|r| r.c_zncc) }
-
-    #[getter]
-    fn c_znssd(&self) -> Option<f64> { self.result().map(|r| r.c_znssd) }
-
-    #[getter]
-    fn converged(&self) -> Option<bool> { self.result().map(|r| r.converged) }
-
-    #[getter]
-    fn iterations(&self) -> Option<usize> { self.result().map(|r| r.iterations) }
-
-    #[getter]
-    fn history(&self) -> Option<Vec<(usize, f64, f64, f64)>> { self.result().map(|r| r.history.clone()) }
-
-    #[getter]
-    fn max_norm(&self) -> Option<f64> { self.result().map(|r| r.max_norm) }
-
-    #[getter]
-    fn tolerance(&self) -> Option<f64> { self.result().map(|r| r.tolerance) }
-
-    /// Correction the solve used: ``"deformable"`` or ``"rigid"``. A rigid
-    /// solve records ``"deformable"`` when it fell back (order 0, or a
-    /// reference with no measurable speckle). ``None`` if unsolved.
-    #[getter]
-    fn texture(&self) -> Option<&'static str> {
-        self.result().map(|r| crate::py_mesh::texture_name(Some(r.texture)))
-    }
-
-    /// Gradient-weighted omitted-mode warp-adequacy score for the omitted
-    /// `u` (horizontal) displacement modes. Available for `subset_order` 0,
-    /// 1, or 2; `None` if unsolved. See `omitted_mode_diagnostic` in
-    /// `src/subset.rs`.
-    #[getter]
+    #[getter(_eta_u)]
     fn eta_u(&self) -> Option<f64> { self.result().and_then(|r| r.eta_omitted).map(|(u, _)| u) }
 
-    /// Companion to [`Self::eta_u`] for the omitted `v` (vertical)
-    /// displacement modes.
-    #[getter]
+    #[getter(_eta_v)]
     fn eta_v(&self) -> Option<f64> { self.result().and_then(|r| r.eta_omitted).map(|(_, v)| v) }
 
-    // -----------------------------------------------------------------------
-    // __repr__
-    // -----------------------------------------------------------------------
-
-    // -----------------------------------------------------------------------
-    // Seam record
-    // -----------------------------------------------------------------------
-
-    /// Seam record as a dict, or `None` for a plain solve.
-    #[getter]
+    /// Seam record of an adaptive solve as a dict, or ``None``.
+    #[getter(_seams)]
     fn seams<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         match self.inner.solution().and_then(|s| s.seams.as_ref()) {
             Some(rec) => Ok(Some(record_dict(py, rec)?)),
             None => Ok(None),
         }
+    }
+
+    /// The converged per-pixel zero-normalised residual, recomputed from the
+    /// stored solution (backs ``inspect(residual=True)``).
+    #[pyo3(name = "_residual_map")]
+    fn residual_map<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let residual = self.inner.residual_map().map_err(Error::from)?;
+        Ok(residual.into_pyarray_bound(py))
     }
 
     fn __repr__(&self) -> String {
@@ -469,32 +557,71 @@ impl PySubset {
             MaskShape::Square => "square",
             MaskShape::Semicircle => "semicircle",
         };
-        let tmpl_str = format!("{}({})", shape_str, self.inner.mask.size);
-        if let Some(r) = self.result() {
-            let p_str = {
-                let parts: Vec<String> = r.p.iter().map(|v| format!("{:.6}", v)).collect();
-                format!("[{}]", parts.join(", "))
-            };
-            let zncc_str = format!("{:.5}", r.c_zncc);
-            format!(
-                "Subset(coord=[{:.2}, {:.2}], n_px={}, template={}, sssig={:.1},\n       solved=True, c_zncc={}, p={})",
-                self.inner.coord[0], self.inner.coord[1],
-                self.inner.n_px(),
-                tmpl_str,
-                self.inner.sssig,
-                zncc_str,
-                p_str,
-            )
-        } else {
-            format!(
-                "Subset(coord=[{:.2}, {:.2}], n_px={}, template={}, sssig={:.1}, solved=False)",
-                self.inner.coord[0], self.inner.coord[1],
-                self.inner.n_px(),
-                tmpl_str,
-                self.inner.sssig,
-            )
+        let mask_str = format!("{}({})", shape_str, self.inner.mask.size);
+        let head = format!(
+            "Subset(position=[{:.2}, {:.2}], pixel_count={}, local_mask={}",
+            self.inner.coord[0], self.inner.coord[1], self.inner.n_px(), mask_str,
+        );
+        match (self.solved_point(), self.result()) {
+            (Some(d), Some(r)) => format!(
+                "{head},\n       solved=True, c_zncc={:.5}, displacement=[{:.6}, {:.6}])",
+                r.c_zncc, d.displacement[0], d.displacement[1],
+            ),
+            _ => format!("{head}, solved=False)"),
         }
     }
+}
+
+impl PySubset {
+    /// Split form of the solved warp.
+    fn solved_point(&self) -> Option<PointDisplacement> {
+        self.inner.solution().map(|s| s.point_displacement())
+    }
+
+    fn require_point(&self) -> PyResult<PointDisplacement> {
+        self.solved_point().ok_or_else(not_solved)
+    }
+
+    fn require_result(&self) -> PyResult<&SolveResult> {
+        self.result().ok_or_else(not_solved)
+    }
+
+    /// Split form of the starting warp (zero when none was given).
+    fn initial(&self) -> Option<PointDisplacement> {
+        let sol = self.inner.solution()?;
+        Some(match &sol.initial_warp {
+            Some(w) => PointDisplacement::from_warp(ndarray::ArrayView1::from(w)),
+            None => PointDisplacement::zeros(1),
+        })
+    }
+
+    /// Rebuild the subset at `order` from its own images and masks.
+    fn rebuild_at_order(&mut self, py: Python<'_>, order: usize) -> PyResult<()> {
+        let (Some(f), Some(g), Some(lm)) = (&self.f_img, &self.g_img, &self.local_mask) else {
+            return Err(PyRuntimeError::new_err("the subset's images are not available to rebuild it"));
+        };
+        let lm_ref = lm.bind(py).borrow();
+        let gm_guard = self.global_mask.as_ref().map(|gm| gm.bind(py).borrow());
+        let gm_view = gm_guard.as_ref().and_then(|g| g.global_view());
+        let mut inner = Subset::new(
+            self.inner.coord,
+            lm_ref.local_mask_ref()?,
+            gm_view,
+            Arc::clone(&f.bind(py).borrow().inner),
+            Arc::clone(&g.bind(py).borrow().inner),
+            order,
+        ).map_err(Error::from)?;
+        inner.time = self.inner.time;
+        inner.time_source = self.inner.time_source.clone();
+        inner.soil_properties = self.inner.soil_properties.clone();
+        self.inner = inner;
+        Ok(())
+    }
+}
+
+/// Warp length for a subset order (2, 6 or 12).
+fn warp_len(order: usize) -> usize {
+    match order { 0 => 2, 1 => 6, _ => 12 }
 }
 
 // ---------------------------------------------------------------------------
@@ -558,7 +685,7 @@ fn levels_dict<'py>(py: Python<'py>, lv: &PassLevels) -> PyResult<Bound<'py, PyD
 pub(crate) fn record_dict<'py>(py: Python<'py>, r: &SeamRecord) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new_bound(py);
     d.set_item("plain_coord", r.plain_coord)?;
-    d.set_item("plain_p", r.plain_p.clone())?;
+    d.set_item("plain_p", r.plain_warp.clone())?;
     d.set_item("moved", r.moved)?;
     d.set_item("action", format!("{:?}", r.action).to_lowercase())?;
     let lines = PyList::empty_bound(py);

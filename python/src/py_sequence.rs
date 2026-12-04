@@ -1,471 +1,274 @@
 //! PyO3 wrapper for `geopyv_dev::sequence`.
 //!
-//! Exposes:
-//! - `SequenceOptions` class: temporal coupling options for `Sequence.solve`.
-//! - `Sequence` class: constructed with image directory + mesh config, runs `solve`
-//!   (mutates in place; solution stored on the object).
-//! - `sequence_deformation_preconditioning` free function.
+//! Exposes the `Sequence` class: constructed with an image folder and mesh
+//! settings, `solve` mutates it in place (the solution is stored on it).
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use ndarray::{Array1, Array2};
-use numpy::{IntoPyArray, PyArray1, PyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3_stub_gen::derive::*;
 
 use geopyv_dev::{
-    image::Image,
-    mesh::{Preconditioning, SeedConfig, SolveConfig, SolveMethod},
-    sequence::{self, Sequence, SequenceMeshConfig, SequenceOptions, SequenceSolveConfig, Topology},
+    image::ImageConfig,
+    sequence::{self, Sequence, SequenceMeshConfig, SequenceOptions, SequenceSolveConfig, Topology, Trigger, Guidance},
     masks::LocalMask,
 };
+use pyo3::types::PyDict;
 
 use crate::{
-    py_geometry::{extract_region_full, write_region_state},
-    py_image::PyImage,
-    py_mesh::PyMesh,
+    py_geometry::extract_region,
+    py_image::image_config,
+    py_mesh::{adaptive_subset_order, seed_config, solve_config, with_max_threads, PyMesh, SolveSettings},
     py_mask::PyMask,
     Error,
 };
 
 // ---------------------------------------------------------------------------
-// SequenceOptions class
-// ---------------------------------------------------------------------------
-
-/// Temporal coupling options for :meth:`Sequence.solve`.
-///
-/// Parameters
-/// ----------
-/// guide : bool, optional
-///     Particle-based warp preconditioning between pairs. Default ``True``.
-/// sequential : bool, optional
-///     Advance reference after each successful solve. Default ``False``.
-/// sync : bool, optional
-///     Reuse previous mesh geometry for next pair (skips CDT). Default ``True``.
-/// override_ : bool, optional
-///     Relax tolerance on retry after a failed non-consecutive pair. Default ``False``.
-#[pyclass(name = "SequenceOptions")]
-#[derive(Clone)]
-pub struct PySequenceOptions {
-    pub guide: bool,
-    pub sequential: bool,
-    pub sync: bool,
-    pub override_: bool,
-}
-
-#[pymethods]
-impl PySequenceOptions {
-    #[new]
-    #[pyo3(signature = (guide=true, sequential=false, sync=true, override_=false))]
-    fn new(guide: bool, sequential: bool, sync: bool, override_: bool) -> Self {
-        PySequenceOptions { guide, sequential, sync, override_ }
-    }
-
-    #[getter]
-    fn guide(&self) -> bool { self.guide }
-
-    #[getter]
-    fn sequential(&self) -> bool { self.sequential }
-
-    #[getter]
-    fn sync(&self) -> bool { self.sync }
-
-    #[getter]
-    fn override_(&self) -> bool { self.override_ }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "SequenceOptions(guide={}, sequential={}, sync={}, override_={})",
-            self.guide, self.sequential, self.sync, self.override_,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Sequence class
 // ---------------------------------------------------------------------------
 
-/// Multi-image-pair DIC sequence controller.
-///
-/// Parameters
-/// ----------
-/// image_dir : str
-///     Directory containing the images.  All ``*.jpg``, ``*.jpeg``, and
-///     ``*.png`` files are collected and sorted by trailing integer in
-///     their filename stem.
-/// boundary : CircleRegion, PathRegion, or numpy.ndarray (N, 2)
-///     Boundary region or raw polygon vertices. Raw arrays imply ``boundary_hard=False``.
-/// target_nodes : int
-///     Target node count for binary-search sizing.
-/// size : tuple[float, float], optional
-///     ``(size_lower, size_upper)`` element edge lengths. Default ``(1.0, 1000.0)``.
-/// exclusions : list[CircleRegion | PathRegion | numpy.ndarray], optional
-///     Exclusion regions. Hard/soft flag is taken from each region object;
-///     raw arrays default to soft. Default None.
-/// mesh_order : int, optional
-///     1 (linear) or 2 (quadratic). Default 1.
+/// A sequence of images solved pair by pair.
+#[gen_stub_pyclass]
 #[pyclass(name = "Sequence")]
 pub struct PySequence {
     pub(crate) inner: Sequence,
-    /// Original boundary/exclusion objects passed to `new()`, retained so
-    /// `solve()` can write the final tracked region state back into them.
-    /// `None` when reconstructed from a saved solution (`from_solution`).
-    boundary_obj: Option<Py<PyAny>>,
-    exclusion_objs: Vec<Py<PyAny>>,
+    /// How every image is loaded (`image_kwargs`).
+    image_config: ImageConfig,
 }
+
+#[gen_stub_pymethods]
 
 #[pymethods]
 impl PySequence {
+    /// A sequence over every image in a folder.
+    ///
+    /// Parameters
+    /// ----------
+    /// image_dir : str
+    ///     Folder of images (``.png``, ``.jpg``, ``.jpeg``), ordered by the
+    ///     last number in each file name.
+    /// boundary : CircleRegion, PathRegion or numpy.ndarray (N, 2)
+    ///     The region of interest (a raw array does not mask the subsets).
+    /// target_number_subsets : int
+    ///     Number of subsets each mesh aims for.
+    /// element_size : (float, float), optional
+    ///     ``(min, max)`` element edge length in px. Default ``(1.0, 1000.0)``.
+    /// exclusions : list of CircleRegion, PathRegion or numpy.ndarray, optional
+    ///     Regions left out of the meshes.
+    /// mesh_order : int, optional
+    ///     1 (linear elements, default) or 2 (quadratic).
+    /// time : float or sequence of float, optional
+    ///     Seconds between images, or each image's time; ``None`` reads
+    ///     timestamps from the file names when every name has one.
+    /// soil_properties : Sand or Clay, optional
+    ///     The soil, as ``gp.speckle.material.Sand`` or ``Clay``, handed to
+    ///     every subset.
+    /// image_kwargs : dict, optional
+    ///     Passed to every :class:`Image` the sequence loads: ``blur``
+    ///     (default True) and ``border`` (default 20).
     #[new]
-    #[pyo3(signature = (image_dir, boundary, target_nodes,
-                         size=(1.0, 1000.0), exclusions=None, mesh_order=1, time=None, soil_properties=None))]
+    #[pyo3(signature = (image_dir, boundary, target_number_subsets, *,
+                         element_size=(1.0, 1000.0), exclusions=None, mesh_order=1, time=None,
+                         soil_properties=None, image_kwargs=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        py: Python<'_>,
         image_dir: &str,
         boundary: &Bound<'_, PyAny>,
-        target_nodes: usize,
-        size: (f64, f64),
+        target_number_subsets: usize,
+        element_size: (f64, f64),
         exclusions: Option<Vec<Bound<'_, PyAny>>>,
         mesh_order: u8,
         time: Option<&Bound<'_, PyAny>>,
-        soil_properties: Option<&Bound<'_, pyo3::types::PyDict>>,
+        soil_properties: Option<&Bound<'_, PyAny>>,
+        image_kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let image_config = image_config(image_kwargs)?;
         let time = crate::utils::extract_time_input(time)?;
         let soil = crate::py_speckle::soil_properties_arg(soil_properties)?;
-        let boundary_region = extract_region_full(boundary)?;
-        let excl_list = exclusions.unwrap_or_default();
-        let excl_regions: Vec<geopyv_dev::geometry::region::Region> = excl_list
+        let boundary_region = extract_region(boundary)?;
+        let excl_regions = exclusions
+            .unwrap_or_default()
             .iter()
-            .map(|obj| extract_region_full(obj))
+            .map(|obj| extract_region(obj))
             .collect::<PyResult<Vec<_>>>()?;
         let mesh_cfg = SequenceMeshConfig {
             boundary: boundary_region,
             exclusions: excl_regions,
-            size,
-            target_nodes,
+            size: element_size,
+            target_nodes: target_number_subsets,
             mesh_order,
         };
         let mut seq = Sequence::from_dir(std::path::Path::new(image_dir), mesh_cfg)
             .map_err(Error::from)?;
+        if let Some(jpeg) = seq.image_paths.iter().map(|p| p.to_string_lossy()).find(|p| {
+            let p = p.to_ascii_lowercase();
+            p.ends_with(".jpg") || p.ends_with(".jpeg")
+        }) {
+            crate::py_speckle::warn_if_jpeg(py, &jpeg)?;
+        }
         seq.set_time(time.as_ref()).map_err(Error::from)?;
         seq.soil_properties = soil;
-        let boundary_obj = Some(boundary.clone().unbind());
-        let exclusion_objs = excl_list.iter().map(|o| o.clone().unbind()).collect();
-        Ok(PySequence { inner: seq, boundary_obj, exclusion_objs })
+        Ok(PySequence { inner: seq, image_config })
     }
 
-    /// Solve all image pairs. Mutates in place; returns ``None``.
+    /// Solve every image pair. Mutates the sequence; returns ``None``.
     ///
-    /// Parameters
-    /// ----------
-    /// local_mask : Mask
-    ///     Subset template whose pixel offsets define the subset shape.
-    /// seed_coord : list[float]
-    ///     Initial ``[x, y]`` seed coordinate near low-deformation region.
-    /// seed_warp : list[float], optional
-    ///     Initial warp vector for seed node (length 6 or 12). Defaults to zeros.
-    /// max_norm : float, optional
-    ///     Convergence criterion. Default 1e-5.
-    /// max_iterations : int, optional
-    ///     Iteration limit per subset node. Default 50.
-    /// subset_order : int, optional
-    ///     1 (affine) or 2 (quadratic). Default 1.
-    /// tolerance : float, optional
-    ///     Minimum acceptable C_ZNCC for propagated nodes. Default 0.75.
-    /// seed_tolerance : float, optional
-    ///     Minimum acceptable C_ZNCC for the seed node. Default 0.9.
-    /// method : str, optional
-    ///     ``"icgn"`` (default) or ``"fagn"``.
-    /// options : SequenceOptions, optional
-    ///     Temporal coupling strategy. Default ``SequenceOptions()``.
-    /// border : int, optional
-    ///     Image border (pixels) for B-spline precomputation. Default 20.
-    /// preconditioning : str, optional
-    ///     Intra-mesh RG frontier traversal strategy, forwarded to every
-    ///     pair's `Mesh.solve` unchanged -- ``"RG"`` (default) or
-    ///     ``"layer-RG"`` (layer-parallel; see
-    ///     `geopyv_dev_fresh/layer_rg_plan.md`).
-    /// masking : str, optional
-    ///     ``"uniform"`` (default) or ``"adaptive"``. Adaptive: frames 0 → 1
-    ///     are taken as a still pair (no mechanical movement); that pair is
-    ///     solved plain and its residuals give the noise for every later
-    ///     pair, whose nodes are screened, investigated and corrected.
-    ///     Needs ``subset_order=1``.
-    /// texture : str, optional
-    ///     ``"deformable"`` (default): the speckle stretches and shears with
-    ///     the material (painted speckle). ``"rigid"``: each speckle is a
-    ///     round lump that moves with the material under its centre but
-    ///     keeps its shape (grains, PIV tracer particles, ``gp.Speckle``);
-    ///     every pair's reference template is corrected for the mismatch this leaves
-    ///     at the current strain. Wrong for painted speckle. Order 0 carries
-    ///     no strain, so it is the same as ``"deformable"`` there.
-    /// topology : str, optional
-    ///     ``"uniform"`` (default): a fresh mesh over the tracked region at
-    ///     every reference update. ``"tracked"``: the same subsets throughout
-    ///     -- at a reference update each subset is moved by its own
-    ///     displacement and the connectivity rebuilt, and every mesh solution
-    ///     carries each subset's history (``tracks``). Needs ``mesh_order=1``.
-    #[pyo3(signature = (local_mask=None, seed_coord=None, seed_warp=None,
-                         max_norm=1e-5, max_iterations=50, subset_order=1,
-                         tolerance=0.75, seed_tolerance=0.9, method="icgn",
-                         options=None, border=20, save=None,
-                         preconditioning="RG",
-                         masking="uniform",
-                         texture="deformable",
-                         layer_rg_batch_factor=4,
-                         layer_rg_root_rel_eps=0.02,
-                         layer_rg_max_workers=None,
-                         topology="uniform"))]
+    /// Takes every argument of :meth:`Mesh.solve` (each pair is a Mesh;
+    /// read a pair's settings back with ``sequence.mesh_at(i)``), plus:
+    ///
+    /// reference_updating : {"correlation", "every", "residual"}, optional
+    ///     When the reference image moves on. ``"correlation"`` (default,
+    ///     GeoPIV-RG): only when a pair against an older reference cannot be
+    ///     solved (a subset below ``min_c_zncc``). ``"every"``: after every
+    ///     pair. ``"residual"``: also when a solved pair has a subset whose
+    ///     residual is more than 1.5 times the still pair's (images 0 -> 1),
+    ///     allowing at least ``camera_noise`` grey levels of noise per image.
+    /// camera_noise : float, optional
+    ///     Raw camera noise (grey levels) for ``reference_updating="residual"``.
+    ///     Default 1.0.
+    /// warm_start : {"temporal", "spatial"}, optional
+    ///     Where each subset's starting guess comes from. ``"temporal"``
+    ///     (default): from its own history (its previous displacement plus the
+    ///     trend of the last increments), all subsets solved at once; those
+    ///     that fail are solved from their solved neighbours. A pair with no
+    ///     earlier pair against its reference starts spatially.
+    ///     ``"spatial"``: reliability-guided from the seed, each subset from
+    ///     its best solved neighbour.
+    /// reference_update_subset_regeneration : bool, optional
+    ///     At a reference update, ``True`` (default) builds a fresh mesh over
+    ///     the tracked region; ``False`` carries the same subsets forward
+    ///     (each moved by its own displacement, the elements re-triangulated),
+    ///     so every subset keeps its history. ``False`` needs ``mesh_order=1``.
+    /// accept_low_correlation : bool, optional
+    ///     After a reference update, accept a pair whose subsets stay below
+    ///     ``min_c_zncc`` rather than stopping the sequence; the pairs are
+    ///     listed in ``low_correlation_pairs``. Default False.
+    /// mesh_dir : str, optional
+    ///     Write each pair's mesh to this folder instead of keeping it in
+    ///     memory (``mesh_at`` then reads it back).
+    #[pyo3(signature = (local_mask, seed_position, *, seed_displacement=None,
+                         seed_displacement_gradient=None, subset_order=1, solver="icgn",
+                         max_update_norm=1e-5, max_iterations=50, min_c_zncc=0.75,
+                         seed_min_c_zncc=0.9, subset_adaptivity=false, rigid_grains=false,
+                         max_threads=None, reference_updating="correlation", camera_noise=1.0,
+                         warm_start="temporal", reference_update_subset_regeneration=true,
+                         accept_low_correlation=false, mesh_dir=None))]
     #[allow(clippy::too_many_arguments)]
     fn solve(
         &mut self,
         py: Python<'_>,
-        local_mask: Option<&Bound<'_, PyAny>>,
-        seed_coord: Option<[f64; 2]>,
-        seed_warp: Option<Vec<f64>>,
-        max_norm: f64,
-        max_iterations: usize,
+        local_mask: &Bound<'_, PyAny>,
+        seed_position: [f64; 2],
+        seed_displacement: Option<[f64; 2]>,
+        seed_displacement_gradient: Option<[[f64; 2]; 2]>,
         subset_order: usize,
-        tolerance: f64,
-        seed_tolerance: f64,
-        method: &str,
-        options: Option<PyRef<'_, PySequenceOptions>>,
-        border: usize,
-        save: Option<&str>,
-        preconditioning: &str,
-        masking: &str,
-        texture: &str,
-        layer_rg_batch_factor: usize,
-        layer_rg_root_rel_eps: f64,
-        layer_rg_max_workers: Option<usize>,
-        topology: &str,
+        solver: &str,
+        max_update_norm: f64,
+        max_iterations: usize,
+        min_c_zncc: f64,
+        seed_min_c_zncc: f64,
+        subset_adaptivity: bool,
+        rigid_grains: bool,
+        max_threads: Option<usize>,
+        reference_updating: &str,
+        camera_noise: f64,
+        warm_start: &str,
+        reference_update_subset_regeneration: bool,
+        accept_low_correlation: bool,
+        mesh_dir: Option<PathBuf>,
     ) -> PyResult<()> {
-        let topology = match topology {
-            "uniform" => Topology::Uniform,
-            "tracked" => Topology::Tracked,
+        let (sequential, trigger) = match reference_updating {
+            "correlation" => (false, Trigger::Correlation),
+            "every" => (true, Trigger::Correlation),
+            "residual" => (false, Trigger::Residual { ratio: sequence::RESIDUAL_RATIO, camera_noise }),
             other => {
                 return Err(PyValueError::new_err(format!(
-                    "topology must be 'uniform' or 'tracked', got {other:?}"
+                    "reference_updating must be 'correlation', 'every' or 'residual', got {other:?}"
                 )))
             }
         };
-        let local_mask = local_mask.ok_or_else(|| {
-            PyTypeError::new_err("local_mask is required")
-        })?;
-        let seed_coord = seed_coord.ok_or_else(|| {
-            PyTypeError::new_err("seed_coord is required")
-        })?;
-
-        let solve_method = if method == "fagn" {
-            SolveMethod::Fagn
-        } else {
-            SolveMethod::Icgn
-        };
-        let preconditioning = match preconditioning {
-            "RG" => Preconditioning::Rg,
-            "layer-RG" => Preconditioning::LayerRg,
+        let guidance = match warm_start {
+            "temporal" => Guidance::Temporal,
+            "spatial" => Guidance::Spatial,
             other => {
                 return Err(PyValueError::new_err(format!(
-                    "preconditioning must be 'RG' or 'layer-RG', got {other:?}"
+                    "warm_start must be 'temporal' or 'spatial', got {other:?}"
                 )))
             }
         };
-        if layer_rg_batch_factor == 0 {
-            return Err(PyValueError::new_err("layer_rg_batch_factor must be >= 1"));
-        }
-        let layer_rg = geopyv_dev::mesh::LayerRgConfig {
-            batch_factor: layer_rg_batch_factor,
-            root_rel_eps: layer_rg_root_rel_eps,
-            max_workers: layer_rg_max_workers,
-        };
-        let masking = crate::py_mesh::check_masking(masking)?;
-        let texture = crate::py_mesh::check_texture(texture)?;
-        let tmpl = local_mask
+        let topology = if reference_update_subset_regeneration { Topology::Uniform } else { Topology::Tracked };
+        let mask = local_mask
             .extract::<PyRef<'_, PyMask>>()
             .map_err(|_| PyTypeError::new_err("local_mask must be a Mask"))?;
-        let local_mask: LocalMask = tmpl.local_mask_ref()?.clone();
-        let warp_len = 6 * subset_order;
-        let warp = seed_warp.unwrap_or_else(|| vec![0.0; warp_len]);
-        let seq_options = options.map(|o| SequenceOptions {
-            guide: o.guide,
-            sequential: o.sequential,
-            sync: o.sync,
-            override_: o.override_,
-        }).unwrap_or_default();
+        let local_mask: LocalMask = mask.local_mask_ref()?.clone();
+        let subset_order = adaptive_subset_order(py, subset_adaptivity, subset_order)?;
+        let mesh_cfg = solve_config(SolveSettings {
+            subset_order, solver, max_update_norm, max_iterations, min_c_zncc,
+            subset_adaptivity, rigid_grains, max_threads,
+        })?;
         let cfg = SequenceSolveConfig {
-            mesh_cfg: SolveConfig {
-                max_norm,
-                max_iterations,
-                subset_order,
-                tolerance,
-                method: solve_method,
-                override_active: false,
-                preconditioning,
-                layer_rg,
-                masking,
-                texture,
-                ..Default::default()
-            },
+            mesh_cfg,
             local_mask,
-            seed: SeedConfig {
-                coord: seed_coord,
-                warp,
-                tolerance: seed_tolerance,
-            },
-            options: seq_options,
-            border,
-            save: save.map(PathBuf::from),
+            seed: seed_config(seed_position, seed_displacement, seed_displacement_gradient, seed_min_c_zncc, subset_order),
+            options: SequenceOptions { guide: true, sequential, sync: true, override_: accept_low_correlation },
+            border: self.image_config.border,
+            load_blur: self.image_config.blur,
+            save: mesh_dir,
             topology,
+            trigger,
+            guidance,
         };
-        self.inner.solve(&cfg, None).map_err(Error::from)?;
-        let sol = self.inner.solution().expect("solve() succeeded, solution must be Some");
-
-        // Write the final tracked boundary/exclusion state back into the
-        // original Python region objects passed to `new()`, so the caller
-        // can inspect e.g. `boundary_obj.current_nodes` post-solve. No-op
-        // for raw-ndarray inputs (nothing to write back into) or when this
-        // `Sequence` was reconstructed from a saved solution.
-        if let Some(ref obj) = self.boundary_obj {
-            write_region_state(obj.bind(py), &sol.boundary_region)?;
-        }
-        for (obj, region) in self.exclusion_objs.iter().zip(&sol.exclusion_regions) {
-            write_region_state(obj.bind(py), region)?;
-        }
-
+        let inner = &mut self.inner;
+        py.allow_threads(|| with_max_threads(max_threads, || inner.solve(&cfg, None)))
+            .map_err(Error::from)?;
         Ok(())
     }
 
+    /// Save the solved sequence to a ``.pyv`` file.
+    fn save(&self, path: &str) -> PyResult<()> {
+        let sol = self.require_solved()?;
+        geopyv_dev::io::save(path, &geopyv_dev::io::GeopyvObject::Sequence(sol.clone())).map_err(Error::from)?;
+        Ok(())
+    }
+
+    /// Pair ``i``'s solved Mesh (images ``reference_image_indices[i + 1]``
+    /// -> ``i + 1``). Its images are read only when asked for.
+    fn mesh_at(&self, py: Python<'_>, i: usize) -> PyResult<Py<PyMesh>> {
+        let sol = self.require_solved()?;
+        if i >= sol.n_meshes() {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "mesh index {i} out of range (n_pairs = {})", sol.n_meshes()
+            )));
+        }
+        let ms = sol.load_mesh_at(i).map_err(Error::from)?;
+        let mut mesh = PyMesh::from_solution(py, ms)?;
+        mesh.image_config = self.image_config;
+        Py::new(py, mesh)
+    }
+
     // -----------------------------------------------------------------------
-    // Solution getters — guarded by require_solved()
+    // Construction settings (always available)
     // -----------------------------------------------------------------------
 
-    /// Per-pair DIC solutions; ``mesh_solutions[i]`` is for pair ``(i, i+1)``.
-    /// Empty list when the sequence was solved with ``save`` set to a directory path.
+    /// Image files, in order.
     #[getter]
-    fn mesh_solutions(&self, py: Python<'_>) -> PyResult<Vec<Py<PyMesh>>> {
-        let sol = self.require_solved()?;
-        (0..sol.n_meshes())
-            .map(|i| {
-                let ms = sol.load_mesh_at(i).map_err(Error::from)?;
-                Py::new(py, PyMesh::from_solution(py, ms)?)
-            })
-            .collect()
+    fn image_paths(&self) -> Vec<String> {
+        self.inner.image_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()
     }
 
-    /// Load a single per-pair DIC solution by index without materialising the rest.
-    ///
-    /// Prefer this over ``mesh_solutions[i]`` when only one pair is needed — the
-    /// full ``mesh_solutions`` getter loads every pair (including re-reading both
-    /// images from disk for each) before slicing.
-    fn mesh_solution_at(&self, py: Python<'_>, idx: usize) -> PyResult<Py<PyMesh>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(idx).map_err(Error::from)?;
-        Py::new(py, PyMesh::from_solution(py, ms)?)
-    }
-
-    /// Pair ``mesh_index``'s nodal displacement increment ``(N, 2)`` and its
-    /// time step in seconds (``None`` without times), at that pair's nodes.
-    ///
-    /// ``mode="leapfrog"``: from the pair's reference image (its solved
-    /// displacements; ``dt = g_time - f_time``). ``mode="sequential"``: from
-    /// the previous target image (``u_m - u_{m-1}`` while the reference is
-    /// unchanged; ``dt = t_{m+1} - t_m``).
-    #[pyo3(signature = (mesh_index, mode="leapfrog"))]
-    fn increment_displacements<'py>(
-        &self,
-        py: Python<'py>,
-        mesh_index: usize,
-        mode: &str,
-    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<f64>)> {
-        let mode = crate::utils::parse_mode(mode)?;
-        let sol = self.require_solved()?;
-        let (_, disp, dt) = sol.increment_displacements(mesh_index, mode).map_err(Error::from)?;
-        Ok((disp.into_pyarray_bound(py), dt))
-    }
-
-    /// Time of each image in seconds (``(n_images,)``), or ``None`` — from
-    /// ``time=`` or the image file names. Image ``k`` is Field row ``k``.
+    /// Number of images.
     #[getter]
-    fn time<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
-        let t = self.inner.solution().and_then(|s| s.time.clone()).or_else(|| self.inner.time.clone());
-        t.map(|t| PyArray1::from_vec_bound(py, t))
-    }
-
-    /// Where ``time`` came from: ``"given"``, ``"filename (<format>)"`` or ``"none"``.
-    #[getter]
-    fn time_source(&self) -> String {
+    fn n_images(&self) -> usize {
         match self.inner.solution() {
-            Some(s) => s.time_source.describe(),
-            None => self.inner.time_source.describe(),
+            Some(sol) if self.inner.image_paths.is_empty() => sol.n_meshes() + 1,
+            _ => self.inner.image_paths.len(),
         }
     }
 
-    /// Per-pair C_ZNCC arrays without loading images.
-    ///
-    /// Returns a list of 1-D numpy arrays (one per pair).  Much cheaper than
-    /// ``mesh_solutions`` when only correlation scores are needed.
-    fn all_c_zncc(&self, py: Python<'_>) -> PyResult<Vec<PyObject>> {
-        let sol = self.require_solved()?;
-        (0..sol.n_meshes())
-            .map(|i| {
-                let ms = sol.load_mesh_at(i).map_err(Error::from)?;
-                Ok(ms.c_zncc.clone().into_pyarray_bound(py).into_any().unbind())
-            })
-            .collect()
-    }
-
-    /// File paths of per-frame ``.pyv`` files when solved with ``save`` set.
-    /// Empty list when meshes are held in memory.
-    #[getter]
-    fn mesh_paths(&self) -> PyResult<Vec<String>> {
-        let sol = self.require_solved()?;
-        Ok(sol.mesh_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect())
-    }
-
-    /// The soil properties given at instantiation (as a dict), or ``None``.
-    #[getter]
-    fn soil_properties<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, pyo3::types::PyDict>>> {
-        self.inner.soil_properties.as_ref().map(|c| crate::py_speckle::soil_properties_dict(py, c)).transpose()
-    }
-
-    /// ``True`` once ``solve()`` has been called (regardless of quality).
-    /// See ``all_converged`` for whether every pair succeeded.
-    #[getter]
-    fn solved(&self) -> bool {
-        self.inner.solved()
-    }
-
-    /// ``True`` when all image pairs solved successfully.
-    #[getter]
-    fn all_converged(&self) -> PyResult<bool> {
-        Ok(self.require_solved()?.all_converged)
-    }
-
-    /// ``True`` when a consecutive pair was unsolvable and the sequence was curtailed.
-    #[getter]
-    fn unsolvable(&self) -> PyResult<bool> {
-        Ok(self.require_solved()?.unsolvable)
-    }
-
-    /// g-indices (1-based) at which tolerance override was active.
-    #[getter]
-    fn override_log(&self) -> PyResult<Vec<i64>> {
-        Ok(self.require_solved()?.override_log.iter().map(|&x| x as i64).collect())
-    }
-
-    /// One entry per mesh pair; ``True`` if the reference image advanced at that step.
-    #[getter]
-    fn reference_updates(&self) -> PyResult<Vec<bool>> {
-        Ok(self.require_solved()?.reference_updates.clone())
-    }
-
-    // -----------------------------------------------------------------------
-    // Geometry / metadata getters — always available
-    // -----------------------------------------------------------------------
-
-    /// Number of image pairs (= number of meshes to solve).
+    /// Number of image pairs (one mesh each).
     #[getter]
     fn n_pairs(&self) -> usize {
         if self.inner.image_paths.is_empty() {
@@ -474,253 +277,206 @@ impl PySequence {
         self.inner.n_pairs()
     }
 
-    /// Ordered list of image file paths discovered from the directory.
+    /// ``(min, max)`` element edge length, px, given at construction.
     #[getter]
-    fn image_paths(&self) -> Vec<String> {
+    fn element_size(&self) -> (f64, f64) {
+        self.settings().map_or(self.inner.mesh_cfg.size, |s| s.element_size)
+    }
+
+    /// The ``target_number_subsets`` given at construction.
+    #[getter]
+    fn target_number_subsets(&self) -> usize {
+        self.settings().map_or(self.inner.mesh_cfg.target_nodes, |s| s.target_number_subsets)
+    }
+
+    /// The ``mesh_order`` given at construction: 1 or 2.
+    #[getter]
+    fn mesh_order(&self) -> u8 {
+        self.inner.solution().map_or(self.inner.mesh_cfg.mesh_order, |s| s.mesh_order)
+    }
+
+    /// ``{"blur": bool, "border": int}`` used for every image.
+    #[getter]
+    fn image_kwargs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let c = self.settings().map_or(self.image_config, |s| s.image_config);
+        let d = PyDict::new_bound(py);
+        d.set_item("blur", c.blur)?;
+        d.set_item("border", c.border)?;
+        Ok(d)
+    }
+
+    /// Time of each image in seconds, ``(n_images,)``, or ``None``.
+    #[getter]
+    fn time<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.inner.time.clone().map(|t| PyArray1::from_vec_bound(py, t))
+    }
+
+    /// Where ``time`` came from: ``"given"``, ``"filename (<format>)"`` or ``"none"``.
+    #[getter]
+    fn time_source(&self) -> String {
+        self.inner.time_source.describe()
+    }
+
+    /// The soil properties given at construction (as a dict), or ``None``.
+    #[getter]
+    fn soil_properties(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+        self.inner.soil_properties.as_ref().map(|c| crate::py_speckle::soil_properties_object(py, c)).transpose()
+    }
+
+    /// ``True`` once :meth:`solve` has run (see ``all_converged``).
+    #[getter]
+    fn solved(&self) -> bool {
+        self.inner.solved()
+    }
+
+    // -----------------------------------------------------------------------
+    // Solve settings (what was used; raise before solve)
+    // -----------------------------------------------------------------------
+
+    /// The ``reference_updating`` the solve used (raises before :meth:`solve`).
+    #[getter]
+    fn reference_updating(&self) -> PyResult<Option<&'static str>> {
+        let sol = self.require_solved()?;
+        let sequential = sol.options.as_ref().map(|o| o.sequential);
+        Ok(match (sequential, self.settings().map(|s| s.trigger)) {
+            (Some(true), _) => Some("every"),
+            (_, Some(Trigger::Residual { .. })) => Some("residual"),
+            (Some(false), _) | (_, Some(Trigger::Correlation)) => Some("correlation"),
+            _ => None,
+        })
+    }
+
+    /// The ``camera_noise`` of a ``reference_updating="residual"`` solve, else ``None`` (raises before :meth:`solve`).
+    #[getter]
+    fn camera_noise(&self) -> PyResult<Option<f64>> {
+        self.require_solved()?;
+        Ok(match self.settings().map(|s| s.trigger) {
+            Some(Trigger::Residual { camera_noise, .. }) => Some(camera_noise),
+            _ => None,
+        })
+    }
+
+    /// The ``warm_start`` the solve used (raises before :meth:`solve`).
+    #[getter]
+    fn warm_start(&self) -> PyResult<Option<&'static str>> {
+        self.require_solved()?;
+        Ok(self.settings().map(|s| match s.guidance {
+            Guidance::Temporal => "temporal",
+            Guidance::Spatial => "spatial",
+        }))
+    }
+
+    /// The ``reference_update_subset_regeneration`` the solve used (raises before :meth:`solve`).
+    #[getter]
+    fn reference_update_subset_regeneration(&self) -> PyResult<Option<bool>> {
+        self.require_solved()?;
+        Ok(self.settings().map(|s| s.topology == Topology::Uniform))
+    }
+
+    /// The ``accept_low_correlation`` the solve used (raises before :meth:`solve`).
+    #[getter]
+    fn accept_low_correlation(&self) -> PyResult<Option<bool>> {
+        Ok(self.require_solved()?.options.as_ref().map(|o| o.override_))
+    }
+
+    /// Folder the meshes were written to, or ``None`` (kept in memory).
+    #[getter]
+    fn mesh_dir(&self) -> PyResult<Option<String>> {
+        self.require_solved()?;
+        Ok(self.settings().and_then(|s| s.mesh_dir.as_ref()).map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    // -----------------------------------------------------------------------
+    // Results (raise before solve)
+    // -----------------------------------------------------------------------
+
+    /// ``True`` when every image pair solved.
+    #[getter]
+    fn all_converged(&self) -> PyResult<bool> {
+        Ok(self.require_solved()?.all_converged)
+    }
+
+    /// ``True`` when a pair could not be solved even against the previous
+    /// image, and the sequence stopped there.
+    #[getter]
+    fn unsolvable(&self) -> PyResult<bool> {
+        Ok(self.require_solved()?.unsolvable)
+    }
+
+    /// Images (1-based target indices) whose pair was accepted with low
+    /// correlation (``accept_low_correlation``).
+    #[getter]
+    fn low_correlation_pairs(&self) -> PyResult<Vec<i64>> {
+        Ok(self.require_solved()?.override_log.iter().map(|&x| x as i64).collect())
+    }
+
+    /// The boundary's vertices in every image, ``(n_images, N, 2)`` px.
+    #[getter]
+    fn boundary_positions<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray3<f64>>>> {
+        Ok(self.require_solved()?.boundary_positions.clone().map(|a| a.into_pyarray_bound(py)))
+    }
+
+    /// Each exclusion's vertices in every image, ``(n_images, K, 2)`` px.
+    #[getter]
+    fn exclusion_positions<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyArray3<f64>>>> {
+        Ok(self.require_solved()?.exclusion_positions.iter().map(|a| a.clone().into_pyarray_bound(py)).collect())
+    }
+
+    /// For every image reached, the image it was measured against (image 0:
+    /// itself). Shorter than ``n_images`` when the sequence was curtailed.
+    #[getter]
+    fn reference_image_indices(&self) -> PyResult<Vec<usize>> {
+        let sol = self.require_solved()?;
+        let register: Vec<usize> = sol.reference_updates.iter().enumerate()
+            .filter(|(_, &u)| u).map(|(m, _)| m).collect();
+        Ok((0..=sol.n_meshes()).map(|k| sequence::reference_row(&register, k)).collect())
+    }
+
+    // -----------------------------------------------------------------------
+    // Private members used by the plots and Field
+    // -----------------------------------------------------------------------
+
+    /// Pair ``mesh_index``'s step from the previous image ``(N, 2)`` and its
+    /// time step (``None`` without times); see `SequenceSolution::increment_displacements`.
+    fn _increment_displacements<'py>(
+        &self,
+        py: Python<'py>,
+        mesh_index: usize,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<f64>)> {
+        let sol = self.require_solved()?;
+        let (_, disp, dt) = sol
+            .increment_displacements(mesh_index)
+            .map_err(Error::from)?;
+        Ok((disp.into_pyarray_bound(py), dt))
+    }
+
+    /// What the safety net did in each pair solve of the last ``solve()``
+    /// (development diagnostics; not saved).
+    #[getter(_solve_stats)]
+    fn solve_stats<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        self.require_solved()?;
         self.inner
-            .image_paths
+            .solve_stats
             .iter()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|r| {
+                let d = PyDict::new_bound(py);
+                d.set_item("reference", r.reference)?;
+                d.set_item("target", r.target)?;
+                d.set_item("kept", r.kept)?;
+                let s = &r.stats;
+                d.set_item("temporal", s.temporal)?;
+                d.set_item("start_failed", s.start_failed)?;
+                d.set_item("start_rescued", s.start_rescued)?;
+                d.set_item("improve_tried", s.improve_tried)?;
+                d.set_item("improve_kept", s.improve_kept)?;
+                d.set_item("awvc", s.awvc)?;
+                d.set_item("awvc_quality_ok", s.awvc_quality_ok)?;
+                d.set_item("awvc_shift_max", s.awvc_shift_max)?;
+                d.set_item("awvc_shift_sum", s.awvc_shift_sum)?;
+                d.set_item("gate_failed", s.gate_failed)?;
+                Ok(d)
+            })
             .collect()
-    }
-
-    // -----------------------------------------------------------------------
-    // Per-mesh field accessors — mirror PyMesh getters with mesh_index
-    // -----------------------------------------------------------------------
-
-    /// Node coordinates for mesh ``mesh_index``, shape ``(N, 2)``.
-    /// Pass ``subset_index`` to extract a single row ``(2,)``.
-    #[pyo3(signature = (mesh_index, subset_index=None))]
-    fn nodes<'py>(&self, py: Python<'py>, mesh_index: usize, subset_index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(match subset_index {
-            None => ms.nodes.clone().into_pyarray_bound(py).into_any(),
-            Some(i) => {
-                if i >= ms.nodes.nrows() {
-                    return Err(pyo3::exceptions::PyIndexError::new_err(
-                        format!("subset_index {i} out of range (N={})", ms.nodes.nrows())
-                    ));
-                }
-                ms.nodes.row(i).to_owned().into_pyarray_bound(py).into_any()
-            }
-        })
-    }
-
-    /// Element connectivity for mesh ``mesh_index``, shape ``(M, 3)`` or ``(M, 6)``.
-    /// Pass ``element_index`` to extract a single row.
-    #[pyo3(signature = (mesh_index, element_index=None))]
-    fn elements<'py>(&self, py: Python<'py>, mesh_index: usize, element_index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        if let Some(i) = element_index {
-            if i >= ms.elements.nrows() {
-                return Err(pyo3::exceptions::PyIndexError::new_err(
-                    format!("element_index {i} out of range (M={})", ms.elements.nrows())
-                ));
-            }
-            return Ok(ms.elements.row(i).mapv(|x| x as i64).into_pyarray_bound(py).into_any());
-        }
-        let e: Array2<i64> = ms.elements.map(|&x| x as i64);
-        Ok(e.into_pyarray_bound(py).into_any())
-    }
-
-    /// Boundary node indices for mesh ``mesh_index``.
-    fn boundary(&self, mesh_index: usize) -> PyResult<Vec<i64>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(ms.boundary.iter().map(|&x| x as i64).collect())
-    }
-
-    /// Exclusion node index groups for mesh ``mesh_index``.
-    fn exclusions(&self, mesh_index: usize) -> PyResult<Vec<Vec<i64>>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(ms.exclusions.iter().map(|g| g.iter().map(|&x| x as i64).collect()).collect())
-    }
-
-    /// Signed element areas for mesh ``mesh_index``, shape ``(M,)``.
-    /// Pass ``element_index`` to get a single scalar.
-    #[pyo3(signature = (mesh_index, element_index=None))]
-    fn areas<'py>(&self, py: Python<'py>, mesh_index: usize, element_index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(match element_index {
-            None => ms.areas.clone().into_pyarray_bound(py).into_any(),
-            Some(i) => {
-                if i >= ms.areas.len() {
-                    return Err(pyo3::exceptions::PyIndexError::new_err(
-                        format!("element_index {i} out of range (M={})", ms.areas.len())
-                    ));
-                }
-                pyo3::types::PyFloat::new_bound(py, ms.areas[i]).into_any()
-            }
-        })
-    }
-
-    /// Element warp vectors for mesh ``mesh_index``, shape ``(M, 12)``.
-    /// Pass ``element_index`` to extract a single row.
-    #[pyo3(signature = (mesh_index, element_index=None))]
-    fn warps<'py>(&self, py: Python<'py>, mesh_index: usize, element_index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(match element_index {
-            None => ms.warps.clone().into_pyarray_bound(py).into_any(),
-            Some(i) => {
-                if i >= ms.warps.nrows() {
-                    return Err(pyo3::exceptions::PyIndexError::new_err(
-                        format!("element_index {i} out of range (M={})", ms.warps.nrows())
-                    ));
-                }
-                ms.warps.row(i).to_owned().into_pyarray_bound(py).into_any()
-            }
-        })
-    }
-
-    /// Per-node displacements for mesh ``mesh_index``, shape ``(N, 2)``.
-    /// Pass ``subset_index`` to extract a single row ``(2,)``.
-    #[pyo3(signature = (mesh_index, subset_index=None))]
-    fn displacements<'py>(&self, py: Python<'py>, mesh_index: usize, subset_index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(match subset_index {
-            None => ms.displacements.clone().into_pyarray_bound(py).into_any(),
-            Some(i) => {
-                if i >= ms.displacements.nrows() {
-                    return Err(pyo3::exceptions::PyIndexError::new_err(
-                        format!("subset_index {i} out of range (N={})", ms.displacements.nrows())
-                    ));
-                }
-                ms.displacements.row(i).to_owned().into_pyarray_bound(py).into_any()
-            }
-        })
-    }
-
-    /// Per-node ZNCC scores for mesh ``mesh_index``, shape ``(N,)``.
-    /// Pass ``subset_index`` to get a single scalar.
-    #[pyo3(signature = (mesh_index, subset_index=None))]
-    fn c_zncc<'py>(&self, py: Python<'py>, mesh_index: usize, subset_index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(match subset_index {
-            None => ms.c_zncc.clone().into_pyarray_bound(py).into_any(),
-            Some(i) => {
-                if i >= ms.c_zncc.len() {
-                    return Err(pyo3::exceptions::PyIndexError::new_err(
-                        format!("subset_index {i} out of range (N={})", ms.c_zncc.len())
-                    ));
-                }
-                pyo3::types::PyFloat::new_bound(py, ms.c_zncc[i]).into_any()
-            }
-        })
-    }
-
-    /// Per-node warp parameters for mesh ``mesh_index``, shape ``(N, 6)`` or ``(N, 12)``.
-    /// Pass ``subset_index`` to extract a single row.
-    #[pyo3(signature = (mesh_index, subset_index=None))]
-    fn p<'py>(&self, py: Python<'py>, mesh_index: usize, subset_index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(match subset_index {
-            None => ms.p.clone().into_pyarray_bound(py).into_any(),
-            Some(i) => {
-                if i >= ms.p.nrows() {
-                    return Err(pyo3::exceptions::PyIndexError::new_err(
-                        format!("subset_index {i} out of range (N={})", ms.p.nrows())
-                    ));
-                }
-                ms.p.row(i).to_owned().into_pyarray_bound(py).into_any()
-            }
-        })
-    }
-
-    /// Per-node iteration counts for mesh ``mesh_index``, shape ``(N,)``.
-    /// Pass ``subset_index`` to get a single integer.
-    #[pyo3(signature = (mesh_index, subset_index=None))]
-    fn iterations<'py>(&self, py: Python<'py>, mesh_index: usize, subset_index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(match subset_index {
-            None => ms.iterations.clone().into_pyarray_bound(py).into_any(),
-            Some(i) => {
-                if i >= ms.iterations.len() {
-                    return Err(pyo3::exceptions::PyIndexError::new_err(
-                        format!("subset_index {i} out of range (N={})", ms.iterations.len())
-                    ));
-                }
-                (ms.iterations[i] as i64).into_py(py).into_bound(py)
-            }
-        })
-    }
-
-    /// Per-node final Δnorm values for mesh ``mesh_index``, shape ``(N,)``.
-    /// Pass ``subset_index`` to get a single scalar.
-    #[pyo3(signature = (mesh_index, subset_index=None))]
-    fn norms<'py>(&self, py: Python<'py>, mesh_index: usize, subset_index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(match subset_index {
-            None => ms.norms.clone().into_pyarray_bound(py).into_any(),
-            Some(i) => {
-                if i >= ms.norms.len() {
-                    return Err(pyo3::exceptions::PyIndexError::new_err(
-                        format!("subset_index {i} out of range (N={})", ms.norms.len())
-                    ));
-                }
-                pyo3::types::PyFloat::new_bound(py, ms.norms[i]).into_any()
-            }
-        })
-    }
-
-    /// Seed node index for mesh ``mesh_index``.
-    fn seed_node(&self, mesh_index: usize) -> PyResult<i64> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(ms.seed_node as i64)
-    }
-
-    /// Mesh element order for mesh ``mesh_index`` (1 or 2).
-    fn mesh_order(&self, mesh_index: usize) -> PyResult<u8> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(ms.mesh_order)
-    }
-
-    /// Subset warp order for mesh ``mesh_index`` (1 or 2).
-    fn subset_order(&self, mesh_index: usize) -> PyResult<u8> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(ms.subset_order)
-    }
-
-    /// Reference image path for mesh ``mesh_index``, or ``None``.
-    fn f_img_path(&self, mesh_index: usize) -> PyResult<Option<String>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        let s = ms.f_img_path.to_string_lossy().into_owned();
-        Ok(if s.is_empty() { None } else { Some(s) })
-    }
-
-    /// Target image path for mesh ``mesh_index``, or ``None``.
-    fn g_img_path(&self, mesh_index: usize) -> PyResult<Option<String>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        let s = ms.g_img_path.to_string_lossy().into_owned();
-        Ok(if s.is_empty() { None } else { Some(s) })
-    }
-
-    /// Reference image for mesh ``mesh_index``, or ``None`` if path missing or unreadable.
-    fn f_img(&self, py: Python<'_>, mesh_index: usize) -> PyResult<Option<Py<PyImage>>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(load_image_opt(py, &ms.f_img_path))
-    }
-
-    /// Target image for mesh ``mesh_index``, or ``None`` if path missing or unreadable.
-    fn g_img(&self, py: Python<'_>, mesh_index: usize) -> PyResult<Option<Py<PyImage>>> {
-        let sol = self.require_solved()?;
-        let ms = sol.load_mesh_at(mesh_index).map_err(Error::from)?;
-        Ok(load_image_opt(py, &ms.g_img_path))
     }
 
     fn __repr__(&self) -> String {
@@ -738,18 +494,6 @@ impl PySequence {
     }
 }
 
-fn load_image_opt(py: Python<'_>, path: &std::path::Path) -> Option<Py<PyImage>> {
-    if path.as_os_str().is_empty() {
-        return None;
-    }
-    let img = Image::from_file(path, 20).ok()?;
-    let py_img = PyImage {
-        inner: Arc::new(img),
-        filepath: Some(path.to_string_lossy().into_owned()),
-    };
-    Py::new(py, py_img).ok()
-}
-
 impl PySequence {
     fn require_solved(&self) -> PyResult<&geopyv_dev::sequence::SequenceSolution> {
         self.inner.solution().ok_or_else(|| {
@@ -765,85 +509,43 @@ impl PySequence {
     pub(crate) fn from_solution(
         sol: geopyv_dev::sequence::SequenceSolution,
     ) -> PyResult<Self> {
-        let image_paths: Vec<PathBuf> = if !sol.mesh_solutions.is_empty() {
-            let mut paths: Vec<_> = sol.mesh_solutions.iter()
-                .map(|m| m.f_img_path.clone())
-                .collect();
-            if let Some(last) = sol.mesh_solutions.last() {
-                paths.push(last.g_img_path.clone());
-            }
-            paths
-        } else {
-            vec![]
+        // Pair m's target is image m + 1, so the first reference plus every
+        // target lists the images in order (a pair's reference is not: it
+        // repeats until the reference is updated).
+        let image_paths: Vec<PathBuf> = match sol.mesh_solutions.first() {
+            Some(first) => std::iter::once(first.f_img_path.clone())
+                .chain(sol.mesh_solutions.iter().map(|m| m.g_img_path.clone()))
+                .collect(),
+            None => vec![],
         };
         let mesh_cfg = SequenceMeshConfig {
-            boundary: sequence::default_boundary_region(),
-            exclusions: vec![],
+            boundary: sol.boundary.clone().unwrap_or_else(|| {
+                geopyv_dev::geometry::region::Region::static_path(ndarray::array![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
+                    .expect("a valid placeholder triangle")
+            }),
+            exclusions: sol.exclusions.clone(),
             size: (1.0, 1000.0),
             target_nodes: 0,
             mesh_order: sol.mesh_order,
         };
+        let image_config = sol.settings.as_ref().map(|s| s.image_config).unwrap_or_default();
         let inner = Sequence::from_solution(image_paths, mesh_cfg, sol);
-        Ok(PySequence { inner, boundary_obj: None, exclusion_objs: vec![] })
+        Ok(PySequence { inner, image_config })
+
+    }
+
+    /// The stored solve settings, once solved (or loaded).
+    fn settings(&self) -> Option<&geopyv_dev::sequence::SequenceSettings> {
+        self.inner.solution().and_then(|s| s.settings.as_ref())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Free function: sequence_deformation_preconditioning
-// ---------------------------------------------------------------------------
-
-/// Extract seed displacement and warp from a solved mesh for the next pair.
-///
-/// Replicates ``Sequence._deformation_preconditioning``.
-///
-/// Parameters
-/// ----------
-/// mesh : Mesh
-///     Solved mesh result from the previous pair.
-/// seed_coord : list[float]
-///     ``[x, y]`` seed coordinate.
-/// mesh_order : int
-///     Mesh element order (1 or 2).
-/// subset_order : int
-///     Subset warp order (1 or 2).
-///
-/// Returns
-/// -------
-/// tuple (seed_displacement, seed_warp):
-///     seed_displacement – shape ``(2,)`` float64
-///     seed_warp         – shape ``(6*subset_order,)`` float64
-#[pyfunction]
-#[pyo3(signature = (mesh, seed_coord, mesh_order, subset_order))]
-fn sequence_deformation_preconditioning<'py>(
-    py: Python<'py>,
-    mesh: PyRef<'_, PyMesh>,
-    seed_coord: [f64; 2],
-    mesh_order: u8,
-    subset_order: u8,
-) -> PyResult<Bound<'py, PyTuple>> {
-    let sol = mesh.inner.solution().ok_or_else(|| {
-        PyRuntimeError::new_err("Mesh has not been solved")
-    })?;
-    let (disp, warp) =
-        sequence::deformation_preconditioning(sol, seed_coord, mesh_order, subset_order);
-    let disp_arr = Array1::from(vec![disp[0], disp[1]]);
-    let warp_arr = Array1::from(warp);
-    Ok(PyTuple::new_bound(
-        py,
-        [
-            disp_arr.into_pyarray_bound(py).into_any(),
-            warp_arr.into_pyarray_bound(py).into_any(),
-        ],
-    ))
-}
 
 // ---------------------------------------------------------------------------
 // Module registration
 // ---------------------------------------------------------------------------
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySequenceOptions>()?;
     m.add_class::<PySequence>()?;
-    m.add_function(wrap_pyfunction!(sequence_deformation_preconditioning, m)?)?;
     Ok(())
 }

@@ -1,18 +1,21 @@
 [package]
 name = "geopyv-dev-python"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 
 [lib]
 name = "_geopyv_dev"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 geopyv-dev = { path = ".." }
 geopyv-gui = { path = "../geopyv-gui", optional = true }
-pyo3 = { version = "0.22", features = ["extension-module", "multiple-pymethods"] }
+# extension-module comes from maturin (pyproject.toml), so the stub_gen binary can link.
+pyo3 = { version = "0.22", features = ["multiple-pymethods"] }
+pyo3-stub-gen = "=0.6.2"
 numpy = "0.22"
 ndarray = "0.16"
+rayon = "1"
 
 [features]
 # The desktop GUI (`geopyv-gui`); off for docs builds, which do not need it.

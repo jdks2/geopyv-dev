@@ -93,36 +93,35 @@ impl Default for SolverConfig {
     }
 }
 
-/// The "Masking:" row of a solver grid. Adaptive fixes the order at 1 (order
-/// 2 is then applied node by node where bending is found).
-pub fn masking_row(ui: &mut egui::Ui, s: &mut SolverConfig) {
-    ui.label(egui::RichText::new("Masking:").size(16.0).color(ui.visuals().weak_text_color()));
-    ui.horizontal(|ui| {
-        ui.radio_value(&mut s.masking, Masking::Uniform, "Uniform");
-        ui.radio_value(&mut s.masking, Masking::Adaptive, "Adaptive").on_hover_text(
-            "After the plain solve, find band edges or bending the order-1 warp misses and correct \
-             for them: move the subset off a line through its centre, cut along the line, or \
-             re-solve at order 2. Lossless images (PNG, TIFF, BMP) only.",
-        );
-    });
-    if s.masking == Masking::Adaptive {
+/// The "Subset adaptivity" row of a solver grid (`subset_adaptivity`).
+/// Adaptivity fixes the order at 1 (order 2 is then applied node by node
+/// where bending is found).
+pub fn subset_adaptivity_row(ui: &mut egui::Ui, s: &mut SolverConfig) {
+    ui.label(egui::RichText::new("Subset adaptivity:").size(16.0).color(ui.visuals().weak_text_color())).on_hover_text(crate::help::tip("Subset adaptivity:"));
+    let mut on = s.masking == Masking::Adaptive;
+    ui.checkbox(&mut on, "").on_hover_text(
+        "After the plain solve, find band edges or bending the order-1 warp misses and correct \
+         for them: move the subset off a line through its centre, cut along the line, or \
+         re-solve at order 2. Lossless images (PNG, TIFF, BMP) only.",
+    );
+    s.masking = if on { Masking::Adaptive } else { Masking::Uniform };
+    if on {
         s.order = SubsetOrder::First;
     }
     ui.end_row();
 }
 
-/// "Texture:" radio row shared by the Subset/Mesh/Sequence solver forms.
-pub fn texture_row(ui: &mut egui::Ui, s: &mut SolverConfig) {
-    ui.label(egui::RichText::new("Texture:").size(16.0).color(ui.visuals().weak_text_color()));
-    ui.horizontal(|ui| {
-        ui.radio_value(&mut s.texture, Texture::Deformable, "Deformable")
-            .on_hover_text("The speckle stretches and shears with the material (painted speckle).");
-        ui.radio_value(&mut s.texture, Texture::Rigid, "Rigid").on_hover_text(
-            "Each speckle is a round lump that moves with the material under its centre but keeps \
-             its shape (grains, tracer particles, synthetic Speckle images). Corrects the template \
-             for the mismatch this leaves under strain. Wrong for painted speckle.",
-        );
-    });
+/// The "Rigid grains" row of a solver grid (`rigid_grains`).
+pub fn rigid_grains_row(ui: &mut egui::Ui, s: &mut SolverConfig) {
+    ui.label(egui::RichText::new("Rigid grains:").size(16.0).color(ui.visuals().weak_text_color())).on_hover_text(crate::help::tip("Rigid grains:"));
+    let mut on = s.texture == Texture::Rigid;
+    ui.checkbox(&mut on, "").on_hover_text(
+        "Each speckle is a round lump that moves with the material under its centre but keeps \
+         its shape (grains, tracer particles, synthetic Speckle images). Corrects the local mask \
+         for the mismatch this leaves under strain. Leave off for painted speckle, which \
+         stretches and shears with the material.",
+    );
+    s.texture = if on { Texture::Rigid } else { Texture::Deformable };
     ui.end_row();
 }
 
@@ -238,6 +237,8 @@ impl SubsetSolveState {
 
 pub struct SubsetSpawnParams {
     pub name: String,
+    /// The project's image loading settings (Images tab).
+    pub image: geopyv_dev::image::ImageConfig,
     pub ref_path: PathBuf,
     pub target_path: PathBuf,
     pub template_shape: MaskShape,
@@ -558,13 +559,13 @@ impl SubsetTabState {
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(norm_rect), |ui| {
             Plot::new("subset_conv_norm")
                 .height(half)
-                .y_axis_label("‖Δp‖")
+                .y_axis_label("Update norm, ‖Δp‖ (-)")
                 .y_axis_formatter(|gm, _| sig3((10.0_f64).powf(gm.value)))
                 .legend(Legend::default())
                 .show(ui, |plot_ui| {
                     plot_ui.line(
                         Line::new(norm_log.clone())
-                            .name("norm")
+                            .name("update_norm")
                             .color(egui::Color32::from_rgb(100, 170, 255))
                             .width(2.0_f32),
                     );
@@ -575,7 +576,7 @@ impl SubsetTabState {
                     );
                     plot_ui.hline(
                         HLine::new(max_norm_log)
-                            .name("max_norm")
+                            .name("max_update_norm")
                             .color(egui::Color32::RED)
                             .style(LineStyle::Dashed { length: 8.0 })
                             .width(1.5_f32),
@@ -587,7 +588,7 @@ impl SubsetTabState {
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(zncc_rect), |ui| {
             Plot::new("subset_conv_zncc")
                 .height(half)
-                .y_axis_label("C_ZNCC")
+                .y_axis_label("C_ZNCC (-)")
                 .x_axis_label("Iteration")
                 .legend(Legend::default())
                 .show(ui, |plot_ui| {
@@ -773,15 +774,15 @@ impl SubsetTabState {
         meta_row(ui, "Target", &tar_name);
         meta_row(
             ui,
-            "Template",
+            "Local mask",
             &format!("{}, size {} px", shape_str, sol.mask.size),
         );
         meta_row(
             ui,
-            "Coord",
+            "Position",
             &format!("x = {}, y = {}", sig3(sol.coord[0]), sig3(sol.coord[1])),
         );
-        meta_row(ui, "Std dev", &sig3(sol.std_dev));
+        meta_row(ui, "Pixel intensity std", &sig3(sol.std_dev));
         meta_row(ui, "SSSIG", &sig3(sol.sssig));
 
         ui.add_space(6.0);
@@ -808,7 +809,7 @@ impl SubsetTabState {
             }
         }
 
-        let p = &sol.result.p;
+        let p = &sol.result.warp;
         if p.len() >= 6 {
             // First order: [u, v, du/dx, dv/dx, du/dy, dv/dy]
             let u        = p[0];
@@ -877,7 +878,7 @@ impl SubsetTabState {
                     egui::RichText::new("Opacity:")
                         .size(15.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Opacity:"));
                 ui.add(egui::Slider::new(&mut self.view.displacement_alpha, 0.0..=1.0).show_value(false));
             });
         }
@@ -910,15 +911,15 @@ impl SubsetTabState {
                     egui::RichText::new("Name:")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Name:"));
                 ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(150.0));
                 ui.end_row();
 
                 ui.label(
-                    egui::RichText::new("Ref image:")
+                    egui::RichText::new("Reference image:")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Reference image:"));
                 let ref_label = form
                     .ref_idx
                     .and_then(|i| images.get(i))
@@ -943,7 +944,7 @@ impl SubsetTabState {
                     egui::RichText::new("Target image:")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Target image:"));
                 let tar_label = form
                     .target_idx
                     .and_then(|i| images.get(i))
@@ -969,7 +970,7 @@ impl SubsetTabState {
         ui.separator();
         ui.add_space(6.0);
 
-        section_header(ui, "Template");
+        section_header(ui, "Local mask");
         ui.add_space(4.0);
 
         egui::Grid::new("subset_template_grid")
@@ -981,7 +982,7 @@ impl SubsetTabState {
                     egui::RichText::new("Shape:")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Shape:"));
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut form.template_shape, MaskShape::Circle, "Circle");
                     ui.radio_value(&mut form.template_shape, MaskShape::Square, "Square");
@@ -990,10 +991,10 @@ impl SubsetTabState {
                 ui.end_row();
 
                 ui.label(
-                    egui::RichText::new("Size (px):")
+                    egui::RichText::new("Size (radius or half side, px):")
                         .size(16.0)
                         .color(ui.visuals().weak_text_color()),
-                );
+                ).on_hover_text(crate::help::tip("Size (radius or half side, px):"));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut form.template_size_text).desired_width(80.0),
                 );
@@ -1049,10 +1050,10 @@ impl SubsetTabState {
                 .min_col_width(72.0)
                 .show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new("Method:")
+                        egui::RichText::new("Solver:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Solver:"));
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut s.method, SolveMethod::Icgn, "ICGN");
                         ui.radio_value(&mut s.method, SolveMethod::Fagn, "FAGN");
@@ -1060,10 +1061,10 @@ impl SubsetTabState {
                     ui.end_row();
 
                     ui.label(
-                        egui::RichText::new("Order:")
+                        egui::RichText::new("Subset order:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Subset order:"));
                     ui.add_enabled_ui(s.masking == Masking::Uniform, |ui| {
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut s.order, SubsetOrder::First, "1");
@@ -1071,17 +1072,17 @@ impl SubsetTabState {
                         });
                     })
                     .response
-                    .on_disabled_hover_text("Adaptive masking solves at order 1 and applies order 2 node by node");
+                    .on_disabled_hover_text("Subset adaptivity solves at order 1 and applies order 2 node by node");
                     ui.end_row();
 
-                    crate::subset_tab::masking_row(ui, s);
-                    crate::subset_tab::texture_row(ui, s);
+                    crate::subset_tab::subset_adaptivity_row(ui, s);
+                    crate::subset_tab::rigid_grains_row(ui, s);
 
                     ui.label(
-                        egui::RichText::new("Max norm:")
+                        egui::RichText::new("Max update norm:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Max update norm:"));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut s.max_norm_text).desired_width(80.0),
                     );
@@ -1093,17 +1094,17 @@ impl SubsetTabState {
                             }
                             _ => {
                                 s.parse_error =
-                                    Some("max_norm must be a positive number".into())
+                                    Some("Max update norm must be a positive number".into())
                             }
                         }
                     }
                     ui.end_row();
 
                     ui.label(
-                        egui::RichText::new("Max iters:")
+                        egui::RichText::new("Max iterations:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Max iterations:"));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut s.max_iterations_text)
                             .desired_width(80.0),
@@ -1116,17 +1117,17 @@ impl SubsetTabState {
                             }
                             _ => {
                                 s.parse_error =
-                                    Some("max_iterations must be a positive integer".into())
+                                    Some("Max iterations must be a positive integer".into())
                             }
                         }
                     }
                     ui.end_row();
 
                     ui.label(
-                        egui::RichText::new("ZNCC tol:")
+                        egui::RichText::new("Min C_ZNCC:")
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
-                    );
+                    ).on_hover_text(crate::help::tip("Min C_ZNCC:"));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut s.zncc_tol_text).desired_width(80.0),
                     );
@@ -1153,7 +1154,7 @@ impl SubsetTabState {
         ui.add_space(6.0);
 
         ui.label(
-            egui::RichText::new("Coordinate")
+            egui::RichText::new("Position")
                 .size(16.0)
                 .color(ui.visuals().weak_text_color()),
         );
@@ -1207,6 +1208,7 @@ impl SubsetTabState {
                 let target_path = images[form.target_idx.unwrap()].clone();
                 spawn = Some(SubsetSpawnParams {
                     name: form.name.trim().to_string(),
+                    image: Default::default(),
                     ref_path,
                     target_path,
                     template_shape: form.template_shape.clone(),
@@ -1372,7 +1374,7 @@ fn run_solve(
     }
 
     set_progress(&state, 0.1, "Loading reference image…");
-    let ref_img = match Image::from_file(&params.ref_path, geopyv_dev::image::DEFAULT_BORDER) {
+    let ref_img = match Image::from_file_blur(&params.ref_path, params.image.border, params.image.blur) {
         Ok(img) => Arc::new(img),
         Err(e) => {
             set_error(&state, format!("Reference image error: {e}"));
@@ -1386,7 +1388,7 @@ fn run_solve(
     }
 
     set_progress(&state, 0.3, "Loading target image…");
-    let target_img = match Image::from_file(&params.target_path, geopyv_dev::image::DEFAULT_BORDER) {
+    let target_img = match Image::from_file_blur(&params.target_path, params.image.border, params.image.blur) {
         Ok(img) => Arc::new(img),
         Err(e) => {
             set_error(&state, format!("Target image error: {e}"));
@@ -1523,7 +1525,7 @@ fn paint_deformed_template(
     coord: &ImageCoord,
     viewer_rect: egui::Rect,
 ) {
-    let p = &sol.result.p;
+    let p = &sol.result.warp;
     if p.len() < 6 {
         return;
     }

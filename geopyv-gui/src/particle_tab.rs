@@ -3,52 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use egui_plot::{Legend, Line, Plot, PlotPoints};
 
 use geopyv_dev::io::GeopyvObject;
 use geopyv_dev::particle::{Particle, ParticleConfig, ParticleSolution, ParticleSource};
 
 use crate::draw::{ActiveDrawMode, DrawState};
+use crate::field_view::FieldViewState;
 use crate::image_viewer::{HoverInfo, ImageViewer, TextureCache};
-
-// ---------------------------------------------------------------------------
-// Plot type
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ParticlePlotType {
-    #[default]
-    StrainPath,
-    StrainVsIncrement,
-    VolumetricVsIncrement,
-    Trajectory,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StrainComponent {
-    #[default]
-    Exx,
-    Eyy,
-    Exy,
-}
-
-impl StrainComponent {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Exx => "\u{03b5}_xx",
-            Self::Eyy => "\u{03b5}_yy",
-            Self::Exy => "\u{03b5}_xy",
-        }
-    }
-
-    fn col(self) -> usize {
-        match self {
-            Self::Exx => 0,
-            Self::Eyy => 1,
-            Self::Exy => 5,
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // New particle form
@@ -60,10 +21,39 @@ pub struct NewParticleForm {
     pub ref_image_idx: Option<usize>,
     pub draw: DrawState,
     pub lagrangian: bool,
-    pub factor_text: String,
-    pub factor: f64,
-    pub true_incs: bool,
+    pub strain_method: StrainChoice,
+    /// Solve in a calibration's units (`None`: px).
+    pub calibration: Option<(PathBuf, geopyv_dev::calibration::CameraModel)>,
     pub form_error: Option<String>,
+}
+
+/// `Particle.solve(strain_method=...)` / `Field.solve(strain_method=...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrainChoice {
+    #[default]
+    OverlappingSubsets,
+    ElementSubsets,
+}
+
+impl StrainChoice {
+    pub fn core(self) -> geopyv_dev::particle::StrainMethod {
+        match self {
+            StrainChoice::OverlappingSubsets => geopyv_dev::particle::StrainMethod::Subsets,
+            StrainChoice::ElementSubsets => geopyv_dev::particle::StrainMethod::ElementWarps,
+        }
+    }
+}
+
+/// The "Strain method:" row of a Particle / Field form.
+pub fn strain_method_row(ui: &mut egui::Ui, choice: &mut StrainChoice) {
+    ui.label(lbl("Strain method:")).on_hover_text(crate::help::tip("Strain method:"));
+    ui.horizontal(|ui| {
+        ui.radio_value(choice, StrainChoice::OverlappingSubsets, "Overlapping subsets")
+            .on_hover_text("Average the displacement of every subset whose local mask holds the particle.");
+        ui.radio_value(choice, StrainChoice::ElementSubsets, "Element subsets")
+            .on_hover_text("Average the displacement of the subsets at the corners of the element holding the particle.");
+    });
+    ui.end_row();
 }
 
 impl Default for NewParticleForm {
@@ -74,9 +64,8 @@ impl Default for NewParticleForm {
             ref_image_idx: None,
             draw: DrawState::new(),
             lagrangian: true,
-            factor_text: geopyv_dev::particle::ParticleConfig::default().factor.to_string(),
-            factor: geopyv_dev::particle::ParticleConfig::default().factor,
-            true_incs: true,
+            strain_method: StrainChoice::default(),
+            calibration: None,
             form_error: None,
         }
     }
@@ -89,28 +78,6 @@ impl NewParticleForm {
             && !self.name.contains('\\');
         let seq_ok = self.seq_idx.map(|i| i < sequences.len()).unwrap_or(false);
         name_ok && seq_ok && self.draw.point_ok()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// View state
-// ---------------------------------------------------------------------------
-
-pub struct ParticleViewState {
-    pub loaded_path: Option<PathBuf>,
-    pub solution: Option<ParticleSolution>,
-    pub plot_type: ParticlePlotType,
-    pub strain_component: StrainComponent,
-}
-
-impl ParticleViewState {
-    fn new() -> Self {
-        Self {
-            loaded_path: None,
-            solution: None,
-            plot_type: ParticlePlotType::default(),
-            strain_component: StrainComponent::default(),
-        }
     }
 }
 
@@ -147,8 +114,9 @@ pub struct ParticleSpawnParams {
     pub sequence_path: PathBuf,
     pub coord: [f64; 2],
     pub track: bool,
-    pub factor: f64,
-    pub true_incs: bool,
+    pub strain_method: StrainChoice,
+    /// Solve in a calibration's units (`None`: px).
+    pub calibration: Option<geopyv_dev::calibration::CameraModel>,
     pub particles_dir: PathBuf,
 }
 
@@ -157,7 +125,7 @@ pub struct ParticleSpawnParams {
 // ---------------------------------------------------------------------------
 
 pub struct ParticleTabState {
-    pub view: ParticleViewState,
+    pub view: FieldViewState,
     pub new_form: NewParticleForm,
     pub image_viewer: ImageViewer,
     pub solve_state: Arc<Mutex<ParticleSolveState>>,
@@ -167,7 +135,7 @@ pub struct ParticleTabState {
 impl ParticleTabState {
     pub fn new() -> Self {
         Self {
-            view: ParticleViewState::new(),
+            view: FieldViewState::for_particles(),
             new_form: NewParticleForm::default(),
             image_viewer: ImageViewer::new(),
             solve_state: Arc::new(Mutex::new(ParticleSolveState::new())),
@@ -227,36 +195,9 @@ impl ParticleTabState {
         let solve_running = self.is_solving();
 
         if mode == crate::main_window::PaneMode::View {
-            // Lazy-load solution.
-            if self.view.loaded_path.as_deref() != selected_path {
-                self.view.loaded_path = selected_path.map(|p| p.to_path_buf());
-                self.view.solution = selected_path.and_then(|p| {
-                    geopyv_dev::io::load(p).ok().and_then(|obj| {
-                        if let GeopyvObject::Particle(s) = obj { Some(s) } else { None }
-                    })
-                });
-            }
-
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(viewer_rect), |ui| {
-                match &self.view.solution {
-                    None => {
-                        ui.painter()
-                            .rect_filled(viewer_rect, 0.0, egui::Color32::from_rgb(15, 15, 15));
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                egui::RichText::new("Select a particle from the list")
-                                    .size(16.0)
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        });
-                    }
-                    Some(_) => {
-                        show_plot(ui, viewer_rect, self.view.plot_type, self.view.strain_component, self.view.solution.as_ref().unwrap());
-                    }
-                }
-            });
-            return None;
+            return self.view.show_central(ui, viewer_rect, selected_path, cache);
         }
+        self.view.cancel_png();
 
         // New mode: reference image with PlacePoint.
         if self.new_form.ref_image_idx.is_none() && !images.is_empty() {
@@ -296,116 +237,11 @@ impl ParticleTabState {
     }
 
     // -----------------------------------------------------------------------
-    // Right pane — view mode (§10.4)
+    // Right pane — view mode: the shared Field/Particle plot panels
     // -----------------------------------------------------------------------
 
-    pub fn show_right_view(&mut self, ui: &mut egui::Ui, selected_path: Option<&Path>) {
-        if self.view.loaded_path.as_deref() != selected_path {
-            self.view.loaded_path = selected_path.map(|p| p.to_path_buf());
-            self.view.solution = selected_path.and_then(|p| {
-                geopyv_dev::io::load(p).ok().and_then(|obj| {
-                    if let GeopyvObject::Particle(s) = obj { Some(s) } else { None }
-                })
-            });
-        }
-
-        let Some(sol) = &self.view.solution else {
-            ui.label(
-                egui::RichText::new("No particle selected")
-                    .size(15.0)
-                    .color(ui.visuals().weak_text_color()),
-            );
-            return;
-        };
-
-        // Metadata.
-        let n_incs = sol.strains.nrows();
-        let final_row = n_incs.saturating_sub(1);
-
-        section_header(ui, "Particle");
-        meta_row(ui, "Increments", &n_incs.to_string());
-        meta_row(ui, "Mesh order", &(sol.warps.ncols() / 6).to_string());
-        if n_incs > 0 {
-            meta_row(ui, "x\u{2080}", &format!("{:.1}", sol.coordinates[[0, 0]]));
-            meta_row(ui, "y\u{2080}", &format!("{:.1}", sol.coordinates[[0, 1]]));
-            meta_row(ui, "\u{03b5}_xx (final)", &format!("{:.4e}", sol.strains[[final_row, 0]]));
-            meta_row(ui, "\u{03b5}_yy (final)", &format!("{:.4e}", sol.strains[[final_row, 1]]));
-            meta_row(
-                ui,
-                "Vol. strain (final)",
-                &format!("{:.4e}", sol.vol_strains[final_row]),
-            );
-        }
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // Plot type selector.
-        section_header(ui, "Plot Type");
-        ui.add_space(3.0);
-
-        ui.radio_value(
-            &mut self.view.plot_type,
-            ParticlePlotType::StrainPath,
-            "Strain path (\u{03b5}\u{2081} vs \u{03b5}\u{2082})",
-        );
-        ui.radio_value(
-            &mut self.view.plot_type,
-            ParticlePlotType::StrainVsIncrement,
-            "Strain component vs increment",
-        );
-
-        if self.view.plot_type == ParticlePlotType::StrainVsIncrement {
-            ui.add_space(2.0);
-            egui::ComboBox::from_id_salt("particle_strain_comp")
-                .selected_text(self.view.strain_component.label())
-                .width(90.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.view.strain_component,
-                        StrainComponent::Exx,
-                        StrainComponent::Exx.label(),
-                    );
-                    ui.selectable_value(
-                        &mut self.view.strain_component,
-                        StrainComponent::Eyy,
-                        StrainComponent::Eyy.label(),
-                    );
-                    ui.selectable_value(
-                        &mut self.view.strain_component,
-                        StrainComponent::Exy,
-                        StrainComponent::Exy.label(),
-                    );
-                });
-        }
-
-        ui.radio_value(
-            &mut self.view.plot_type,
-            ParticlePlotType::VolumetricVsIncrement,
-            "Volumetric strain vs increment",
-        );
-        ui.radio_value(
-            &mut self.view.plot_type,
-            ParticlePlotType::Trajectory,
-            "Trajectory (x, y vs increment)",
-        );
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            ui.add_enabled(
-                false,
-                egui::Button::new("Export PNG").min_size(egui::vec2(80.0, 24.0)),
-            );
-            ui.add_space(4.0);
-            ui.add_enabled(
-                false,
-                egui::Button::new("Export CSV").min_size(egui::vec2(80.0, 24.0)),
-            );
-        });
+    pub fn show_right_view(&mut self, ui: &mut egui::Ui, selected_path: Option<&Path>, out_dir: &Path) {
+        self.view.show_right(ui, selected_path, out_dir);
     }
 
     // -----------------------------------------------------------------------
@@ -417,6 +253,7 @@ impl ParticleTabState {
         ui: &mut egui::Ui,
         images: &[PathBuf],
         sequences: &[PathBuf],
+        calibrations: &[PathBuf],
     ) -> Option<ParticleSpawnParams> {
         if self.is_solving() {
             let (progress, message) = {
@@ -474,11 +311,11 @@ impl ParticleTabState {
             .spacing([8.0, 5.0])
             .min_col_width(72.0)
             .show(ui, |ui| {
-                ui.label(lbl("Name:"));
+                ui.label(lbl("Name:")).on_hover_text(crate::help::tip("Name:"));
                 ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(150.0));
                 ui.end_row();
 
-                ui.label(lbl("Sequence:"));
+                ui.label(lbl("Sequence:")).on_hover_text(crate::help::tip("Sequence:"));
                 let seq_label = form
                     .seq_idx
                     .and_then(|i| sequences.get(i))
@@ -499,7 +336,7 @@ impl ParticleTabState {
                     });
                 ui.end_row();
 
-                ui.label(lbl("Ref image:"));
+                ui.label(lbl("Ref image:")).on_hover_text(crate::help::tip("Ref image:"));
                 let img_label = form
                     .ref_image_idx
                     .and_then(|i| images.get(i))
@@ -565,7 +402,7 @@ impl ParticleTabState {
         ui.add_space(6.0);
 
         // Mode and parameters.
-        section_header(ui, "Mode");
+        section_header(ui, "Description");
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             ui.radio_value(&mut form.lagrangian, true, "Lagrangian");
@@ -577,20 +414,9 @@ impl ParticleTabState {
             .num_columns(2)
             .spacing([8.0, 4.0])
             .min_col_width(72.0)
-            .show(ui, |ui| {
-                ui.label(lbl("Factor:"));
-                let r = ui
-                    .add(egui::TextEdit::singleline(&mut form.factor_text).desired_width(80.0));
-                if r.changed() {
-                    if let Ok(v) = form.factor_text.trim().parse::<f64>() {
-                        form.factor = v;
-                    }
-                }
-                ui.end_row();
-            });
-
-        ui.add_space(3.0);
-        ui.checkbox(&mut form.true_incs, "True increments (logarithmic strain)");
+            .show(ui, |ui| strain_method_row(ui, &mut form.strain_method));
+        ui.add_space(4.0);
+        crate::calibration_tab::calibration_combo(ui, "particle_units", "Units:", "px", calibrations, &mut form.calibration);
 
         ui.add_space(6.0);
         ui.separator();
@@ -618,8 +444,8 @@ impl ParticleTabState {
                     sequence_path: sequences[form.seq_idx.unwrap()].clone(),
                     coord: [pt.x as f64, pt.y as f64],
                     track: form.lagrangian,
-                    factor: form.factor,
-                    true_incs: form.true_incs,
+                    strain_method: form.strain_method,
+                    calibration: form.calibration.as_ref().map(|c| c.1.clone()),
                     particles_dir: PathBuf::new(), // filled in main_window
                 });
                 form.form_error = None;
@@ -629,109 +455,6 @@ impl ParticleTabState {
         spawn
     }
 }
-
-// ---------------------------------------------------------------------------
-// Central plot renderer
-// ---------------------------------------------------------------------------
-
-fn show_plot(
-    ui: &mut egui::Ui,
-    _rect: egui::Rect,
-    plot_type: ParticlePlotType,
-    strain_component: StrainComponent,
-    sol: &ParticleSolution,
-) {
-    match plot_type {
-        ParticlePlotType::StrainPath => {
-            let points: Vec<[f64; 2]> = (0..sol.strains.nrows())
-                .map(|i| {
-                    let eps_xx = sol.strains[[i, 0]];
-                    let eps_yy = sol.strains[[i, 1]];
-                    let eps_xy = sol.strains[[i, 5]];
-                    let mean = (eps_xx + eps_yy) / 2.0;
-                    let dev =
-                        (((eps_xx - eps_yy) / 2.0).powi(2) + eps_xy.powi(2)).sqrt();
-                    [mean + dev, mean - dev]
-                })
-                .collect();
-            Plot::new("particle_strain_path")
-                .legend(Legend::default())
-                .x_axis_label("\u{03b5}\u{2081}")
-                .y_axis_label("\u{03b5}\u{2082}")
-                .show(ui, |plot_ui| {
-                    plot_ui.line(
-                        Line::new(PlotPoints::from(points))
-                            .name("Strain path")
-                            .color(egui::Color32::from_rgb(70, 150, 255)),
-                    );
-                });
-        }
-
-        ParticlePlotType::StrainVsIncrement => {
-            let col = strain_component.col();
-            let n = sol.strains.nrows();
-            let points: Vec<[f64; 2]> = (0..n)
-                .map(|i| [i as f64, sol.strains[[i, col]]])
-                .collect();
-            Plot::new("particle_strain_inc")
-                .legend(Legend::default())
-                .x_axis_label("Increment")
-                .y_axis_label(strain_component.label())
-                .show(ui, |plot_ui| {
-                    plot_ui.line(
-                        Line::new(PlotPoints::from(points))
-                            .name(strain_component.label())
-                            .color(egui::Color32::from_rgb(70, 150, 255)),
-                    );
-                });
-        }
-
-        ParticlePlotType::VolumetricVsIncrement => {
-            let n = sol.vol_strains.len();
-            let points: Vec<[f64; 2]> =
-                (0..n).map(|i| [i as f64, sol.vol_strains[i]]).collect();
-            Plot::new("particle_vol_strain")
-                .legend(Legend::default())
-                .x_axis_label("Increment")
-                .y_axis_label("Vol. strain")
-                .show(ui, |plot_ui| {
-                    plot_ui.line(
-                        Line::new(PlotPoints::from(points))
-                            .name("Vol. strain")
-                            .color(egui::Color32::from_rgb(70, 150, 255)),
-                    );
-                });
-        }
-
-        ParticlePlotType::Trajectory => {
-            let n = sol.coordinates.nrows();
-            let x_pts: Vec<[f64; 2]> =
-                (0..n).map(|i| [i as f64, sol.coordinates[[i, 0]]]).collect();
-            let y_pts: Vec<[f64; 2]> =
-                (0..n).map(|i| [i as f64, sol.coordinates[[i, 1]]]).collect();
-            Plot::new("particle_traj")
-                .legend(Legend::default())
-                .x_axis_label("Increment")
-                .y_axis_label("Position (px)")
-                .show(ui, |plot_ui| {
-                    plot_ui.line(
-                        Line::new(PlotPoints::from(x_pts))
-                            .name("x")
-                            .color(egui::Color32::from_rgb(70, 150, 255)),
-                    );
-                    plot_ui.line(
-                        Line::new(PlotPoints::from(y_pts))
-                            .name("y")
-                            .color(egui::Color32::from_rgb(255, 130, 70)),
-                    );
-                });
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Progress overlay
-// ---------------------------------------------------------------------------
 
 fn show_progress_overlay(
     ui: &mut egui::Ui,
@@ -827,11 +550,7 @@ fn run_solve(
 
     let mesh_order = seq_sol.mesh_order;
     let initial_warp = vec![0.0f64; 6 * mesh_order as usize];
-    let cfg = ParticleConfig {
-        factor: params.factor,
-        true_incs: params.true_incs,
-        ..Default::default()
-    };
+    let cfg = ParticleConfig { strain_method: params.strain_method.core(), ..Default::default() };
 
     let source = ParticleSource::Sequence(Arc::new(seq_sol));
     let mut particle = match Particle::new(source, params.coord, &initial_warp, 1.0, params.track) {
@@ -851,12 +570,12 @@ fn run_solve(
 
     set_progress(&state, 0.1, "Solving\u{2026}");
 
-    if let Err(e) = particle.solve(&cfg, None) {
+    if let Err(e) = particle.solve(&cfg, params.calibration.as_ref()) {
         set_error(&state, format!("Solve error: {e}"));
         return;
     }
 
-    let solution = particle.finalize(&cfg);
+    let solution = particle.finalize(&cfg, params.calibration.as_ref());
 
     set_progress(&state, 1.0, "Done");
     if let Ok(mut s) = state.lock() {
@@ -879,18 +598,5 @@ fn section_header(ui: &mut egui::Ui, label: &str) {
             .size(15.0)
             .color(ui.visuals().weak_text_color()),
     );
-    ui.add_space(2.0);
-}
-
-fn meta_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(format!("{label}:"))
-                .size(16.0)
-                .color(ui.visuals().weak_text_color()),
-        );
-        ui.label(egui::RichText::new(value).size(15.0));
-    });
     ui.add_space(2.0);
 }

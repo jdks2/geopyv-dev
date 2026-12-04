@@ -1,135 +1,91 @@
-//! PyO3 wrapper for `geopyv_dev::speckle`.
+//! PyO3 wrapper for `geopyv_dev::speckle`: the generic `Speckle` image
+//! generator, its materials (`gp.speckle.material`) and deformations
+//! (`gp.speckle.deformation`).
 
 use std::sync::Arc;
 
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
-use pyo3::exceptions::{PyKeyError, PyValueError};
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray2};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3_stub_gen::derive::*;
+use numpy::PyArrayMethods;
 use pyo3::types::PyDict;
 
+use geopyv_dev::displacement::PointDisplacement;
+use geopyv_dev::mesh::Texture;
+use geopyv_dev::soil::{SoilConfig, SoilKind};
 use geopyv_dev::speckle::{GrainOverlap, GrainRotation, GrainShape, Progression, ScaleType, ShearBandOption, Speckle, WarpMode};
-
 
 use crate::Error;
 
-// ---------------------------------------------------------------------------
-// Dict-extraction helpers
-// ---------------------------------------------------------------------------
-
-fn req<'py, T: pyo3::FromPyObject<'py>>(
-    d: &Bound<'py, PyDict>,
-    key: &str,
-) -> PyResult<T> {
-    d.get_item(key)?
-        .ok_or_else(|| PyKeyError::new_err(format!("missing key '{key}'")))?
-        .extract::<T>()
-}
-
-fn opt<'py, T: pyo3::FromPyObject<'py>>(
-    d: &Bound<'py, PyDict>,
-    key: &str,
-) -> PyResult<Option<T>> {
-    match d.get_item(key)? {
-        Some(v) if !v.is_none() => Ok(Some(v.extract::<T>()?)),
-        _ => Ok(None),
-    }
+fn value_error(m: impl Into<String>) -> PyErr {
+    PyValueError::new_err(m.into())
 }
 
 // ---------------------------------------------------------------------------
-// PySpeckle
+// Materials
 // ---------------------------------------------------------------------------
 
-
-/// A `soil_properties=` argument (Subset, Mesh, Sequence): the dict parsed as
-/// `parse_soil` does, image-only keys ignored; `None` stays `None`.
-pub(crate) fn soil_properties_arg(d: Option<&Bound<'_, PyDict>>) -> PyResult<Option<geopyv_dev::soil::SoilConfig>> {
-    let Some(d) = d else { return Ok(None) };
-    let kind: String = d
-        .get_item("soil")?
-        .ok_or_else(|| PyValueError::new_err("soil_properties needs 'soil': 'clay' or 'sand'"))?
-        .extract()?;
-    Ok(Some(parse_soil(d, &kind, false)?))
-}
-
-/// The `soil_properties` getter's dict (the grain and brightness settings).
-pub(crate) fn soil_properties_dict<'py>(py: Python<'py>, c: &geopyv_dev::soil::SoilConfig) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new_bound(py);
-    d.set_item("soil", match c.kind { geopyv_dev::soil::SoilKind::Clay => "clay", geopyv_dev::soil::SoilKind::Sand => "sand" })?;
-    d.set_item("grains", if c.psd.is_empty() && c.aspect_ratio_sd == 0.0 { "uniform" } else { "distribution" })?;
-    if !c.psd.is_empty() {
-        d.set_item("psd", c.psd.iter().map(|r| r.to_vec()).collect::<Vec<_>>())?;
-    }
-    for (k, v) in [("d_p", c.d_p), ("aspect_ratio", c.aspect_ratio), ("aspect_ratio_sd", c.aspect_ratio_sd),
-                   ("matrix_brightness", c.matrix_brightness), ("matrix_spread", c.matrix_spread),
-                   ("seed_brightness", c.seed_brightness), ("seed_spread", c.seed_spread), ("asr", c.asr)] {
-        d.set_item(k, v)?;
-    }
-    Ok(d)
-}
-
-/// Soil settings from a dict (`gp.Speckle`'s soil `speckle_cfg`, or a subset's
-/// `soil_properties`), validated. `image_keys`: read the image-generation keys
-/// (`depth_layers`, `pattern_size`, `blur`, and the brightness inside grains:
-/// `grain_tilt`, `grain_dome`, `grain_rim`, `grain_texture`, `texture_size`); otherwise they are ignored, as is
-/// any other key not about the soil.
-pub(crate) fn parse_soil(cfg: &Bound<'_, PyDict>, kind: &str, image_keys: bool) -> PyResult<geopyv_dev::soil::SoilConfig> {
-    for k in ["shape", "cluster_n", "rotation", "overlap", "coverage", "grain_brightness", "grain_spread", "pattern_strength", "depth_dimming", "grain", "grain_size", "grain_size_spread", "aspect", "roundness"] {
-        if cfg.contains(k)? {
-            return Err(PyValueError::new_err(format!(
-                "'{k}' does not apply to soil images (brightness: matrix_brightness / matrix_spread, \
-                 seed_brightness / seed_spread, asr; grains: psd, d_p, aspect_ratio / aspect_ratio_sd, \
-                 outlines)")));
-        }
-    }
-    for k in ["sphericity", "sphericity_sd"] {
-        if cfg.contains(k)? {
-            return Err(PyValueError::new_err(format!(
-                "'{k}' is no longer a soil setting: a QicPic sphericity is set mostly by fine roughness and \
-                 pixel steps, not by the outline a camera sees. Give the grains' aspect_ratio / aspect_ratio_sd, \
-                 and optionally outlines=<QicPic particle report .docx> for the sand's own outline statistics")));
-        }
-    }
-    let m: f64 = req(cfg, "matrix_brightness")?;
-    let sb: f64 = req(cfg, "seed_brightness")?;
-    let asr: f64 = req(cfg, "asr")?;
+/// The soil settings shared by `Sand` and `Clay`, checked.
+#[allow(clippy::too_many_arguments)]
+fn soil_config(
+    py: Python<'_>,
+    kind: SoilKind,
+    matrix_brightness: f64,
+    artificial_seeding_brightness: f64,
+    artificial_seeding_ratio: f64,
+    matrix_spread: Option<f64>,
+    artificial_seeding_spread: f64,
+    grain_sizes: &str,
+    particle_size_distribution: Option<Vec<Vec<f64>>>,
+    d_p: f64,
+    aspect_ratio: Option<f64>,
+    aspect_ratio_std: Option<f64>,
+    outline_report: Option<&str>,
+    lens_blur: f64,
+    grain_tilt: f64,
+    grain_dome: f64,
+    grain_rim: f64,
+    grain_texture: f64,
+    grain_texture_size: f64,
+) -> PyResult<SoilConfig> {
+    let (m, sb, asr) = (matrix_brightness, artificial_seeding_brightness, artificial_seeding_ratio);
     let mut c = match kind {
-        "clay" => geopyv_dev::soil::SoilConfig::clay(m, sb, asr),
-        "sand" => geopyv_dev::soil::SoilConfig::sand(m, sb, asr),
-        other => return Err(PyValueError::new_err(format!("soil must be 'clay' or 'sand', got {other:?}"))),
+        SoilKind::Clay => SoilConfig::clay(m, sb, asr),
+        SoilKind::Sand => SoilConfig::sand(m, sb, asr),
     };
-    if let Some(v) = opt(cfg, "matrix_spread")? { c.matrix_spread = v; }
-    if let Some(v) = opt(cfg, "seed_spread")? { c.seed_spread = v; }
-    let grains = opt::<String>(cfg, "grains")?.unwrap_or_else(|| "uniform".into());
-    match grains.as_str() {
+    if let Some(v) = matrix_spread { c.matrix_spread = v; }
+    c.seed_spread = artificial_seeding_spread;
+    let distribution = match grain_sizes {
         "uniform" => {
-            for k in ["psd", "aspect_ratio_sd"] {
-                if cfg.contains(k)? {
-                    return Err(PyValueError::new_err(format!("'{k}' needs grains=\"distribution\"")));
-                }
+            if particle_size_distribution.is_some() || aspect_ratio_std.is_some() {
+                return Err(value_error("particle_size_distribution and aspect_ratio_std need grain_sizes=\"distribution\""));
             }
+            false
         }
         "distribution" => {
-            if !cfg.contains("psd")? {
-                return Err(PyValueError::new_err("grains=\"distribution\" needs psd"));
+            if particle_size_distribution.is_none() {
+                return Err(value_error("grain_sizes=\"distribution\" needs particle_size_distribution"));
             }
+            true
         }
-        other => return Err(PyValueError::new_err(format!(
-            "grains must be 'uniform' or 'distribution', got {other:?}"))),
-    }
-    if let Some(rows) = opt::<Vec<Vec<f64>>>(cfg, "psd")? {
+        other => return Err(value_error(format!("grain_sizes must be 'uniform' or 'distribution', got {other:?}"))),
+    };
+    if let Some(rows) = particle_size_distribution {
         c.psd = rows
             .into_iter()
-            .map(|r| <[f64; 2]>::try_from(r.as_slice()).map_err(|_| PyValueError::new_err("psd must be an (n, 2) array of size, % passing")))
+            .map(|r| <[f64; 2]>::try_from(r.as_slice())
+                .map_err(|_| value_error("particle_size_distribution must be an (n, 2) array of size, % passing")))
             .collect::<PyResult<_>>()?;
     }
-    if let Some(v) = opt(cfg, "d_p")? { c.d_p = v; }
+    c.d_p = d_p;
     // a QicPic particle report: the sand's own outline statistics, and its
     // aspect ratio where not given
-    if let Some(path) = cfg.get_item("outlines")?.filter(|v| !v.is_none()) {
-        let st = cfg.py().import_bound("geopyv_dev._qicpic")?.call_method1("calibrate", (path,))?;
+    if let Some(path) = outline_report {
+        let st = py.import_bound("geopyv_dev._qicpic")?.call_method1("calibrate", (path,))?;
         let st = st.downcast::<PyDict>()?;
-        let get = |k: &str| -> PyResult<Bound<'_, pyo3::PyAny>> {
-            st.get_item(k)?.ok_or_else(|| PyValueError::new_err(format!("outline statistics lack {k:?}")))
+        let get = |k: &str| -> PyResult<Bound<'_, PyAny>> {
+            st.get_item(k)?.ok_or_else(|| value_error(format!("outline statistics lack {k:?}")))
         };
         c.outlines = Some(geopyv_dev::soil::OutlineStats {
             irregularity: get("irregularity")?.extract()?,
@@ -139,389 +95,981 @@ pub(crate) fn parse_soil(cfg: &Bound<'_, PyDict>, kind: &str, image_keys: bool) 
             dent: get("dent")?.extract()?,
         });
         c.aspect_ratio = get("aspect_ratio")?.extract()?;
-        if grains == "distribution" {
+        if distribution {
             c.aspect_ratio_sd = get("aspect_ratio_sd")?.extract()?;
         }
     }
-    if let Some(v) = opt(cfg, "aspect_ratio")? { c.aspect_ratio = v; }
-    if let Some(v) = opt(cfg, "aspect_ratio_sd")? { c.aspect_ratio_sd = v; }
-    if image_keys {
-        if let Some(v) = opt(cfg, "depth_layers")? { c.depth_layers = v; }
-        if let Some(v) = opt(cfg, "pattern_size")? { c.pattern_size = v; }
-        if let Some(v) = opt(cfg, "blur")? { c.blur = v; }
-        if let Some(v) = opt(cfg, "grain_tilt")? { c.grain_tilt = v; }
-        if let Some(v) = opt(cfg, "grain_dome")? { c.grain_dome = v; }
-        if let Some(v) = opt(cfg, "grain_rim")? { c.grain_rim = v; }
-        if let Some(v) = opt(cfg, "grain_texture")? { c.grain_texture = v; }
-        if let Some(v) = opt(cfg, "texture_size")? { c.texture_size = v; }
-    }
-    c.validate().map_err(|e| PyValueError::new_err(e.to_string()))?;
+    if let Some(v) = aspect_ratio { c.aspect_ratio = v; }
+    if let Some(v) = aspect_ratio_std { c.aspect_ratio_sd = v; }
+    c.blur = lens_blur;
+    c.grain_tilt = grain_tilt;
+    c.grain_dome = grain_dome;
+    c.grain_rim = grain_rim;
+    c.grain_texture = grain_texture;
+    c.texture_size = grain_texture_size;
+    c.validate().map_err(|e| value_error(e.to_string()))?;
     Ok(c)
 }
 
+fn grain_sizes_name(c: &SoilConfig) -> &'static str {
+    if c.psd.is_empty() && c.aspect_ratio_sd == 0.0 { "uniform" } else { "distribution" }
+}
+
+fn psd_rows(c: &SoilConfig) -> Option<Vec<[f64; 2]>> {
+    (!c.psd.is_empty()).then(|| c.psd.clone())
+}
+
+/// Sand: packed grains in layers, a share of them dyed (artificial seeding);
+/// the nearest grain is seen.
+///
+/// Parameters
+/// ----------
+/// matrix_brightness : float
+///     Average brightness of the natural sand grains, grey levels 0-255.
+/// artificial_seeding_brightness : float
+///     Average brightness of the dyed grains.
+/// artificial_seeding_ratio : float
+///     Chance that a grain is dyed, 0 to 1.
+/// matrix_spread : float, optional
+///     Grain-to-grain spread of the natural grains, a fraction of
+///     ``matrix_brightness``. Default 0.15.
+/// artificial_seeding_spread : float, optional
+///     Grain-to-grain spread of the dyed grains, a fraction of
+///     ``artificial_seeding_brightness``. Default 0.09.
+/// grain_sizes : {"uniform", "distribution"}, optional
+///     ``"uniform"`` (default): every grain ``d_p`` and ``aspect_ratio``;
+///     ``"distribution"``: sizes from ``particle_size_distribution`` and
+///     aspect ratios spread by ``aspect_ratio_std``.
+/// particle_size_distribution : array (n, 2), optional
+///     Cumulative size curve: particle size (any length unit; EQPC) and %
+///     by mass passing, sizes increasing. A full curve or a few points such
+///     as x10, x50 and x90 (extended log-normally past its ends).
+/// d_p : float, optional
+///     Median particle diameter (x50) / pixel size. Default 6.
+/// aspect_ratio : float, optional
+///     Narrowest / widest width, <= 1 (the mean with ``"distribution"``).
+///     Default 1, or the ``outline_report``'s.
+/// aspect_ratio_std : float, optional
+///     Its standard deviation over the grains (``"distribution"`` only).
+/// outline_report : str, optional
+///     Path to a QicPic particle report (.docx): the sand's own outline
+///     statistics (and aspect ratio unless given). Without it, those of
+///     Leighton Buzzard sand.
+/// depth_layers : int, optional
+///     Number of grain layers; deeper grains show through gaps. Default 6.
+/// lens_blur : float, optional
+///     Lens blur width (px) over the whole image; 0 (default) for none.
+/// grain_tilt, grain_dome, grain_rim, grain_texture : float, optional
+///     Brightness inside each grain, fractions of its brightness (defaults
+///     0.14, 0.17, 0, 0.085; 0 turns each off): brighter towards one side,
+///     spread of the change from edge to centre, darker at the edge, and a
+///     patchy texture.
+/// grain_texture_size : float, optional
+///     Feature size of that texture, grain diameters. Default 0.10.
+/// rigid_grains : bool, optional
+///     ``True`` (default): each grain keeps its shape and turns with the
+///     material; ``False``: each grain is stretched with the material at its
+///     centre.
+#[gen_stub_pyclass]
+#[pyclass(name = "Sand", module = "geopyv_dev.speckle.material")]
+#[derive(Clone)]
+pub struct PySand {
+    pub(crate) config: SoilConfig,
+    pub(crate) rigid_grains: bool,
+    pub(crate) outline_report: Option<String>,
+}
+
+#[gen_stub_pymethods]
+
+#[pymethods]
+impl PySand {
+    #[new]
+    #[pyo3(signature = (matrix_brightness, artificial_seeding_brightness, artificial_seeding_ratio, *,
+                        matrix_spread=0.15, artificial_seeding_spread=0.09, grain_sizes="uniform",
+                        particle_size_distribution=None, d_p=6.0, aspect_ratio=None, aspect_ratio_std=None,
+                        outline_report=None, depth_layers=6, lens_blur=0.0, grain_tilt=0.14, grain_dome=0.17,
+                        grain_rim=0.0, grain_texture=0.085, grain_texture_size=0.10, rigid_grains=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        matrix_brightness: f64,
+        artificial_seeding_brightness: f64,
+        artificial_seeding_ratio: f64,
+        matrix_spread: f64,
+        artificial_seeding_spread: f64,
+        grain_sizes: &str,
+        particle_size_distribution: Option<Vec<Vec<f64>>>,
+        d_p: f64,
+        aspect_ratio: Option<f64>,
+        aspect_ratio_std: Option<f64>,
+        outline_report: Option<String>,
+        depth_layers: usize,
+        lens_blur: f64,
+        grain_tilt: f64,
+        grain_dome: f64,
+        grain_rim: f64,
+        grain_texture: f64,
+        grain_texture_size: f64,
+        rigid_grains: bool,
+    ) -> PyResult<Self> {
+        let mut config = soil_config(
+            py, SoilKind::Sand, matrix_brightness, artificial_seeding_brightness, artificial_seeding_ratio,
+            Some(matrix_spread), artificial_seeding_spread, grain_sizes, particle_size_distribution, d_p,
+            aspect_ratio, aspect_ratio_std, outline_report.as_deref(), lens_blur, grain_tilt, grain_dome,
+            grain_rim, grain_texture, grain_texture_size,
+        )?;
+        config.depth_layers = depth_layers;
+        config.validate().map_err(|e| value_error(e.to_string()))?;
+        Ok(PySand { config, rigid_grains, outline_report })
+    }
+
+    /// Average brightness of the natural sand grains, grey levels 0-255.
+    #[getter] fn matrix_brightness(&self) -> f64 { self.config.matrix_brightness }
+    /// Average brightness of the dyed grains.
+    #[getter] fn artificial_seeding_brightness(&self) -> f64 { self.config.seed_brightness }
+    /// Chance that a grain is dyed, 0 to 1.
+    #[getter] fn artificial_seeding_ratio(&self) -> f64 { self.config.asr }
+    /// Grain-to-grain spread of the natural grains, a fraction of
+    /// ``matrix_brightness``. Default 0.15.
+    #[getter] fn matrix_spread(&self) -> f64 { self.config.matrix_spread }
+    /// Grain-to-grain spread of the dyed grains, a fraction of
+    /// ``artificial_seeding_brightness``. Default 0.09.
+    #[getter] fn artificial_seeding_spread(&self) -> f64 { self.config.seed_spread }
+    /// ``"uniform"`` (default): every grain ``d_p`` and ``aspect_ratio``;
+    /// ``"distribution"``: sizes from ``particle_size_distribution`` and
+    /// aspect ratios spread by ``aspect_ratio_std``.
+    #[getter] fn grain_sizes(&self) -> &'static str { grain_sizes_name(&self.config) }
+    /// Cumulative size curve: particle size (any length unit; EQPC) and %
+    /// by mass passing, sizes increasing. A full curve or a few points such
+    /// as x10, x50 and x90 (extended log-normally past its ends).
+    #[getter] fn particle_size_distribution(&self) -> Option<Vec<[f64; 2]>> { psd_rows(&self.config) }
+    /// Median particle diameter (x50) / pixel size. Default 6.
+    #[getter] fn d_p(&self) -> f64 { self.config.d_p }
+    /// Narrowest / widest width, <= 1 (the mean with ``"distribution"``).
+    /// Default 1, or the ``outline_report``'s.
+    #[getter] fn aspect_ratio(&self) -> f64 { self.config.aspect_ratio }
+    /// Its standard deviation over the grains (``"distribution"`` only).
+    #[getter] fn aspect_ratio_std(&self) -> f64 { self.config.aspect_ratio_sd }
+    /// Path to a QicPic particle report (.docx): the sand's own outline
+    /// statistics (and aspect ratio unless given). Without it, those of
+    /// Leighton Buzzard sand.
+    #[getter] fn outline_report(&self) -> Option<String> { self.outline_report.clone() }
+    /// Number of grain layers; deeper grains show through gaps. Default 6.
+    #[getter] fn depth_layers(&self) -> usize { self.config.depth_layers }
+    /// Lens blur width (px) over the whole image; 0 (default) for none.
+    /// grain_tilt, grain_dome, grain_rim, grain_texture : float, optional
+    /// Brightness inside each grain, fractions of its brightness (defaults
+    /// 0.14, 0.17, 0, 0.085; 0 turns each off): brighter towards one side,
+    /// spread of the change from edge to centre, darker at the edge, and a
+    /// patchy texture.
+    #[getter] fn lens_blur(&self) -> f64 { self.config.blur }
+    /// Brightness rise towards one side of each grain, a fraction of its brightness (0: off).
+    #[getter] fn grain_tilt(&self) -> f64 { self.config.grain_tilt }
+    /// Spread of each grain's brightness from edge to centre, a fraction of its brightness (0: off).
+    #[getter] fn grain_dome(&self) -> f64 { self.config.grain_dome }
+    /// Darkening at each grain's edge, a fraction of its brightness (0: off).
+    #[getter] fn grain_rim(&self) -> f64 { self.config.grain_rim }
+    /// Strength of each grain's patchy texture, a fraction of its brightness (0: off).
+    #[getter] fn grain_texture(&self) -> f64 { self.config.grain_texture }
+    /// Feature size of that texture, grain diameters. Default 0.10.
+    #[getter] fn grain_texture_size(&self) -> f64 { self.config.texture_size }
+    /// ``True`` (default): each grain keeps its shape and turns with the
+    /// material; ``False``: each grain is stretched with the material at its
+    /// centre.
+    #[getter] fn rigid_grains(&self) -> bool { self.rigid_grains }
+
+    fn __repr__(&self) -> String {
+        format!("Sand(matrix_brightness={}, artificial_seeding_brightness={}, artificial_seeding_ratio={}, d_p={})",
+                self.config.matrix_brightness, self.config.seed_brightness, self.config.asr, self.config.d_p)
+    }
+}
+
+/// Clay: dyed sand grains (artificial seeding) on a clay matrix whose own
+/// fine pattern deforms with the clay. The grains keep their shape.
+///
+/// Parameters as for ``Sand``, except: ``artificial_seeding_ratio`` is the
+/// share of the image covered by dyed grains (below 0.55);
+/// ``matrix_spread`` (default 0.05) is the strength of the clay's own
+/// pattern; ``matrix_pattern_size`` (default 10 px) its feature size; there
+/// is no ``depth_layers`` or ``rigid_grains``.
+#[gen_stub_pyclass]
+#[pyclass(name = "Clay", module = "geopyv_dev.speckle.material")]
+#[derive(Clone)]
+pub struct PyClay {
+    pub(crate) config: SoilConfig,
+    pub(crate) outline_report: Option<String>,
+}
+
+#[gen_stub_pymethods]
+
+#[pymethods]
+impl PyClay {
+    #[new]
+    #[pyo3(signature = (matrix_brightness, artificial_seeding_brightness, artificial_seeding_ratio, *,
+                        matrix_spread=0.05, artificial_seeding_spread=0.09, grain_sizes="uniform",
+                        particle_size_distribution=None, d_p=6.0, aspect_ratio=None, aspect_ratio_std=None,
+                        outline_report=None, matrix_pattern_size=10.0, lens_blur=0.0, grain_tilt=0.14,
+                        grain_dome=0.17, grain_rim=0.0, grain_texture=0.085, grain_texture_size=0.10))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        matrix_brightness: f64,
+        artificial_seeding_brightness: f64,
+        artificial_seeding_ratio: f64,
+        matrix_spread: f64,
+        artificial_seeding_spread: f64,
+        grain_sizes: &str,
+        particle_size_distribution: Option<Vec<Vec<f64>>>,
+        d_p: f64,
+        aspect_ratio: Option<f64>,
+        aspect_ratio_std: Option<f64>,
+        outline_report: Option<String>,
+        matrix_pattern_size: f64,
+        lens_blur: f64,
+        grain_tilt: f64,
+        grain_dome: f64,
+        grain_rim: f64,
+        grain_texture: f64,
+        grain_texture_size: f64,
+    ) -> PyResult<Self> {
+        let mut config = soil_config(
+            py, SoilKind::Clay, matrix_brightness, artificial_seeding_brightness, artificial_seeding_ratio,
+            Some(matrix_spread), artificial_seeding_spread, grain_sizes, particle_size_distribution, d_p,
+            aspect_ratio, aspect_ratio_std, outline_report.as_deref(), lens_blur, grain_tilt, grain_dome,
+            grain_rim, grain_texture, grain_texture_size,
+        )?;
+        config.pattern_size = matrix_pattern_size;
+        config.validate().map_err(|e| value_error(e.to_string()))?;
+        Ok(PyClay { config, outline_report })
+    }
+
+    /// Average brightness of the natural sand grains, grey levels 0-255.
+    #[getter] fn matrix_brightness(&self) -> f64 { self.config.matrix_brightness }
+    /// Average brightness of the dyed grains.
+    #[getter] fn artificial_seeding_brightness(&self) -> f64 { self.config.seed_brightness }
+    /// Share of the image covered by dyed grains (below 0.55).
+    #[getter] fn artificial_seeding_ratio(&self) -> f64 { self.config.asr }
+    /// Strength of the clay's own fine pattern. Default 0.05.
+    #[getter] fn matrix_spread(&self) -> f64 { self.config.matrix_spread }
+    /// Grain-to-grain spread of the dyed grains, a fraction of
+    /// ``artificial_seeding_brightness``. Default 0.09.
+    #[getter] fn artificial_seeding_spread(&self) -> f64 { self.config.seed_spread }
+    /// ``"uniform"`` (default): every grain ``d_p`` and ``aspect_ratio``;
+    /// ``"distribution"``: sizes from ``particle_size_distribution`` and
+    /// aspect ratios spread by ``aspect_ratio_std``.
+    #[getter] fn grain_sizes(&self) -> &'static str { grain_sizes_name(&self.config) }
+    /// Cumulative size curve: particle size (any length unit; EQPC) and %
+    /// by mass passing, sizes increasing. A full curve or a few points such
+    /// as x10, x50 and x90 (extended log-normally past its ends).
+    #[getter] fn particle_size_distribution(&self) -> Option<Vec<[f64; 2]>> { psd_rows(&self.config) }
+    /// Median particle diameter (x50) / pixel size. Default 6.
+    #[getter] fn d_p(&self) -> f64 { self.config.d_p }
+    /// Narrowest / widest width, <= 1 (the mean with ``"distribution"``).
+    /// Default 1, or the ``outline_report``'s.
+    #[getter] fn aspect_ratio(&self) -> f64 { self.config.aspect_ratio }
+    /// Its standard deviation over the grains (``"distribution"`` only).
+    #[getter] fn aspect_ratio_std(&self) -> f64 { self.config.aspect_ratio_sd }
+    /// Path to a QicPic particle report (.docx): the sand's own outline
+    /// statistics (and aspect ratio unless given). Without it, those of
+    /// Leighton Buzzard sand.
+    #[getter] fn outline_report(&self) -> Option<String> { self.outline_report.clone() }
+    /// Feature size of the clay's own pattern, px. Default 10.
+    #[getter] fn matrix_pattern_size(&self) -> f64 { self.config.pattern_size }
+    /// Lens blur width (px) over the whole image; 0 (default) for none.
+    /// grain_tilt, grain_dome, grain_rim, grain_texture : float, optional
+    /// Brightness inside each grain, fractions of its brightness (defaults
+    /// 0.14, 0.17, 0, 0.085; 0 turns each off): brighter towards one side,
+    /// spread of the change from edge to centre, darker at the edge, and a
+    /// patchy texture.
+    #[getter] fn lens_blur(&self) -> f64 { self.config.blur }
+    /// Brightness rise towards one side of each grain, a fraction of its brightness (0: off).
+    #[getter] fn grain_tilt(&self) -> f64 { self.config.grain_tilt }
+    /// Spread of each grain's brightness from edge to centre, a fraction of its brightness (0: off).
+    #[getter] fn grain_dome(&self) -> f64 { self.config.grain_dome }
+    /// Darkening at each grain's edge, a fraction of its brightness (0: off).
+    #[getter] fn grain_rim(&self) -> f64 { self.config.grain_rim }
+    /// Strength of each grain's patchy texture, a fraction of its brightness (0: off).
+    #[getter] fn grain_texture(&self) -> f64 { self.config.grain_texture }
+    /// Feature size of that texture, grain diameters. Default 0.10.
+    #[getter] fn grain_texture_size(&self) -> f64 { self.config.texture_size }
+
+    fn __repr__(&self) -> String {
+        format!("Clay(matrix_brightness={}, artificial_seeding_brightness={}, artificial_seeding_ratio={}, d_p={})",
+                self.config.matrix_brightness, self.config.seed_brightness, self.config.asr, self.config.d_p)
+    }
+}
+
+/// Synthetic speckle: Gaussian grains on a black background. Kept for
+/// comparison; prefer ``Sand`` or ``Clay``.
+///
+/// Parameters
+/// ----------
+/// grain_radius : float
+///     Grain size, px: each grain is ``exp(-r^2 / s^2)`` with
+///     ``s = grain_radius / 2``.
+/// n_grains : int, optional
+///     Number of grains, placed at random (they may overlap). Give this or
+///     ``coverage``.
+/// coverage : float, optional
+///     Place grains so that none overlap, adding them at random until this
+///     share of the image is covered.
+/// rigid_grains : bool, optional
+///     ``True`` (default): each grain keeps its shape and only its centre
+///     moves (it turns with the material when not round). ``False``: each
+///     grain is drawn through the deformation at its centre, so a uniform
+///     deformation gives exactly the warped reference image (round,
+///     overlapping grains only).
+/// grain_shape : {"round", "ellipse"}, optional
+///     Default ``"round"``.
+/// aspect_ratio : float, optional
+///     Narrowest / widest width (< 1) of ``"ellipse"`` grains (required
+///     there); random orientation, the round grain's area.
+/// grain_rotation : {"material", "none"}, optional
+///     Whether a non-round grain turns with the material at its centre.
+///     Default ``"material"``.
+/// grain_overlap : {"add", "opaque"}, optional
+///     ``"add"`` (default): overlapping grains add, clipped at 255;
+///     ``"opaque"``: each grain has a random depth and a pixel shows the
+///     topmost grain covering it.
+#[gen_stub_pyclass]
+#[pyclass(name = "Synthetic", module = "geopyv_dev.speckle.material")]
+#[derive(Clone)]
+pub struct PySynthetic {
+    grain_radius: f64,
+    n_grains: Option<usize>,
+    coverage: Option<f64>,
+    rigid_grains: bool,
+    grain_shape: GrainShape,
+    grain_rotation: GrainRotation,
+    grain_overlap: GrainOverlap,
+}
+
+#[gen_stub_pymethods]
+
+#[pymethods]
+impl PySynthetic {
+    #[new]
+    #[pyo3(signature = (grain_radius, n_grains=None, *, coverage=None, rigid_grains=true, grain_shape="round",
+                        aspect_ratio=None, grain_rotation="material", grain_overlap="add"))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        grain_radius: f64,
+        n_grains: Option<usize>,
+        coverage: Option<f64>,
+        rigid_grains: bool,
+        grain_shape: &str,
+        aspect_ratio: Option<f64>,
+        grain_rotation: &str,
+        grain_overlap: &str,
+    ) -> PyResult<Self> {
+        if !(grain_radius > 0.0) {
+            return Err(value_error("grain_radius must be > 0"));
+        }
+        match (n_grains, coverage) {
+            (Some(0), _) => return Err(value_error("n_grains must be >= 1")),
+            (Some(_), None) | (None, Some(_)) => {}
+            _ => return Err(value_error("give n_grains or coverage, not both")),
+        }
+        if let Some(c) = coverage {
+            if !(c > 0.0 && c < 1.0) {
+                return Err(value_error("coverage must be between 0 and 1"));
+            }
+        }
+        let grain_shape = match (grain_shape, aspect_ratio) {
+            ("round", None) => GrainShape::Round,
+            ("round", Some(_)) => return Err(value_error("aspect_ratio applies to grain_shape=\"ellipse\" only")),
+            ("ellipse", Some(a)) if a > 0.0 && a <= 1.0 => GrainShape::Ellipse { aspect: 1.0 / a },
+            ("ellipse", Some(_)) => return Err(value_error("aspect_ratio must be in (0, 1]")),
+            ("ellipse", None) => return Err(value_error("grain_shape=\"ellipse\" needs aspect_ratio")),
+            (other, _) => return Err(value_error(format!("grain_shape must be 'round' or 'ellipse', got {other:?}"))),
+        };
+        let grain_rotation = match grain_rotation {
+            "material" => GrainRotation::Material,
+            "none" => GrainRotation::None,
+            other => return Err(value_error(format!("grain_rotation must be 'material' or 'none', got {other:?}"))),
+        };
+        let grain_overlap = match grain_overlap {
+            "add" => GrainOverlap::Add,
+            "opaque" => GrainOverlap::Opaque,
+            other => return Err(value_error(format!("grain_overlap must be 'add' or 'opaque', got {other:?}"))),
+        };
+        if !rigid_grains && (grain_shape != GrainShape::Round || grain_overlap != GrainOverlap::Add || coverage.is_some()) {
+            return Err(value_error(
+                "rigid_grains=False needs round, overlapping grains (grain_shape=\"round\", grain_overlap=\"add\", no coverage)",
+            ));
+        }
+        Ok(PySynthetic { grain_radius, n_grains, coverage, rigid_grains, grain_shape, grain_rotation, grain_overlap })
+    }
+
+    /// Grain size, px: each grain is ``exp(-r^2 / s^2)`` with
+    /// ``s = grain_radius / 2``.
+    #[getter] fn grain_radius(&self) -> f64 { self.grain_radius }
+    /// Number of grains, placed at random (they may overlap). Give this or
+    /// ``coverage``.
+    #[getter] fn n_grains(&self) -> Option<usize> { self.n_grains }
+    /// Place grains so that none overlap, adding them at random until this
+    /// share of the image is covered.
+    #[getter] fn coverage(&self) -> Option<f64> { self.coverage }
+    /// ``True`` (default): each grain keeps its shape and only its centre
+    /// moves (it turns with the material when not round). ``False``: each
+    /// grain is drawn through the deformation at its centre, so a uniform
+    /// deformation gives exactly the warped reference image (round,
+    /// overlapping grains only).
+    #[getter] fn rigid_grains(&self) -> bool { self.rigid_grains }
+    /// Default ``"round"``.
+    #[getter]
+    fn grain_shape(&self) -> &'static str {
+        match self.grain_shape { GrainShape::Round => "round", GrainShape::Ellipse { .. } => "ellipse" }
+    }
+    /// Narrowest / widest width (< 1) of ``"ellipse"`` grains (required
+    /// there); random orientation, the round grain's area.
+    #[getter]
+    fn aspect_ratio(&self) -> Option<f64> {
+        match self.grain_shape { GrainShape::Round => None, GrainShape::Ellipse { aspect } => Some(1.0 / aspect) }
+    }
+    /// Whether a non-round grain turns with the material at its centre.
+    /// Default ``"material"``.
+    #[getter]
+    fn grain_rotation(&self) -> &'static str {
+        match self.grain_rotation { GrainRotation::Material => "material", GrainRotation::None => "none" }
+    }
+    /// ``"add"`` (default): overlapping grains add, clipped at 255;
+    /// ``"opaque"``: each grain has a random depth and a pixel shows the
+    /// topmost grain covering it.
+    #[getter]
+    fn grain_overlap(&self) -> &'static str {
+        match self.grain_overlap { GrainOverlap::Add => "add", GrainOverlap::Opaque => "opaque" }
+    }
+
+    fn __repr__(&self) -> String {
+        match (self.n_grains, self.coverage) {
+            (Some(n), _) => format!("Synthetic(grain_radius={}, n_grains={n})", self.grain_radius),
+            (_, c) => format!("Synthetic(grain_radius={}, coverage={})", self.grain_radius, c.unwrap_or(0.0)),
+        }
+    }
+}
+
+/// A `soil_properties=` argument (Subset, Mesh, Sequence): a ``Sand`` or
+/// ``Clay`` material; `None` stays `None`.
+pub(crate) fn soil_properties_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<SoilConfig>> {
+    let Some(obj) = obj.filter(|o| !o.is_none()) else { return Ok(None) };
+    if let Ok(s) = obj.downcast::<PySand>() {
+        return Ok(Some(s.borrow().config.clone()));
+    }
+    if let Ok(c) = obj.downcast::<PyClay>() {
+        return Ok(Some(c.borrow().config.clone()));
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(
+        "soil_properties must be a gp.speckle.material.Sand or Clay",
+    ))
+}
+
+/// The `soil_properties` getter: the stored settings as a ``Sand`` or ``Clay``.
+pub(crate) fn soil_properties_object(py: Python<'_>, c: &SoilConfig) -> PyResult<PyObject> {
+    soil_material(py, c, true)
+}
+
+fn soil_material(py: Python<'_>, c: &SoilConfig, rigid_grains: bool) -> PyResult<PyObject> {
+    Ok(match c.kind {
+        SoilKind::Sand => Py::new(py, PySand { config: c.clone(), rigid_grains, outline_report: None })?.into_py(py),
+        SoilKind::Clay => Py::new(py, PyClay { config: c.clone(), outline_report: None })?.into_py(py),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Deformations
+// ---------------------------------------------------------------------------
+
+/// A deformation as the core takes it: the 12 final warp terms, the mode and
+/// the origin (`None`: the image centre).
+struct DeformationSpec {
+    comp: [f64; 12],
+    mode: WarpMode,
+    origin: Option<[f64; 2]>,
+}
+
+/// The same displacement everywhere: a displacement, its gradient and,
+/// optionally, its second gradient about ``origin`` (with a second gradient
+/// the field is not uniform), all at the last image.
+///
+/// Parameters
+/// ----------
+/// displacement : (float, float), optional
+///     ``(u, v)`` at ``origin``, px. Default ``(0, 0)``.
+/// displacement_gradient : 2x2 array, optional
+///     ``[[du/dx, du/dy], [dv/dx, dv/dy]]``. Default zero.
+/// displacement_second_gradient : 2x2x2 array, optional
+///     ``[i][j][k] = d2u_i / dx_j dx_k`` (symmetric in ``j``, ``k``).
+/// origin : (float, float), optional
+///     Default: the image centre.
+#[gen_stub_pyclass]
+#[pyclass(name = "Uniform", module = "geopyv_dev.speckle.deformation")]
+#[derive(Clone)]
+pub struct PyUniform {
+    displacement: [f64; 2],
+    displacement_gradient: [[f64; 2]; 2],
+    displacement_second_gradient: Option<[[[f64; 2]; 2]; 2]>,
+    origin: Option<[f64; 2]>,
+}
+
+#[gen_stub_pymethods]
+
+#[pymethods]
+impl PyUniform {
+    #[new]
+    #[pyo3(signature = (displacement=(0.0, 0.0), displacement_gradient=None, displacement_second_gradient=None, *, origin=None))]
+    fn new(
+        displacement: (f64, f64),
+        displacement_gradient: Option<[[f64; 2]; 2]>,
+        displacement_second_gradient: Option<[[[f64; 2]; 2]; 2]>,
+        origin: Option<[f64; 2]>,
+    ) -> PyResult<Self> {
+        if let Some(h) = displacement_second_gradient {
+            if (0..2).any(|i| h[i][0][1] != h[i][1][0]) {
+                return Err(value_error("displacement_second_gradient must be symmetric: [i][0][1] == [i][1][0]"));
+            }
+        }
+        Ok(PyUniform {
+            displacement: [displacement.0, displacement.1],
+            displacement_gradient: displacement_gradient.unwrap_or([[0.0; 2]; 2]),
+            displacement_second_gradient,
+            origin,
+        })
+    }
+
+    /// ``(u, v)`` at ``origin``, px. Default ``(0, 0)``.
+    #[getter] fn displacement(&self) -> [f64; 2] { self.displacement }
+    /// ``[[du/dx, du/dy], [dv/dx, dv/dy]]``. Default zero.
+    #[getter] fn displacement_gradient(&self) -> [[f64; 2]; 2] { self.displacement_gradient }
+    /// ``[i][j][k] = d2u_i / dx_j dx_k`` (symmetric in ``j``, ``k``).
+    #[getter] fn displacement_second_gradient(&self) -> Option<[[[f64; 2]; 2]; 2]> { self.displacement_second_gradient }
+    /// Default: the image centre.
+    #[getter] fn origin(&self) -> Option<[f64; 2]> { self.origin }
+
+    fn __repr__(&self) -> String {
+        format!("Uniform(displacement={:?}, displacement_gradient={:?})", self.displacement, self.displacement_gradient)
+    }
+}
+
+impl PyUniform {
+    fn spec(&self) -> DeformationSpec {
+        let p = PointDisplacement {
+            displacement: self.displacement,
+            gradient: self.displacement_gradient,
+            second_gradient: self.displacement_second_gradient,
+        };
+        let comp: [f64; 12] = p.to_warp(12).try_into().expect("12 terms");
+        DeformationSpec { comp, mode: WarpMode::None, origin: self.origin }
+    }
+}
+
+/// Rigid rotation by ``angle`` (rad, at the last image) about ``origin``
+/// (default: the image centre).
+#[gen_stub_pyclass]
+#[pyclass(name = "Rotation", module = "geopyv_dev.speckle.deformation")]
+#[derive(Clone)]
+pub struct PyRotation {
+    angle: f64,
+    origin: Option<[f64; 2]>,
+}
+
+#[gen_stub_pymethods]
+
+#[pymethods]
+impl PyRotation {
+    #[new]
+    #[pyo3(signature = (angle, *, origin=None))]
+    fn new(angle: f64, origin: Option<[f64; 2]>) -> Self {
+        PyRotation { angle, origin }
+    }
+
+    /// Rotation at the last image, rad.
+    #[getter] fn angle(&self) -> f64 { self.angle }
+    /// Centre of rotation, or ``None`` for the image centre.
+    #[getter] fn origin(&self) -> Option<[f64; 2]> { self.origin }
+
+    fn __repr__(&self) -> String {
+        format!("Rotation(angle={})", self.angle)
+    }
+}
+
+impl PyRotation {
+    fn spec(&self) -> DeformationSpec {
+        let mut comp = [0.0; 12];
+        comp[0] = self.angle;
+        DeformationSpec { comp, mode: WarpMode::Rotation, origin: self.origin }
+    }
+}
+
+/// A straight shear band along x through ``origin``: horizontal displacement
+/// changing across the band's ``width`` (px), none outside it apart from the
+/// offset.
+///
+/// Parameters
+/// ----------
+/// nominal_shear_strain : float
+///     Offset across the band / ``width`` (``du/dy``), at the last image.
+/// width : float
+///     Band width, px.
+/// profile : {"sin", "linear", "smooth"}, optional
+///     How ``u`` changes across the band: half a sine wave (default), a
+///     straight line (constant shear strain), or a straight line whose
+///     corners are rounded over ``corner_length`` px (required). Every
+///     profile gives the same offset.
+/// corner_length : float, optional
+///     ``"smooth"`` only: ``0 < corner_length <= width / 2``.
+/// origin : (float, float), optional
+///     Band centre. Default: the image centre.
+#[gen_stub_pyclass]
+#[pyclass(name = "ShearBand", module = "geopyv_dev.speckle.deformation")]
+#[derive(Clone)]
+pub struct PyShearBand {
+    nominal_shear_strain: f64,
+    width: f64,
+    profile: ShearBandOption,
+    origin: Option<[f64; 2]>,
+}
+
+#[gen_stub_pymethods]
+
+#[pymethods]
+impl PyShearBand {
+    #[new]
+    #[pyo3(signature = (nominal_shear_strain, width, *, profile="sin", corner_length=None, origin=None))]
+    fn new(nominal_shear_strain: f64, width: f64, profile: &str, corner_length: Option<f64>, origin: Option<[f64; 2]>) -> PyResult<Self> {
+        if !(width > 0.0) {
+            return Err(value_error("width must be > 0"));
+        }
+        let profile = match (profile, corner_length) {
+            ("sin", None) => ShearBandOption::Sin,
+            ("linear", None) => ShearBandOption::Lin,
+            ("smooth", Some(tau)) => {
+                if !(tau > 0.0 && tau <= width / 2.0) {
+                    return Err(value_error("corner_length must be > 0 and <= width / 2"));
+                }
+                ShearBandOption::Smooth { tau }
+            }
+            ("smooth", None) => return Err(value_error("profile=\"smooth\" needs corner_length")),
+            ("sin" | "linear", Some(_)) => return Err(value_error("corner_length applies to profile=\"smooth\" only")),
+            (other, _) => return Err(value_error(format!("profile must be 'sin', 'linear' or 'smooth', got {other:?}"))),
+        };
+        Ok(PyShearBand { nominal_shear_strain, width, profile, origin })
+    }
+
+    /// Offset across the band / ``width`` (``du/dy``), at the last image.
+    #[getter] fn nominal_shear_strain(&self) -> f64 { self.nominal_shear_strain }
+    /// Band width, px.
+    #[getter] fn width(&self) -> f64 { self.width }
+    /// How ``u`` changes across the band: half a sine wave (default), a
+    /// straight line (constant shear strain), or a straight line whose
+    /// corners are rounded over ``corner_length`` px (required). Every
+    /// profile gives the same offset.
+    #[getter]
+    fn profile(&self) -> &'static str {
+        match self.profile { ShearBandOption::Sin => "sin", ShearBandOption::Lin => "linear", ShearBandOption::Smooth { .. } => "smooth" }
+    }
+    /// ``"smooth"`` only: ``0 < corner_length <= width / 2``.
+    #[getter]
+    fn corner_length(&self) -> Option<f64> {
+        match self.profile { ShearBandOption::Smooth { tau } => Some(tau), _ => None }
+    }
+    /// Band centre. Default: the image centre.
+    #[getter] fn origin(&self) -> Option<[f64; 2]> { self.origin }
+
+    fn __repr__(&self) -> String {
+        format!("ShearBand(nominal_shear_strain={}, width={}, profile='{}')", self.nominal_shear_strain, self.width, self.profile())
+    }
+}
+
+impl PyShearBand {
+    fn spec(&self) -> DeformationSpec {
+        let mut comp = [0.0; 12];
+        comp[4] = self.nominal_shear_strain;
+        DeformationSpec { comp, mode: WarpMode::ShearBand { option: self.profile.clone(), width: self.width }, origin: self.origin }
+    }
+}
+
+/// A circular shear band about ``origin``: a disc of ``inner_radius`` turns
+/// rigidly by ``angle`` (rad, at the last image), the rotation falls to zero
+/// across the annulus out to ``outer_radius``, and beyond it nothing moves.
+///
+/// Parameters
+/// ----------
+/// angle : float
+/// inner_radius, outer_radius : float
+///     px, ``0 < inner_radius < outer_radius``.
+/// corner_length : float, optional
+///     Round the annulus's two corners over this length (px,
+///     ``<= (outer_radius - inner_radius) / 2``); the core rotation and the
+///     still far field stay exact. Default: hard corners.
+/// origin : (float, float), optional
+///     Centre. Default: the image centre.
+#[gen_stub_pyclass]
+#[pyclass(name = "CircularShear", module = "geopyv_dev.speckle.deformation")]
+#[derive(Clone)]
+pub struct PyCircularShear {
+    angle: f64,
+    inner_radius: f64,
+    outer_radius: f64,
+    corner_length: Option<f64>,
+    origin: Option<[f64; 2]>,
+}
+
+#[gen_stub_pymethods]
+
+#[pymethods]
+impl PyCircularShear {
+    #[new]
+    #[pyo3(signature = (angle, inner_radius, outer_radius, *, corner_length=None, origin=None))]
+    fn new(angle: f64, inner_radius: f64, outer_radius: f64, corner_length: Option<f64>, origin: Option<[f64; 2]>) -> PyResult<Self> {
+        if !(inner_radius > 0.0 && outer_radius > inner_radius) {
+            return Err(value_error("CircularShear needs 0 < inner_radius < outer_radius"));
+        }
+        if let Some(t) = corner_length {
+            if !(t > 0.0 && t <= (outer_radius - inner_radius) / 2.0) {
+                return Err(value_error("corner_length must be > 0 and <= (outer_radius - inner_radius) / 2"));
+            }
+        }
+        Ok(PyCircularShear { angle, inner_radius, outer_radius, corner_length, origin })
+    }
+
+    /// Rotation of the inner disc at the last image, rad.
+    #[getter] fn angle(&self) -> f64 { self.angle }
+    /// px, ``0 < inner_radius < outer_radius``.
+    #[getter] fn inner_radius(&self) -> f64 { self.inner_radius }
+    /// px, ``0 < inner_radius < outer_radius``.
+    #[getter] fn outer_radius(&self) -> f64 { self.outer_radius }
+    /// Round the annulus's two corners over this length (px,
+    /// ``<= (outer_radius - inner_radius) / 2``); the core rotation and the
+    /// still far field stay exact. Default: hard corners.
+    #[getter] fn corner_length(&self) -> Option<f64> { self.corner_length }
+    /// Centre. Default: the image centre.
+    #[getter] fn origin(&self) -> Option<[f64; 2]> { self.origin }
+
+    fn __repr__(&self) -> String {
+        format!("CircularShear(angle={}, inner_radius={}, outer_radius={})", self.angle, self.inner_radius, self.outer_radius)
+    }
+}
+
+impl PyCircularShear {
+    fn spec(&self) -> DeformationSpec {
+        let mut comp = [0.0; 12];
+        comp[0] = self.angle;
+        DeformationSpec {
+            comp,
+            mode: WarpMode::CircularShear { r1: self.inner_radius, r2: self.outer_radius, tau: self.corner_length },
+            origin: self.origin,
+        }
+    }
+}
+
+fn deformation_spec(obj: &Bound<'_, PyAny>) -> PyResult<DeformationSpec> {
+    if let Ok(d) = obj.downcast::<PyUniform>() {
+        Ok(d.borrow().spec())
+    } else if let Ok(d) = obj.downcast::<PyRotation>() {
+        Ok(d.borrow().spec())
+    } else if let Ok(d) = obj.downcast::<PyShearBand>() {
+        Ok(d.borrow().spec())
+    } else if let Ok(d) = obj.downcast::<PyCircularShear>() {
+        Ok(d.borrow().spec())
+    } else {
+        Err(pyo3::exceptions::PyTypeError::new_err(
+            "deformation must be a gp.speckle.deformation.Uniform, Rotation, ShearBand or CircularShear",
+        ))
+    }
+}
+
+/// The deformation a core `Speckle` applies, as its Python specifier (origin
+/// always given).
+fn deformation_object(py: Python<'_>, s: &Speckle) -> PyResult<PyObject> {
+    let origin = Some(s.origin);
+    let c = s.comp;
+    Ok(match &s.mode {
+        WarpMode::None => {
+            let p = PointDisplacement::from_warp(ndarray::ArrayView1::from(&c[..]));
+            let second = p.second_gradient.filter(|h| h.iter().flatten().flatten().any(|v| *v != 0.0));
+            Py::new(py, PyUniform { displacement: p.displacement, displacement_gradient: p.gradient, displacement_second_gradient: second, origin })?.into_py(py)
+        }
+        WarpMode::Rotation => Py::new(py, PyRotation { angle: c[0], origin })?.into_py(py),
+        WarpMode::ShearBand { option, width } => Py::new(py, PyShearBand {
+            nominal_shear_strain: c[4], width: *width, profile: option.clone(), origin,
+        })?.into_py(py),
+        WarpMode::CircularShear { r1, r2, tau } => Py::new(py, PyCircularShear {
+            angle: c[0], inner_radius: *r1, outer_radius: *r2, corner_length: *tau, origin,
+        })?.into_py(py),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Speckle
+// ---------------------------------------------------------------------------
+
+/// Warn that a JPEG image file is lossy: its block compression differs
+/// between images of moving texture and shows up as measurement error.
+pub(crate) fn warn_if_jpeg(py: Python<'_>, path: &str) -> PyResult<()> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        PyErr::warn_bound(
+            py,
+            &py.get_type_bound::<pyo3::exceptions::PyUserWarning>(),
+            &format!("{path}: JPEG is lossy (its block compression differs between images of moving \
+                      texture and adds measurement error); PNG, TIFF or BMP are better for DIC"),
+            1,
+        )?;
+    }
+    Ok(())
+}
+
+/// Synthetic images of a material under a known deformation, for checking
+/// DIC results against the truth.
+///
+/// Parameters
+/// ----------
+/// image_dir : str
+///     Folder the images are written to (created if needed).
+/// prefix : str
+///     File name start: images are ``<prefix>_<i><extension>``.
+/// n_images : int
+///     Number of images; image 0 is the reference.
+/// material : Sand, Clay or Synthetic
+///     From ``gp.speckle.material``.
+/// deformation : Uniform, Rotation, ShearBand or CircularShear
+///     From ``gp.speckle.deformation``, as reached at the last image.
+/// progression : {"deformation", "noise"}, optional
+///     What grows across the images: the deformation (default; noise is
+///     at its full level in every image), or the noise (the full
+///     deformation in every image after the reference).
+/// progression_spacing : {"linear", "log"}, optional
+///     How it grows from 0 to 1: evenly (default), or log-spaced from
+///     ``log_spacing_min`` (default 1e-5).
+/// extension : str, optional
+///     ``".png"`` (default), ``".tif"``, ``".tiff"``, ``".bmp"``, ``".jpg"``
+///     or ``".jpeg"`` (lossy; warns).
+/// image_size : (int, int), optional
+///     ``(width, height)``, px. Default ``(1001, 1001)``.
+/// position_noise : float, optional
+///     Standard deviation of random grain-position noise, px. Default 0.
+/// intensity_noise : float, optional
+///     Standard deviation of intensity noise, a fraction of 200 grey levels
+///     (0.01 = 2 grey levels). Default 0.
+#[gen_stub_pyclass]
 #[pyclass(name = "Speckle")]
 pub struct PySpeckle {
     pub(crate) inner: Arc<Speckle>,
 }
 
+#[gen_stub_pymethods]
+
 #[pymethods]
 impl PySpeckle {
-    /// Create a synthetic speckle image generator.
-    ///
-    /// Parameters
-    /// ----------
-    /// image_cfg : dict
-    ///     ``image_dir`` (str), ``name`` (str), ``image_size`` ((int,int), default (1001,1001)),
-    ///     ``file_format`` (str, default ".jpg").
-    /// speckle_cfg : dict
-    ///     ``speckle_size`` (float, px blob radius), ``speckle_number`` (int),
-    ///     ``speckle_limit`` (bool, optional, default False) -- when True, each
-    ///     speckle's Gaussian is rendered only within ``ceil(1.5 * speckle_size)``
-    ///     px of its centre instead of the default fixed ±100px window; safe (not
-    ///     lossy) at typical speckle sizes, and substantially faster to render.
-    ///     ``shape`` (str, optional) -- grain shape: ``"round"`` (default),
-    ///     ``"ellipse"`` (needs ``aspect``, long/short axis ratio >= 1; random
-    ///     orientation, area of the round grain) or ``"cluster"`` (``cluster_n``
-    ///     overlapping round blobs at random offsets, default 4). Every shape has
-    ///     the total brightness of one round speckle; grains never deform.
-    ///     ``rotation`` (str, optional) -- ``"material"`` (default: a non-round
-    ///     grain turns with the material at its centre) or ``"none"``.
-    ///     ``overlap`` (str, optional) -- ``"add"`` (default: overlapping grains
-    ///     add, clipped at 255) or ``"opaque"`` (each grain has a random depth;
-    ///     a pixel shows the topmost grain covering it).
-    ///
-    ///     **Soil images** (``soil`` given; the speckle and grain keys above are then
-    ///     not used and ``speckle_size`` / ``speckle_number`` may be left out):
-    ///
-    ///     ``soil`` (str) -- ``"clay"`` (dyed sand grains on a clay matrix whose own
-    ///     fine pattern deforms with the clay) or ``"sand"`` (packed sand: layers of
-    ///     grains, a share ``asr`` of them dyed, the nearest grain seen).
-    ///     ``matrix_brightness`` (float, required) -- average brightness of the matrix
-    ///     (clay: the clay; sand: the natural sand grains), grey levels 0-255.
-    ///     ``matrix_spread`` (float, default 0.05 clay / 0.15 sand) -- clay: strength of the
-    ///     clay's own pattern; sand: grain-to-grain spread of the natural grains; a fraction
-    ///     of ``matrix_brightness``.
-    ///     ``seed_brightness`` (float, required) -- average brightness of the dyed grains.
-    ///     ``seed_spread`` (float, default 0.09) -- grain-to-grain spread of the dyed grains,
-    ///     a fraction of ``seed_brightness``.
-    ///     ``asr`` (float, required) -- artificial seeding ratio: the share of the image
-    ///     showing dye, 0 (none) to 1 (all). Clay: share covered by dyed grains (below
-    ///     0.55); sand: chance that a grain is dyed.
-    ///     Grains (sand; or the seeding sand in clay) are described as a grain
-    ///     characterisation (e.g. dynamic image analysis) gives them:
-    ///     ``grains`` (str, default ``"uniform"``) -- ``"uniform"``: every grain the
-    ///     same size (``d_p``) and aspect ratio (``aspect_ratio``);
-    ///     ``"distribution"``: sizes from ``psd`` and aspect ratios spread by
-    ///     ``aspect_ratio_sd``.
-    ///     ``psd`` (array ``(n, 2)``, ``"distribution"`` only, required) -- cumulative size curve: particle size
-    ///     (any length unit; EQPC, the diameter of a circle with the grain's projected
-    ///     area) and % by mass passing, sizes increasing. A full curve, or only a few
-    ///     points such as x10, x50 and x90 (the curve is extended log-normally past its
-    ///     ends).
-    ///     ``d_p`` (float, default 6) -- the median size x50 in pixels (particle
-    ///     diameter / pixel). Grains smaller than a pixel cannot be drawn; deeper
-    ///     layers (sand) or the matrix (clay) stand in for them.
-    ///     ``aspect_ratio`` (float, default 1) -- aspect ratio (narrowest / widest
-    ///     width, <= 1); with ``"distribution"``, the mean over the grains.
-    ///     ``aspect_ratio_sd`` (float, ``"distribution"`` only, default 0) -- its
-    ///     standard deviation over the grains; drawn per grain, independently of size.
-    ///     ``outlines`` (str, optional) -- path to a QicPic particle report (.docx):
-    ///     the outline statistics of that sand's single grains (two grains
-    ///     overlapping at a pinch are left out), and its aspect ratio mean (and,
-    ///     with ``"distribution"``, standard deviation) unless ``aspect_ratio`` /
-    ///     ``aspect_ratio_sd`` are given. Without it, the statistics of Leighton Buzzard sand are used.
-    ///     An outline is an ellipse (the aspect ratio) times irregularity waves
-    ///     (3 to 24 bulges) drawn from the statistics, redrawn while it has a
-    ///     deeper dent than real grains. Grains of aspect ratio 1 with no spread
-    ///     and no ``outlines`` are circles. Sphericity is not a setting: a QicPic
-    ///     sphericity is set mostly by fine roughness and pixel steps (a traced
-    ///     perfect circle scores 0.948), not by the outline a camera sees.
-    ///     ``depth_layers`` (int, sand, default 6) -- number of grain layers; deeper
-    ///     grains show through the gaps between nearer ones.
-    ///     ``pattern_size`` (float, clay, default 10 px) -- feature size of the clay's own
-    ///     pattern.
-    ///     ``blur`` (float, default 0) -- lens blur width (px) applied to the whole image;
-    ///     0 for none. Blur and noise simulate experimental error and are both optional.
-    ///     Brightness inside each grain, fixed to the grain (moves and turns with it,
-    ///     keeps its mean brightness); fractions of the grain's brightness, 0 turns
-    ///     each off. Defaults calibrated so that real Leighton Buzzard grains'
-    ///     measurements come out after blur 0.8 px and noise 2 grey levels:
-    ///     ``grain_tilt`` (float, default 0.14) -- brighter towards one side: median change over
-    ///     one equal-area radius, random direction (Rayleigh spread);
-    ///     ``grain_dome`` (float, default 0.17) -- spread of the change from edge to centre
-    ///     (normal, mean 0: some grains brighter in the middle, some darker);
-    ///     ``grain_rim`` (float, default 0) -- darker by this at the edge (half that at 92 % of
-    ///     the way out). The lens blur already darkens edges, so leave 0 unless a
-    ///     measured rim is wider;
-    ///     ``grain_texture`` (float, default 0.085) -- spread of a patchy texture, of
-    ///     feature size ``texture_size`` (float, default 0.10) grain diameters.
-    ///     Grains never cross (they may touch), are rigid and turn with the material.
-    ///     Noise from ``noise_cfg`` (intensity 0.01 = 2 grey levels).
-    ///     ``coverage`` (float, optional) -- place grains so that none overlap
-    ///     (no pixel inside two grains' 10 %-of-peak outlines), adding them at
-    ///     random until this share of the image is covered; ``speckle_number``
-    ///     is then not used.
-    /// progression : str
-    ///     ``"deformation"`` — warp progresses; noise constant at final values.
-    ///     ``"noise"``       — noise progresses; deformation constant at full comp.
-    /// deformation_cfg : dict
-    ///     ``comp`` (list[float], 12 elements) — final warp vector (applied at mult=1).
-    ///     ``origin`` ((float,float), optional) — warp reference origin; defaults to image centre.
-    ///     ``mode`` (str, optional) — ``None`` / ``"rotation"`` / ``"SB"`` / ``"circular"``.
-    ///     ``option`` (str, optional) — ``"sin"`` / ``"lin"`` / ``"quad"`` / ``"smooth"`` when mode="SB".
-    ///     ``width`` (float, optional) — shear-band full width in px (default 100.0).
-    ///     ``tau`` (float, required when option="smooth") — corner transition length in px;
-    ///         a box (``"lin"``-shaped) band whose corners are rounded by a logistic
-    ///         transition of length ``tau``. ``tau`` comparable to ``width/2`` erodes the
-    ///         flat plateau at ``du/dy = strain`` into a smoothed triangular bump.
-    ///     ``angle`` (float, required when mode="rotation" or mode="circular") — rotation
-    ///         angle in radians at multiplier 1.
-    ///     ``r1``, ``r2`` (float, required when mode="circular") — inner (rigid core) and
-    ///         outer (stationary far field) radii in px of the circular shear band around
-    ///         ``origin``; a disc of radius ``r1`` rotates rigidly by ``angle``, an annulus
-    ///         from ``r1`` to ``r2`` linearly tapers that rotation to zero, and the field is
-    ///         exactly stationary beyond ``r2``.
-    ///     ``tau`` (float, optional, only when mode="circular") — corner transition
-    ///         length in px, rounding the annulus's two corners (at ``r1`` and ``r2``)
-    ///         the same way ``option="smooth"`` rounds a shear band's corners; ``r1``
-    ///         (core rotation ``angle``) and ``r2`` (stationary far field) stay exact.
-    ///         Requires ``0 < tau <= (r2-r1)/2``. Omit for the hard-edged annulus.
-    /// noise_cfg : (float, float)
-    ///     ``(noise_pos, noise_int)`` — final Gaussian noise std-devs.
-    /// scale_cfg : dict
-    ///     ``scale`` (str) — ``"lin"`` or ``"log"``.
-    ///     ``n`` (int) — total number of images (image 0 is always the reference).
-    ///     ``min`` (float, optional) — minimum multiplier for log scale (default 1e-5).
     #[new]
-    #[pyo3(signature = (image_cfg, speckle_cfg, progression, deformation_cfg, noise_cfg, scale_cfg))]
+    #[pyo3(signature = (image_dir, prefix, n_images, *, material, deformation, progression="deformation",
+                        progression_spacing="linear", log_spacing_min=1e-5, extension=".png",
+                        image_size=(1001, 1001), position_noise=0.0, intensity_noise=0.0))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
-        image_cfg: &Bound<'_, PyDict>,
-        speckle_cfg: &Bound<'_, PyDict>,
+        py: Python<'_>,
+        image_dir: String,
+        prefix: String,
+        n_images: usize,
+        material: &Bound<'_, PyAny>,
+        deformation: &Bound<'_, PyAny>,
         progression: &str,
-        deformation_cfg: &Bound<'_, PyDict>,
-        noise_cfg: (f64, f64),
-        scale_cfg: &Bound<'_, PyDict>,
+        progression_spacing: &str,
+        log_spacing_min: f64,
+        extension: &str,
+        image_size: (usize, usize),
+        position_noise: f64,
+        intensity_noise: f64,
     ) -> PyResult<Self> {
-        // image_cfg
-        let image_dir: String = req(image_cfg, "image_dir")?;
-        let name: String = req(image_cfg, "name")?;
-        let image_size: (usize, usize) =
-            opt(image_cfg, "image_size")?.unwrap_or((1001, 1001));
-        let file_format_raw: String =
-            opt(image_cfg, "file_format")?.unwrap_or_else(|| ".jpg".into());
-        let file_format = if file_format_raw.starts_with('.') {
-            file_format_raw
-        } else {
-            format!(".{file_format_raw}")
-        };
-
-        // speckle_cfg
-        let soil_kind: Option<String> = opt(speckle_cfg, "soil")?;
-        let (speckle_size, speckle_number): (f64, usize) = if soil_kind.is_some() {
-            (opt(speckle_cfg, "speckle_size")?.unwrap_or(10.0), opt(speckle_cfg, "speckle_number")?.unwrap_or(1))
-        } else {
-            (req(speckle_cfg, "speckle_size")?, req(speckle_cfg, "speckle_number")?)
-        };
-        let soil = match soil_kind.as_deref() {
-            None => None,
-            Some(kind) => Some(parse_soil(speckle_cfg, kind, true)?),
-        };
-        let speckle_limit: bool = opt(speckle_cfg, "speckle_limit")?.unwrap_or(false);
-        let shape_str: String = if soil.is_some() { "round".into() } else { opt(speckle_cfg, "shape")?.unwrap_or_else(|| "round".into()) };
-        let grain_shape = match shape_str.as_str() {
-            "round" => GrainShape::Round,
-            "ellipse" => GrainShape::Ellipse { aspect: req(speckle_cfg, "aspect")? },
-            "cluster" => GrainShape::Cluster { n: opt(speckle_cfg, "cluster_n")?.unwrap_or(4) },
-            other => return Err(PyValueError::new_err(format!(
-                "shape must be 'round', 'ellipse' or 'cluster', got {other:?}"))),
-        };
-        let coverage: Option<f64> = opt(speckle_cfg, "coverage")?;
-        let overlap = match opt::<String>(speckle_cfg, "overlap")?.as_deref().unwrap_or("add") {
-            "add" => GrainOverlap::Add,
-            "opaque" => GrainOverlap::Opaque,
-            other => return Err(PyValueError::new_err(format!(
-                "overlap must be 'add' or 'opaque', got {other:?}"))),
-        };
-        let rotation_str: String = opt(speckle_cfg, "rotation")?.unwrap_or_else(|| "material".into());
-        let grain_rotation = match rotation_str.as_str() {
-            "material" => GrainRotation::Material,
-            "none" => GrainRotation::None,
-            other => return Err(PyValueError::new_err(format!(
-                "rotation must be 'material' or 'none', got {other:?}"))),
-        };
-
-        // progression
-        let prog = match progression {
+        let extension = if extension.starts_with('.') { extension.to_ascii_lowercase() } else { format!(".{}", extension.to_ascii_lowercase()) };
+        if ![".png", ".tif", ".tiff", ".bmp", ".jpg", ".jpeg"].contains(&extension.as_str()) {
+            return Err(value_error(format!("extension must be .png, .tif, .tiff, .bmp, .jpg or .jpeg, got {extension:?}")));
+        }
+        warn_if_jpeg(py, &extension)?;
+        let progression = match progression {
             "deformation" => Progression::Deformation,
             "noise" => Progression::Noise,
-            other => return Err(PyValueError::new_err(format!(
-                "progression must be 'deformation' or 'noise', got '{other}'"
-            ))),
+            other => return Err(value_error(format!("progression must be 'deformation' or 'noise', got {other:?}"))),
         };
-
-        // deformation_cfg
-        let comp_vec: Vec<f64> = opt(deformation_cfg, "comp")?.unwrap_or_else(|| vec![0.0; 12]);
-        let mut comp: [f64; 12] = comp_vec.try_into().map_err(|v: Vec<f64>| {
-            PyValueError::new_err(format!(
-                "comp must have exactly 12 elements, got {}",
-                v.len()
-            ))
-        })?;
-        let origin: [f64; 2] = match opt::<(f64, f64)>(deformation_cfg, "origin")? {
-            Some((ox, oy)) => [ox, oy],
-            None => [image_size.0 as f64 / 2.0, image_size.1 as f64 / 2.0],
-        };
-        let mode_str: Option<String> = opt(deformation_cfg, "mode")?;
-        let warp_mode = match mode_str.as_deref() {
-            None | Some("") | Some("none") | Some("None") => WarpMode::None,
-            Some(s) if s.eq_ignore_ascii_case("rotation") => {
-                // Store angle in comp[0]; other comp entries are ignored for rotation.
-                let angle: f64 = req(deformation_cfg, "angle")?;
-                comp[0] = angle;
-                WarpMode::Rotation
-            }
-            Some(s) if s.eq_ignore_ascii_case("sb") => {
-                let option_str: String =
-                    opt(deformation_cfg, "option")?.unwrap_or_else(|| "sin".into());
-                let sb_opt = match option_str.as_str() {
-                    "sin" => ShearBandOption::Sin,
-                    "lin" => ShearBandOption::Lin,
-                    "quad" => ShearBandOption::Quad,
-                    "smooth" => {
-                        let tau: f64 = req(deformation_cfg, "tau")?;
-                        ShearBandOption::Smooth { tau }
-                    }
-                    other => return Err(PyValueError::new_err(format!(
-                        "option must be 'sin', 'lin', 'quad', or 'smooth', got '{other}'"
-                    ))),
-                };
-                let width: f64 = opt(deformation_cfg, "width")?.unwrap_or(100.0);
-                WarpMode::ShearBand { option: sb_opt, width }
-            }
-            Some(s) if s.eq_ignore_ascii_case("circular") => {
-                // Same convention as "rotation": angle in comp[0], other
-                // comp entries unused. origin doubles as the band centre.
-                let angle: f64 = req(deformation_cfg, "angle")?;
-                comp[0] = angle;
-                let r1: f64 = req(deformation_cfg, "r1")?;
-                let r2: f64 = req(deformation_cfg, "r2")?;
-                let tau: Option<f64> = opt(deformation_cfg, "tau")?;
-                WarpMode::CircularShear { r1, r2, tau }
-            }
-            Some(other) => return Err(PyValueError::new_err(format!(
-                "mode must be None, 'rotation', 'SB', or 'circular', got '{other}'"
-            ))),
-        };
-
-        // noise_cfg
-        let (noise_pos, noise_int) = noise_cfg;
-
-        // scale_cfg
-        let scale_str: String = req(scale_cfg, "scale")?;
-        let image_no: usize = req(scale_cfg, "n")?;
-        let scale = match scale_str.as_str() {
-            "lin" => ScaleType::Lin,
+        let scale = match progression_spacing {
+            "linear" => ScaleType::Lin,
             "log" => {
-                let min: f64 = opt(scale_cfg, "min")?.unwrap_or(1e-5);
-                ScaleType::Log { min }
+                if !(log_spacing_min > 0.0 && log_spacing_min < 1.0) {
+                    return Err(value_error("log_spacing_min must be between 0 and 1"));
+                }
+                ScaleType::Log { min: log_spacing_min }
             }
-            other => return Err(PyValueError::new_err(format!(
-                "scale must be 'lin' or 'log', got '{other}'"
-            ))),
+            other => return Err(value_error(format!("progression_spacing must be 'linear' or 'log', got {other:?}"))),
         };
-
-        let inner = Speckle::new(
-            image_dir,
-            name,
-            file_format,
-            image_size,
-            speckle_size,
-            speckle_number,
-            speckle_limit,
-            prog,
-            comp,
-            origin,
-            noise_pos,
-            noise_int,
-            warp_mode,
-            image_no,
-            scale,
-        )
-        .and_then(|sp| sp.with_grains(grain_shape, grain_rotation))
-        .map(|sp| sp.with_overlap(overlap))
-        .and_then(|sp| match (coverage, soil.is_some()) { (Some(c), false) => sp.with_no_overlap(c), _ => Ok(sp) })
-        .and_then(|sp| match soil { Some(c) => sp.with_soil(c), None => Ok(sp) })
+        let d = deformation_spec(deformation)?;
+        let origin = d.origin.unwrap_or([image_size.0 as f64 / 2.0, image_size.1 as f64 / 2.0]);
+        let base = |size: f64, number: usize| Speckle::new(
+            image_dir.clone(), prefix.clone(), extension.clone(), image_size, size, number, progression.clone(),
+            d.comp, origin, position_noise, intensity_noise, d.mode.clone(), n_images, scale.clone(),
+        );
+        let inner = if let Ok(m) = material.downcast::<PySand>() {
+            let m = m.borrow();
+            base(10.0, 1)
+                .and_then(|sp| sp.with_soil(m.config.clone()))
+                .and_then(|sp| sp.with_texture(if m.rigid_grains { Texture::Rigid } else { Texture::Deformable }))
+        } else if let Ok(m) = material.downcast::<PyClay>() {
+            base(10.0, 1).and_then(|sp| sp.with_soil(m.borrow().config.clone()))
+        } else if let Ok(m) = material.downcast::<PySynthetic>() {
+            let m = m.borrow();
+            base(m.grain_radius, m.n_grains.unwrap_or(1))
+                .and_then(|sp| sp.with_grains(m.grain_shape, m.grain_rotation))
+                .map(|sp| sp.with_overlap(m.grain_overlap))
+                .and_then(|sp| match m.coverage { Some(c) => sp.with_no_overlap(c), None => Ok(sp) })
+                .and_then(|sp| sp.with_texture(if m.rigid_grains { Texture::Rigid } else { Texture::Deformable }))
+        } else {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "material must be a gp.speckle.material.Sand, Clay or Synthetic",
+            ));
+        }
         .map_err(Error::from)?;
-
         Ok(PySpeckle { inner: Arc::new(inner) })
     }
 
-    /// Generate all images and write them to ``image_dir``.
+    /// Generate every image and write it to ``image_dir``. Mutates the
+    /// object; returns ``None``.
     ///
     /// Parameters
     /// ----------
     /// seed : int, optional
-    ///     RNG seed for reproducibility. Default 42.
-    #[pyo3(signature = (seed=None))]
-    fn solve(&mut self, seed: Option<u64>) -> PyResult<()> {
-        Arc::get_mut(&mut self.inner)
-            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err(
-                "cannot call solve(): Speckle is shared with a Validation instance"
-            ))?
-            .solve(seed.unwrap_or(42))
-            .map_err(Error::from)?;
+    ///     Random seed (grain placement, noise). Default 42.
+    #[pyo3(signature = (seed=42))]
+    fn solve(&mut self, py: Python<'_>, seed: u64) -> PyResult<()> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err(
+            "cannot call solve(): this Speckle is shared with a Validation",
+        ))?;
+        py.allow_threads(|| inner.solve(seed)).map_err(Error::from)?;
         Ok(())
     }
 
-    /// Reference speckle positions ``(N, 2)`` — available after :meth:`solve`.
-    #[getter]
-    fn speckle_positions<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let pos = self.inner.speckle_positions.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err("call solve() first")
-        })?;
-        Ok(pos.clone().into_pyarray_bound(py))
+    /// Save to a ``.pyv`` file.
+    fn save(&self, path: &str) -> PyResult<()> {
+        geopyv_dev::io::save(path, &geopyv_dev::io::GeopyvObject::Speckle((*self.inner).clone())).map_err(Error::from)?;
+        Ok(())
     }
 
-    /// Applied (ground-truth) warp at ``coordinates`` in image ``i``, relative
-    /// to the reference image 0. Does not need :meth:`solve`.
-    ///
-    /// Parameters
-    /// ----------
-    /// i : int
-    ///     Image index (0 gives the zero warp).
-    /// coordinates : numpy.ndarray
-    ///     ``(N, 2)`` reference-image coordinates ``[x, y]``.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(N, 12)`` warps ``[u, v, du/dx, dv/dx, du/dy, dv/dy,
-    ///     d2u/dx2, d2v/dx2, d2u/dxdy, d2v/dxdy, d2u/dy2, d2v/dy2]``.
-    fn warp<'py>(
-        &self,
-        py: Python<'py>,
-        i: usize,
-        coordinates: PyReadonlyArray2<'py, f64>,
-    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        if i >= self.inner.image_no {
-            return Err(PyValueError::new_err(format!(
-                "image index {i} out of range (image_no = {})", self.inner.image_no
-            )));
-        }
-        let w = self.inner.warp(i, coordinates.as_array()).map_err(Error::from)?;
-        Ok(w.into_pyarray_bound(py))
+    /// The applied displacement ``(N, 2)`` ``[u, v]`` at ``coordinates``
+    /// ``(N, 2)`` (reference-image positions ``[x, y]``) in image ``i``,
+    /// relative to image 0. Does not need :meth:`solve`.
+    fn displacement<'py>(&self, py: Python<'py>, i: usize, coordinates: Bound<'py, numpy::PyArray2<f64>>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let d = self.applied(i, coordinates.try_readonly()?)?;
+        Ok(d.displacements.into_pyarray_bound(py))
     }
 
-    /// The grains of soil image ``i`` (after :meth:`solve`), rebuilt from the
+    /// The applied displacement gradient ``(N, 2, 2)``,
+    /// ``[p, i, j] = du_i/dx_j``, at ``coordinates`` in image ``i``.
+    fn displacement_gradient<'py>(&self, py: Python<'py>, i: usize, coordinates: Bound<'py, numpy::PyArray2<f64>>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let d = self.applied(i, coordinates.try_readonly()?)?;
+        Ok(d.gradients.into_pyarray_bound(py))
+    }
+
+    /// The grains of image ``i`` (after :meth:`solve`), rebuilt from the
     /// solve's seed.
-    ///
-    /// Parameters
-    /// ----------
-    /// i : int, default 0
-    ///     Image index (0 is the reference).
     ///
     /// Returns
     /// -------
@@ -530,14 +1078,21 @@ impl PySpeckle {
     ///     this image, px), ``size`` (EQPC: diameter of a circle of the same
     ///     area, px), ``aspect_ratio`` (narrowest / widest width),
     ///     ``orientation`` (long axis from +x towards +y, rad, in [0, pi)),
-    ///     ``brightness``, ``dyed``
-    ///     (bool), ``layer`` (0 nearest; always 0 in clay). And a
-    ///     ``(height, width)`` int map of which grain each pixel shows: the
-    ///     grain's row in the table + 1 where that grain covers more than half
-    ///     of the pixel, 0 where the matrix does, -1 where nothing does (a
-    ///     pixel shared along an edge).
+    ///     ``brightness``, ``dyed`` (bool), ``layer`` (0 nearest; always 0
+    ///     in clay). And a ``(height, width)`` int map of which grain each
+    ///     pixel shows: the grain's row in the table + 1 where that grain
+    ///     covers more than half of the pixel, 0 where the matrix does, -1
+    ///     where nothing does (a pixel shared along an edge).
+    ///
+    ///     ``Synthetic``: a grain's outline is where it reaches 10 % of its
+    ///     peak, and ``size``, ``aspect_ratio`` and ``orientation`` are those
+    ///     of that outline; ``brightness`` is the peak (grey levels), ``dyed``
+    ///     is always true and ``layer`` is 0 (``grain_overlap="opaque"``: the
+    ///     drawing order, 0 on top). Each pixel shows the grain that is
+    ///     brightest there among those at least 10 % of their peak
+    ///     (``"opaque"``: the nearest of them), else 0.
     #[pyo3(signature = (i=0))]
-    fn grains<'py>(&self, py: Python<'py>, i: usize) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyArray2<i64>>)> {
+    fn grains_at<'py>(&self, py: Python<'py>, i: usize) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyArray2<i64>>)> {
         let (info, owner) = self.inner.grains(i).map_err(Error::from)?;
         let d = PyDict::new_bound(py);
         let col = |f: fn(&geopyv_dev::soil::GrainInfo) -> f64| info.iter().map(f).collect::<Vec<f64>>().into_pyarray_bound(py);
@@ -552,23 +1107,108 @@ impl PySpeckle {
         Ok((d, owner.into_pyarray_bound(py)))
     }
 
+    /// Folder the images are written to (created if needed).
+    #[getter] fn image_dir(&self) -> String { self.inner.image_dir.clone() }
+    /// File name start: images are ``<prefix>_<i><extension>``.
+    #[getter] fn prefix(&self) -> String { self.inner.name.clone() }
+    /// ``".png"`` (default), ``".tif"``, ``".tiff"``, ``".bmp"``, ``".jpg"``
+    /// or ``".jpeg"`` (lossy; warns).
+    #[getter] fn extension(&self) -> String { self.inner.file_format.clone() }
+    /// ``(width, height)``, px. Default ``(1001, 1001)``.
+    #[getter] fn image_size(&self) -> (usize, usize) { self.inner.image_size }
+    /// Number of images; image 0 is the reference.
+    #[getter] fn n_images(&self) -> usize { self.inner.image_no }
+    /// Standard deviation of random grain-position noise, px. Default 0.
+    #[getter] fn position_noise(&self) -> f64 { self.inner.noise_pos }
+    /// Standard deviation of intensity noise, a fraction of 200 grey levels
+    /// (0.01 = 2 grey levels). Default 0.
+    #[getter] fn intensity_noise(&self) -> f64 { self.inner.noise_int }
+    /// Whether :meth:`solve` has run (or a solved object was loaded).
+    #[getter] fn solved(&self) -> bool { self.inner.solved }
+
+    /// What grows across the images: the deformation (default; noise is
+    /// at its full level in every image), or the noise (the full
+    /// deformation in every image after the reference).
     #[getter]
-    fn solved(&self) -> bool {
-        self.inner.solved
+    fn progression(&self) -> &'static str {
+        match self.inner.progression { Progression::Deformation => "deformation", Progression::Noise => "noise" }
+    }
+
+    /// How it grows from 0 to 1: evenly (default), or log-spaced from
+    /// ``log_spacing_min`` (default 1e-5).
+    #[getter]
+    fn progression_spacing(&self) -> &'static str {
+        match self.inner.scale { ScaleType::Lin => "linear", ScaleType::Log { .. } => "log" }
+    }
+
+    /// The log spacing's smallest step, or ``None`` with linear spacing.
+    #[getter]
+    fn log_spacing_min(&self) -> Option<f64> {
+        match self.inner.scale { ScaleType::Lin => None, ScaleType::Log { min } => Some(min) }
+    }
+
+    /// Whether the grains keep their shape (``Clay``: always).
+    #[getter]
+    fn rigid_grains(&self) -> bool { self.inner.texture == Texture::Rigid }
+
+    /// The material, as a ``Sand``, ``Clay`` or ``Synthetic``.
+    #[getter]
+    fn material(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let s = &self.inner;
+        if let Some(c) = &s.soil {
+            return soil_material(py, c, s.texture == Texture::Rigid);
+        }
+        let (n_grains, coverage) = match s.no_overlap { Some(c) => (None, Some(c)), None => (Some(s.speckle_number), None) };
+        Ok(Py::new(py, PySynthetic {
+            grain_radius: s.speckle_size,
+            n_grains,
+            coverage,
+            rigid_grains: s.texture == Texture::Rigid,
+            grain_shape: s.grain_shape,
+            grain_rotation: s.grain_rotation,
+            grain_overlap: s.grain_overlap,
+        })?.into_py(py))
+    }
+
+    /// The deformation, as a ``Uniform``, ``Rotation``, ``ShearBand`` or
+    /// ``CircularShear`` (with its origin).
+    #[getter]
+    fn deformation(&self, py: Python<'_>) -> PyResult<PyObject> {
+        deformation_object(py, &self.inner)
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "Speckle(image_no={}, speckle_number={}, speckle_size={}, solved={})",
+            "Speckle(prefix='{}', n_images={}, solved={})",
+            self.inner.name,
             self.inner.image_no,
-            self.inner.speckle_number,
-            self.inner.speckle_size,
             if self.inner.solved { "True" } else { "False" },
         )
     }
 }
 
+impl PySpeckle {
+    fn applied(&self, i: usize, coordinates: PyReadonlyArray2<'_, f64>) -> PyResult<geopyv_dev::displacement::Displacements> {
+        if i >= self.inner.image_no {
+            return Err(value_error(format!("image index {i} out of range (n_images = {})", self.inner.image_no)));
+        }
+        Ok(self.inner.displacements(i, coordinates.as_array()).map_err(Error::from)?)
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySpeckle>()?;
+    let py = m.py();
+    let material = PyModule::new_bound(py, "_speckle_material")?;
+    material.add_class::<PySand>()?;
+    material.add_class::<PyClay>()?;
+    material.add_class::<PySynthetic>()?;
+    m.add_submodule(&material)?;
+    let deformation = PyModule::new_bound(py, "_speckle_deformation")?;
+    deformation.add_class::<PyUniform>()?;
+    deformation.add_class::<PyRotation>()?;
+    deformation.add_class::<PyShearBand>()?;
+    deformation.add_class::<PyCircularShear>()?;
+    m.add_submodule(&deformation)?;
     Ok(())
 }

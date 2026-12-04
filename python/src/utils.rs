@@ -56,8 +56,3 @@ pub fn extract_time_input(
         )
     })
 }
-
-/// `"leapfrog"` / `"sequential"` as an [`IncrementMode`](geopyv_dev::timing::IncrementMode).
-pub fn parse_mode(mode: &str) -> PyResult<geopyv_dev::timing::IncrementMode> {
-    mode.parse().map_err(|e: geopyv_dev::Error| pyo3::exceptions::PyValueError::new_err(e.to_string()))
-}

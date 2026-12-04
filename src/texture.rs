@@ -216,11 +216,11 @@ pub(crate) fn grain_template(
     base: Option<&[f64]>,
     h: &[[f64; 3]],
     s2: f64,
-    p: &[f64],
+    warp: &[f64],
     coord: [f64; 2],
     f_coords: &Array2<f64>,
 ) -> Array1<f64> {
-    if p.len() == 2 {
+    if warp.len() == 2 {
         return f.clone();
     }
     // area term measured from the subset mean, or from `base` (the coarse part)
@@ -228,16 +228,16 @@ pub(crate) fn grain_template(
     let g = |e: [f64; 3], hi: &[f64; 3], fi: f64, bi: f64| {
         -0.5 * s2 * (e[0] * hi[0] + e[1] * hi[1] + 2.0 * e[2] * hi[2]) - (e[0] + e[1]) * (fi - bi)
     };
-    if p.len() <= 7 {
-        let e = green_lagrange(p[2], p[3], p[4], p[5]);
+    if warp.len() <= 7 {
+        let e = green_lagrange(warp[2], warp[3], warp[4], warp[5]);
         Array1::from_shape_fn(f.len(), |i| f[i] + g(e, &h[i], f[i], b(i)))
     } else {
         Array1::from_shape_fn(f.len(), |i| {
             let (dx, dy) = (f_coords[[i, 0]] - coord[0], f_coords[[i, 1]] - coord[1]);
-            let ux = p[2] + p[6] * dx + p[8] * dy;
-            let vx = p[3] + p[7] * dx + p[9] * dy;
-            let uy = p[4] + p[8] * dx + p[10] * dy;
-            let vy = p[5] + p[9] * dx + p[11] * dy;
+            let ux = warp[2] + warp[6] * dx + warp[8] * dy;
+            let vx = warp[3] + warp[7] * dx + warp[9] * dy;
+            let uy = warp[4] + warp[8] * dx + warp[10] * dy;
+            let vy = warp[5] + warp[9] * dx + warp[11] * dy;
             f[i] + g(green_lagrange(ux, vx, uy, vy), &h[i], f[i], b(i))
         })
     }
@@ -252,9 +252,9 @@ pub(crate) enum TemplateModel {
 }
 
 impl TemplateModel {
-    pub(crate) fn template(&self, f: &Array1<f64>, f_m: f64, p: &[f64], coord: [f64; 2], f_coords: &Array2<f64>) -> Array1<f64> {
+    pub(crate) fn template(&self, f: &Array1<f64>, f_m: f64, warp: &[f64], coord: [f64; 2], f_coords: &Array2<f64>) -> Array1<f64> {
         match self {
-            Self::Curvature { h, s2, base } => grain_template(f, f_m, base.as_deref(), h, *s2, p, coord, f_coords),
+            Self::Curvature { h, s2, base } => grain_template(f, f_m, base.as_deref(), h, *s2, warp, coord, f_coords),
         }
     }
 
@@ -460,7 +460,7 @@ mod tests {
                     } else {
                         sub.solve_icgn_result(Some(&p0), 0.75, 1e-6, 100, tex).unwrap()
                     };
-                    out[k].0 += (r.p[4] - gamma).abs();
+                    out[k].0 += (r.warp[4] - gamma).abs();
                     out[k].1 += r.c_znssd;
                     out[k].2 += r.iterations as f64;
                     out[k].3 &= r.converged;

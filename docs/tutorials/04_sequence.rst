@@ -2,14 +2,14 @@
 =========================================
 
 A ``Mesh`` (:doc:`03_mesh`) solves one image pair. A ``Sequence`` is a temporal
-series of meshes: it walks through every frame of an image directory, solving
-each successive pair and carrying geometry and warp information forward between
+series of meshes: it walks through every image of a folder, solving each
+successive pair and carrying the geometry and each subset's motion forward between
 them — the natural extension when you want to track *progressive* deformation
 rather than a single before/after snapshot.
 
-This tutorial covers: image timing, reference-image strategy, ``SequenceOptions``,
-per-pair solving, and extracting/plotting results — including rates — across a
-sequence.
+This tutorial covers: image timing, reference-image strategy, the sequence
+settings, per-pair solving, and extracting/plotting results — including rates —
+across a sequence.
 
 Setup
 ------
@@ -22,12 +22,12 @@ using the full 5-frame series rather than just the first/last frame:
    import numpy as np
    import geopyv_dev as gp
 
-   boundary_nodes = np.array([
+   boundary_vertices = np.array([
        [300.0, 300.0], [300.0, 700.0], [700.0, 700.0], [700.0, 300.0]
    ])
-   boundary = gp.PathRegion(nodes=boundary_nodes, hard=False)
+   boundary = gp.PathRegion(boundary_vertices, region_mask_subsets=False)
    local_mask = gp.Mask(mask_type="local", shape="circle", size=25)
-   seed_coord = [500.0, 500.0]
+   seed_position = [500.0, 500.0]
 
 Constructing a ``Sequence``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -35,12 +35,12 @@ Constructing a ``Sequence``
 .. code-block:: python
 
    sequence = gp.Sequence(
-       image_dir    = "images/shear",   # auto-discovers shear_0.jpg ... shear_4.jpg
-       boundary     = boundary,
-       target_nodes = 80,
-       size         = (15.0, 70.0),
-       mesh_order   = 2,
-       time         = 0.1,              # images taken at 10 Hz — see below
+       image_dir="images/shear",        # finds shear_0.jpg ... shear_4.jpg
+       boundary=boundary,
+       target_number_subsets=80,
+       element_size=(15.0, 70.0),
+       mesh_order=2,
+       time=0.1,                        # images taken at 10 Hz — see below
    )
 
 The geometry for the first pair is generated immediately, the same as a standalone
@@ -85,8 +85,8 @@ rates (velocities, strain rates). It takes one of:
    print(sequence.time_source)   # "given", "filename (<format>)" or "none"
 
 Times are stored relative to the first image (except an explicit list, which is
-kept as given) and are carried into every pair's ``MeshSolution`` as
-``(f_time, g_time)`` — the times of *that pair's* reference and target images —
+kept as given) and are carried into every pair's ``Mesh`` as ``time`` —
+``(reference, target)``, the times of *that pair's* two images —
 and on into ``Particle`` and ``Field`` (:doc:`05_particle`, :doc:`06_field`).
 They survive ``save``/``load``.
 
@@ -97,7 +97,7 @@ The problem: a fixed triangulation distorts
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Tracking progressive deformation sounds like it should mean "solve one mesh, then
-just keep displacing its same nodes frame after frame." It doesn't work, because
+just keep displacing its same subsets image after image." It doesn't work, because
 the triangulation itself is only valid geometry for however much the region has
 deformed *so far*. Push it far enough and elements skew, and eventually fold over
 — exactly the compatibility failure ``Mesh::solve`` guards against in
@@ -105,7 +105,7 @@ deformed *so far*. Push it far enough and elements skew, and eventually fold ove
 
 .. image:: /_static/gifs/sequence_distortion.gif
    :alt: The same fixed triangulation, generated once from a shear-band image
-         series, replayed at each frame's accumulated node position. The interior
+         series, replayed at each image's accumulated subset positions. The interior
          mesh visibly skews into a parallelogram-like shear band across frames,
          and the worst element angle drops, even though every underlying
          correlation stayed above 0.998 C_ZNCC — this is a geometry problem, not
@@ -113,93 +113,117 @@ deformed *so far*. Push it far enough and elements skew, and eventually fold ove
    :width: 460px
    :align: center
 
-This uses the real ``images/SB`` shear-band series: one ``Mesh`` solved once
-(``sync=True`` reuses that same node connectivity for every pair, rather than
-re-triangulating), then its nodes are displaced by each frame's real solved
-displacement and replotted with the *same* elements throughout. Correlation
-quality never drops — the DIC solve is fine — but the geometry it's reporting
-strain on becomes progressively less trustworthy. This is precisely why
-``Sequence`` exists: it re-triangulates when the geometry actually needs it,
-rather than never.
+This uses the real ``images/SB`` shear-band series: the first pair's mesh, its
+subsets displaced by each image's real solved displacement and replotted with the
+*same* elements throughout. Correlation quality never drops — the DIC solve is
+fine — but the geometry it's reporting strain on becomes progressively less
+trustworthy. This is why ``Sequence`` builds a fresh mesh over the tracked region
+at each reference update (``reference_update_subset_regeneration=True``, the
+default), rather than never.
 
 .. tip::
    To reproduce a shear-band series like the distortion demo above, use
-   ``mode="SB"`` in ``deformation_cfg`` — but note the shear-band strain is read
-   from **``comp[4]``**, not ``comp[0]``: ``deformation_cfg={"comp": [0,0,0,0,
-   0.08, 0,0,0,0,0,0,0], "mode": "SB", "option": "sin", "width": 100.0}``.
+   ``deformation=gp.speckle.deformation.ShearBand(nominal_shear_strain=0.08, width=100.0)``
+   (:doc:`01_images_and_masks`).
 
 Fixed reference vs advancing it
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Every pair in a sequence is a reference image ``f`` correlated against a target
-image ``g``. There are two basic strategies for choosing ``f`` as you move through
-the frames, discussed generally (for image-based deformation measurement in
+Every pair in a sequence is a reference image correlated against a target image.
+There are two basic strategies for choosing the reference as you move through the
+images, discussed generally (for image-based deformation measurement in
 geotechnics) in Stanier, Blaber, Take & White (2016), *Improved image-based
 deformation measurement for geotechnical applications*, Canadian Geotechnical
 Journal:
 
-- **Fixed reference** — always correlate against frame 0. Displacements are
-  cumulative and drift-free, but correlation gets harder every frame as the
-  deformation from frame 0 grows.
-- **Incremental reference** — advance ``f`` to the previous frame after every
-  pair. Each individual correlation stays easy (small increments), at the cost of
-  needing to sum per-pair displacements to get anything cumulative, and small
-  per-pair errors can accumulate ("drift").
+- **Fixed reference** — always correlate against image 0. Displacements are
+  cumulative and drift-free, but correlation gets harder every image as the
+  deformation from image 0 grows.
+- **Incremental reference** — move the reference to the previous image after
+  every pair. Each individual correlation stays easy (small steps), at the cost
+  of needing to add up the steps to get anything cumulative, and small per-pair
+  errors can accumulate ("drift").
 
-``geopyv_dev`` defaults to the fixed-reference strategy (``sequential=False``),
-but doesn't commit to it rigidly: if a pair fails to correlate directly against
-the fixed reference, the solver automatically falls back to the previous frame as
-a one-off reference and retries — it only advances, or "leapfrogs" the reference
-forward, when the fixed reference actually stops working, rather than either every
-frame (``sequential=True``) or never. There's no separate ``leapfrog`` flag; it's
-what the default already does, and :ref:`the flow diagram below <sequence-flow>`
-shows exactly where that fallback sits in the per-pair loop.
-
-``SequenceOptions``
-~~~~~~~~~~~~~~~~~~~~~
+``reference_updating`` chooses when the reference moves on:
 
 .. list-table::
    :header-rows: 1
 
-   * - Option
+   * - ``reference_updating``
+     - The reference moves to the previous image…
+   * - ``"correlation"`` (default, as GeoPIV-RG)
+     - only when a pair against an older reference cannot be solved (a subset
+       below ``min_c_zncc``); that pair is then solved again against the previous
+       image.
+   * - ``"every"``
+     - after every pair (the incremental strategy).
+   * - ``"residual"``
+     - as ``"correlation"``, and also when a solved pair has a subset whose
+       residual is more than 1.5 times the still pair's (images 0 → 1), allowing at
+       least ``camera_noise`` grey levels of noise per image.
+
+:ref:`The flow diagram below <sequence-flow>` shows where the reference moves in
+the per-pair loop. ``sequence.reference_image_indices`` lists, for every image,
+the image it was measured against.
+
+Other sequence settings
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``Sequence.solve`` takes every argument of ``Mesh.solve`` (each pair is a
+``Mesh``), plus:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Argument
      - Default
      - Effect
-   * - ``guide``
+   * - ``warm_start``
+     - ``"temporal"``
+     - Where each subset's starting guess comes from. ``"temporal"``: its own
+       history (its previous displacement plus the trend of the last steps), all
+       subsets at once; those that fail are solved from their solved neighbours.
+       ``"spatial"``: reliability-guided from the seed, each subset from its best
+       solved neighbour (:doc:`03_mesh`).
+   * - ``reference_update_subset_regeneration``
      - ``True``
-     - Precondition the next pair's seed warp from the previous pair's projected
-       displacement (particle-based warm start).
-   * - ``sequential``
+     - At a reference update, build a fresh mesh over the tracked region
+       (``True``), or carry the same subsets forward, each moved by its own
+       displacement (``False``, needs ``mesh_order=1``), so every subset keeps its
+       history. Between reference updates the same mesh is always reused.
+   * - ``accept_low_correlation``
      - ``False``
-     - Advance the reference to the previous frame after **every** successful
-       pair, rather than only on a correlation failure.
-   * - ``sync``
-     - ``True``
-     - Reuse the previous pair's mesh geometry (skip CDT) as long as the
-       reference hasn't changed; reset automatically whenever it does.
-   * - ``override_``
-     - ``False``
-     - On the failure-triggered reference fallback specifically, relax the next
-       pair's tolerance to 0 and bypass the post-corrections quality gate from
-       :doc:`03_mesh`, rather than letting that retry fail the whole sequence.
+     - After a reference update, accept a pair whose subsets stay below
+       ``min_c_zncc`` rather than stopping the sequence; such pairs are listed in
+       ``sequence.low_correlation_pairs``.
+   * - ``camera_noise``
+     - ``1.0``
+     - Raw camera noise (grey levels) for ``reference_updating="residual"``.
+   * - ``mesh_dir``
+     - ``None``
+     - Write each pair's mesh to this folder instead of keeping it in memory.
 
-.. code-block:: python
+How the images are loaded (the Gaussian load blur and the interpolation border)
+is set once, with ``image_kwargs={"blur": True, "border": 20}`` on the
+``Sequence`` (:doc:`01_images_and_masks`).
 
-   options = gp.SequenceOptions(guide=True, sync=True, sequential=False)
+The boundary and exclusions follow the specimen as their ``tracking`` says
+(``"flexible"`` by default for a ``PathRegion``; :doc:`01_images_and_masks`), so a
+fresh mesh at a reference update covers where the region has moved to.
 
 .. _sequence-flow:
 
-How ``Sequence::solve`` walks through the frames
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+How ``Sequence.solve`` walks through the images
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. image:: /_static/img/sequence_solve_flow.png
-   :alt: Flow diagram of Sequence::solve. Initialise f_index=0, g_index=1, then
-         loop over Mesh::solve for the current pair. On success, branch on
-         sequential (advance the reference every frame, or hold it fixed) before
-         incrementing g_index and looping while more frames remain. On failure,
-         check whether the reference was already the immediately-preceding frame
-         — if so, curtail the sequence as unsolvable; if not, fall back to that
-         frame as the new reference (optionally relaxing tolerance via override_)
-         and retry the same pair.
+   :alt: Flow diagram of Sequence.solve. Start with reference image 0 and target
+         image 1, then loop over Mesh.solve for the current pair. On success,
+         move the reference on if reference_updating says so, then move to the
+         next target image while images remain. On failure, check whether the
+         reference was already the previous image: if so, stop the sequence as
+         unsolvable; if not, move the reference to the previous image and solve
+         the same target again.
    :width: 620px
    :align: center
 
@@ -209,40 +233,39 @@ Solving
 .. code-block:: python
 
    sequence.solve(
-       local_mask     = local_mask,
-       seed_coord     = seed_coord,
-       seed_warp      = [0.0] * 12,
-       subset_order   = 2,
-       tolerance      = 0.75,
-       seed_tolerance = 0.9,
-       solver         = "icgn",
-       options        = gp.SequenceOptions(guide=True, sync=True, sequential=False),
+       local_mask,
+       seed_position,
+       subset_order=2,
+       min_c_zncc=0.75,
+       seed_min_c_zncc=0.9,
+       solver="icgn",
+       reference_updating="correlation",
+       warm_start="temporal",
    )
    print(f"solved  : {sequence.solved}")
-   print(f"n_pairs : {sequence.n_pairs}")                       # 4 pairs from 5 images
-   print(f"pair 0 mean C_ZNCC : {sequence.c_zncc(0).mean():.4f}")
-   print(f"reference_updates  : {sequence.reference_updates}")  # all False here — every
-                                                                 # pair correlated fine
-                                                                 # against frame 0 directly
+   print(f"n_pairs : {sequence.n_pairs}")                         # 4 pairs from 5 images
+   print(f"pair 0 mean C_ZNCC : {sequence.mesh_at(0).c_zncc.mean():.4f}")
+   print(f"reference images   : {sequence.reference_image_indices}")  # [0, 0, 0, 0, 0]:
+                                                                    # every pair correlated
+                                                                    # against image 0
 
 Results
 --------
 
-Two ways to reach a given pair's data, matching the general pattern from
-:doc:`00_introduction`:
+Each pair is a ``Mesh``: ``sequence.mesh_at(i)`` gives pair *i* (reading its
+images only when needed), with the whole API of :doc:`03_mesh`:
 
 .. code-block:: python
 
-   # 1. Direct per-pair array getters — no full Mesh object materialised
-   nodes = sequence.nodes(0)                    # (N, 2)
-   u     = sequence.displacements(0)[:, 0]       # x-displacements
-   zncc  = sequence.c_zncc(0)
-   node5 = sequence.nodes(0, subset_index=5)     # a single row, (2,)
+   m0 = sequence.mesh_at(0)
+   positions = m0.positions                 # (N, 2)
+   u         = m0.displacements[:, 0]       # x-displacements from pair 0's reference
+   zncc      = m0.c_zncc
+   print(positions[5], m0.reference_image_path, m0.target_image_path)
 
-   # 2. A full MeshWrapper for one pair — same object type/API as 03_mesh
-   m0 = sequence.mesh_solution_at(0)             # loads just pair 0
-   # sequence.mesh_solutions loads every pair at once — prefer mesh_solution_at()
-   # for a single pair, especially on a large sequence.
+The sequence's own settings read back the same way (``sequence.warm_start``,
+``sequence.reference_updating``, ...), and each pair's solve settings through
+``mesh_at(i)`` (``sequence.mesh_at(0).min_c_zncc``).
 
 Plotting
 ~~~~~~~~~~
@@ -252,39 +275,30 @@ composition:
 
 .. code-block:: python
 
-   sequence.inspect(mesh_idx=0, subset_idx=sequence.seed_node(0))
-   sequence.convergence(mesh_idx=0, quantity="C_ZNCC")   # one pair's histogram
-   sequence.convergence(quantity="C_ZNCC")               # all pairs pooled together
-   sequence.contour(quantity="R", mesh_idx=3)             # displacement magnitude, last pair
+   sequence.inspect(mesh_index=0, subset_index=sequence.mesh_at(0).seed_subset_index)
+   sequence.convergence(mesh_index=0, quantity="c_zncc")   # one pair's histogram
+   sequence.convergence(quantity="c_zncc")                 # all pairs pooled together
+   sequence.mesh_at(3).contour("displacement_magnitude")   # pair 3 as solved, from its reference image
 
-Leapfrog and sequential increments, and rates
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Steps and rates
+~~~~~~~~~~~~~~~~
 
-Each pair's displacements are measured from that pair's reference image — frame 0
-throughout, unless the reference leapfrogged forward. That is often not what you
-want to look at: in a progressive test you usually want *what happened between
-this frame and the last one*. ``mode`` chooses, for ``u``, ``v`` and ``R``:
-
-- ``mode="leapfrog"`` (default) — from the pair's own reference image, i.e. the
-  displacements as solved. The time step is ``g_time - f_time``.
-- ``mode="sequential"`` — from the previous target image, whatever the reference
-  was. While the reference is unchanged this is ``u(pair m) − u(pair m−1)`` at
-  each node (interpolated onto pair *m*'s nodes if the meshes differ); where the
-  reference has just moved to the previous frame, the pair's own displacement
-  already is that increment. The time step is the time between the two target
-  images.
-
-So a leapfrog-solved sequence can still be plotted sequentially, and vice versa.
-``rate=True`` divides by the matching time step, giving a velocity in px/s:
+Each pair's displacements are measured from that pair's reference image — image 0
+throughout, unless the reference moved on; ``sequence.mesh_at(m)`` plots them as
+solved. In a progressive test you usually want *what happened between this image
+and the last one* instead, and that is what
+``sequence.contour`` shows for ``u``, ``v`` and ``displacement_magnitude``: the
+step from the previous target image, whatever the reference was. While the
+reference is unchanged this is ``u(pair m) − u(pair m−1)`` at each subset
+(interpolated onto pair *m*'s subsets if the meshes differ); where the reference
+has just moved to the previous image, the pair's own displacement already is
+that step. ``rate=True`` divides by the time between the two target images,
+giving a velocity in px/s:
 
 .. code-block:: python
 
-   sequence.contour(quantity="R", mesh_idx=3, mode="sequential")              # last increment only
-   sequence.contour(quantity="u", mesh_idx=3, mode="sequential", rate=True)   # its velocity, px/s
-   sequence.contour(quantity="u", mesh_idx=3, rate=True)                      # mean velocity since frame 0
-
-   # The same numbers without plotting: an (N, 2) increment and its time step
-   du, dt = sequence.increment_displacements(3, mode="sequential")
+   sequence.contour("displacement_magnitude", mesh_index=3)   # the last step only
+   sequence.contour("u", mesh_index=3, rate=True)             # its velocity, px/s
 
 Rates need the sequence's times (see *Image timing* above); without them
 ``rate=True`` raises an error saying how to supply them. Strain rates come from a
@@ -301,33 +315,31 @@ Save and reload
 Adaptive masking
 ------------------
 
-``sequence.solve(..., solver_options={"masking": "adaptive"})`` applies adaptive
+``sequence.solve(..., subset_adaptivity=True)`` applies adaptive
 masking (:doc:`03_mesh`) to every pair. The **first two images are taken as a still
 pair**: recording should start before anything moves (small rigid camera movement
 is fine). That first pair is solved plainly and only supplies the camera noise; every
 later pair is screened against it, including after a reference update. Each pair's
-``mesh_solution_at(i).seams`` holds its record, and ``sequence.contour(...)`` /
+``mesh_at(i)._seams`` holds its record, and ``sequence.contour(...)`` /
 ``sequence.inspect(...)`` take the same adaptive quantities and options as a
-``Mesh``. In the GUI, **Masking: Adaptive** in the Solver section does the same.
+``Mesh``. In the GUI, **Subset adaptivity** in the Solver section does the same.
 
 Key takeaways
 --------------
 
-- A ``Sequence`` is a series of independently-generated ``Mesh``\ es, not one mesh
-  reused frame after frame — that reuse is exactly what causes the distortion
+- A ``Sequence`` is a series of ``Mesh``\ es: one mesh reused while the reference
+  is unchanged, and a fresh one over the tracked region at each reference update
+  — reusing one mesh for the whole test is what causes the distortion
   demonstrated above.
-- The default reference strategy is a fixed frame-0 reference that automatically
-  falls back ("leapfrogs") to the previous frame only when direct correlation
-  against frame 0 fails — not every-frame advancement (``sequential=True``) and
-  not a rigid fixed reference either.
-- ``sync=True`` reuses mesh geometry between pairs when the reference hasn't
-  changed, and resets automatically when it has.
-- Two ways to reach a pair's data: direct array getters (``sequence.nodes(i, ...)``),
-  or a full ``mesh_solution_at(i)`` when you want the whole ``Mesh``-like API.
+- The default ``reference_updating="correlation"`` keeps image 0 as the reference
+  and moves it to the previous image only when a pair against it cannot be
+  solved; ``"every"`` moves it after every pair; ``"residual"`` also watches the
+  fit's residual.
+- ``sequence.mesh_at(i)`` gives pair *i* as a ``Mesh``, with that API's getters
+  and plots.
 - ``time`` (a time step, one time per image, or timestamps read from the file
-  names) lets results be plotted as rates; ``mode="leapfrog"``/``"sequential"``
-  chooses whether a pair's displacement is measured from its reference image or
-  from the previous frame.
+  names) lets results be plotted as rates; ``sequence.contour`` shows each
+  step from the previous image, ``sequence.mesh_at(m).contour`` the pair as solved.
 
 **Next:** :doc:`05_particle` — tracking material points through time with
 ``Particle``.

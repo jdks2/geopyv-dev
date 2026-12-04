@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use geopyv_dev::calibration::{CalibrationParams, CalibrationSolution};
+use geopyv_dev::calibration::{Calibration, CalibrationSolution, CameraModel};
 use geopyv_dev::io::GeopyvObject;
 
 use crate::colormap::{self, ColormapType};
@@ -28,21 +28,23 @@ pub struct CalibrationRequest {
     /// Folder holding the board images.
     pub dir: PathBuf,
     /// Shared file-name prefix of the images to use ("" = all).
-    pub common_name: String,
-    /// Image extension, with the dot (e.g. ".jpg").
-    pub file_format: String,
+    pub prefix: String,
+    /// Image extension, with the dot (e.g. ".png").
+    pub extension: String,
     /// Chessboard columns and rows, square and marker side lengths (board units).
     pub columns: usize,
     pub rows: usize,
     pub square_length: f64,
     pub marker_length: f64,
-    /// Numeric file-name suffix of the image that sets the object frame
-    /// (`None`: the last accepted image).
-    pub ext_id: Option<i64>,
+    /// Name of the length unit (e.g. "mm"), shown on calibrated plots.
+    pub units: String,
+    /// Position among the accepted images of the one that sets the object
+    /// plane (`None`: the last).
+    pub object_plane_image_index: Option<usize>,
     /// Binarisation threshold before detection (`None`: none).
-    pub binary_threshold: Option<f64>,
+    pub binarisation_threshold: Option<f64>,
     /// Minimum detected corners for an image to be used.
-    pub acceptance_threshold: usize,
+    pub min_corners: usize,
 }
 
 /// How the GUI solves calibrations. The Python package supplies one when it
@@ -50,7 +52,7 @@ pub struct CalibrationRequest {
 pub struct CalibrationBackend {
     /// `Err(reason)` when calibrations cannot be solved (e.g. OpenCV missing).
     pub available: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
-    pub solve: Box<dyn Fn(&CalibrationRequest) -> Result<CalibrationSolution, String> + Send + Sync>,
+    pub solve: Box<dyn Fn(&CalibrationRequest) -> Result<Calibration, String> + Send + Sync>,
 }
 
 // ---------------------------------------------------------------------------
@@ -89,7 +91,7 @@ impl CalibrationQuantity {
 
     fn label(self) -> &'static str {
         match self {
-            Self::R => "R (px)",
+            Self::R => "magnitude (px)",
             Self::U => "u (px)",
             Self::V => "v (px)",
         }
@@ -143,7 +145,7 @@ impl CalibrationViewState {
 /// A saved calibration, or why it could not be read.
 pub fn load_calibration(path: &Path) -> Result<CalibrationSolution, String> {
     match geopyv_dev::io::load(path) {
-        Ok(GeopyvObject::Calibration(c)) => Ok(c),
+        Ok(GeopyvObject::Calibration(c)) => c.solution.ok_or_else(|| format!("{} is not solved", path.display())),
         Ok(_) => Err(format!("{} is not a calibration", path.display())),
         Err(e) => Err(e.to_string()),
     }
@@ -157,7 +159,7 @@ pub fn calibration_combo(
     label: &str,
     none_label: &str,
     calibrations: &[PathBuf],
-    chosen: &mut Option<(PathBuf, CalibrationParams)>,
+    chosen: &mut Option<(PathBuf, CameraModel)>,
 ) -> bool {
     let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let current = chosen.as_ref().map_or(none_label.to_string(), |(p, _)| stem(p));
@@ -172,7 +174,7 @@ pub fn calibration_combo(
             for p in calibrations {
                 let on = chosen.as_ref().is_some_and(|(c, _)| c == p);
                 if ui.selectable_label(on, stem(p)).clicked() && !on {
-                    match load_calibration(p).and_then(|c| c.params().map_err(|e| e.to_string())) {
+                    match load_calibration(p).map(|c| c.camera_model) {
                         Ok(params) => {
                             *chosen = Some((p.clone(), params));
                             changed = true;
@@ -196,10 +198,11 @@ pub struct NewCalibrationForm {
     pub rows: String,
     pub square_length: String,
     pub marker_length: String,
-    pub common_name: String,
-    pub ext_id: String,
-    pub binary_threshold: String,
-    pub acceptance_threshold: String,
+    pub units: String,
+    pub prefix: String,
+    pub object_plane_image_index: String,
+    pub binarisation_threshold: String,
+    pub min_corners: String,
     /// Which board image the central pane previews.
     pub preview: usize,
     pub error: Option<String>,
@@ -213,10 +216,11 @@ impl Default for NewCalibrationForm {
             rows: String::new(),
             square_length: String::new(),
             marker_length: String::new(),
-            common_name: String::new(),
-            ext_id: String::new(),
-            binary_threshold: String::new(),
-            acceptance_threshold: "50".to_string(),
+            units: "mm".to_string(),
+            prefix: String::new(),
+            object_plane_image_index: String::new(),
+            binarisation_threshold: String::new(),
+            min_corners: "50".to_string(),
             preview: 0,
             error: None,
         }
@@ -237,17 +241,21 @@ impl NewCalibrationForm {
         if marker_length >= square_length {
             return Err("The marker must be smaller than the square".into());
         }
+        let units = self.units.trim();
+        if units.is_empty() {
+            return Err("Units: the length unit's name, e.g. mm".into());
+        }
         let blank_or = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
-        let ext_id = blank_or(&self.ext_id)
-            .map(|v| v.parse::<i64>())
+        let object_plane_image_index = blank_or(&self.object_plane_image_index)
+            .map(|v| v.parse::<usize>())
             .transpose()
-            .map_err(|_| "Object-frame image: its number, or blank".to_string())?;
-        let binary_threshold = blank_or(&self.binary_threshold)
+            .map_err(|_| "Object-plane image: its position among the images used (0 = first), or blank".to_string())?;
+        let binarisation_threshold = blank_or(&self.binarisation_threshold)
             .map(|v| v.parse::<f64>())
             .transpose()
             .map_err(|_| "Threshold: a grey level, or blank".to_string())?;
-        let acceptance_threshold = self.acceptance_threshold.trim().parse::<usize>().map_err(|_| "Minimum corners: a whole number".to_string())?;
-        let prefix = self.common_name.trim();
+        let min_corners = self.min_corners.trim().parse::<usize>().map_err(|_| "Minimum corners: a whole number".to_string())?;
+        let prefix = self.prefix.trim();
         let chosen: Vec<&PathBuf> = images
             .iter()
             .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix)))
@@ -258,22 +266,23 @@ impl NewCalibrationForm {
         // the most common extension among them, as gp.Calibration takes one
         let mut exts: Vec<String> = chosen.iter().filter_map(|p| p.extension()).map(|e| e.to_string_lossy().to_string()).collect();
         exts.sort();
-        let file_format = exts
+        let extension = exts
             .chunk_by(|a, b| a == b)
             .max_by_key(|g| g.len())
             .map(|g| format!(".{}", g[0]))
-            .unwrap_or_else(|| ".jpg".into());
+            .unwrap_or_else(|| ".png".into());
         Ok(CalibrationRequest {
             dir: dir.to_path_buf(),
-            common_name: prefix.to_string(),
-            file_format,
+            prefix: prefix.to_string(),
+            extension,
             columns,
             rows,
             square_length,
             marker_length,
-            ext_id,
-            binary_threshold,
-            acceptance_threshold,
+            units: units.to_string(),
+            object_plane_image_index,
+            binarisation_threshold,
+            min_corners,
         })
     }
 }
@@ -285,7 +294,7 @@ impl NewCalibrationForm {
 #[derive(Default)]
 struct SolveState {
     running: bool,
-    result: Option<Result<CalibrationSolution, String>>,
+    result: Option<Result<Calibration, String>>,
 }
 
 pub struct CalibrationTabState {
@@ -317,7 +326,7 @@ impl CalibrationTabState {
     }
 
     /// The finished solve and its name, once.
-    pub fn check_solve_complete(&mut self) -> Option<Result<(CalibrationSolution, String), String>> {
+    pub fn check_solve_complete(&mut self) -> Option<Result<(Calibration, String), String>> {
         let mut s = self.solve_state.lock().unwrap();
         if s.running {
             return None;
@@ -439,7 +448,7 @@ impl CalibrationTabState {
             ui.label(egui::RichText::new(text).size(15.0).color(ui.visuals().weak_text_color()));
             return;
         };
-        let k = &sol.intmat;
+        let k = &sol.camera_model.intrinsic_matrix;
         let err = sol.reprojection_error();
         let r: Vec<f64> = err.rows().into_iter().map(|e| e[0].hypot(e[1])).collect();
         let mean = r.iter().sum::<f64>() / r.len().max(1) as f64;
@@ -455,7 +464,7 @@ impl CalibrationTabState {
             };
             row("Focal length (px)", format!("{:.1}, {:.1}", k[[0, 0]], k[[1, 1]]));
             row("Principal point (px)", format!("{:.1}, {:.1}", k[[0, 2]], k[[1, 2]]));
-            let d = sol.dist;
+            let d = sol.camera_model.distortion_coefficients;
             row("Radial k1, k2, k3", format!("{}, {}, {}", format_sci(d[0]), format_sci(d[1]), format_sci(d[4])));
             row("Tangential p1, p2", format!("{}, {}", format_sci(d[2]), format_sci(d[3])));
             row("Images used", n_images.to_string());
@@ -486,7 +495,7 @@ impl CalibrationTabState {
             }
             CalibrationPane::Undistortion | CalibrationPane::Error => {
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.view.quantity, CalibrationQuantity::R, "R");
+                    ui.radio_value(&mut self.view.quantity, CalibrationQuantity::R, "magnitude");
                     ui.radio_value(&mut self.view.quantity, CalibrationQuantity::U, "u");
                     ui.radio_value(&mut self.view.quantity, CalibrationQuantity::V, "v");
                 });
@@ -547,8 +556,10 @@ impl CalibrationTabState {
             field("Name:", &mut f.name, "Saved as Calibrations/<name>.pyv");
             field("Columns:", &mut f.columns, "Chessboard squares across");
             field("Rows:", &mut f.rows, "Chessboard squares down");
-            field("Square length:", &mut f.square_length, "Side of one square, in the units results should use (e.g. mm)");
-            field("Marker length:", &mut f.marker_length, "Side of one ArUco marker, same units");
+            field("Square length:", &mut f.square_length, "Side of one chessboard square, in Units");
+            field("Marker length:", &mut f.marker_length, "Side of one ArUco marker, in Units");
+            field("Units:", &mut f.units, "Name of the length unit the board is measured in (e.g. mm); \
+                   calibrated displacements and positions are in it. Default mm");
         });
 
         ui.add_space(6.0);
@@ -559,12 +570,12 @@ impl CalibrationTabState {
                 ui.add(egui::TextEdit::singleline(text).desired_width(90.0));
                 ui.end_row();
             };
-            field("File prefix:", &mut f.common_name, "Use only images whose names start with this (blank: all)");
-            field("Object-frame image:", &mut f.ext_id,
-                  "Number in the file name of the image taken with the board on the specimen face; \
-                   it sets the object coordinates (blank: the last image used)");
-            field("Threshold:", &mut f.binary_threshold, "Grey level to binarise at before detection (blank: none)");
-            field("Minimum corners:", &mut f.acceptance_threshold, "Images with fewer corners found are not used");
+            field("File prefix:", &mut f.prefix, "Use only images whose names start with this (blank: all)");
+            field("Object-plane image:", &mut f.object_plane_image_index,
+                  "Position among the images used (0 = first) of the image taken with the board on the \
+                   specimen face; it sets the object coordinates (blank: the last image used)");
+            field("Threshold:", &mut f.binarisation_threshold, "Grey level to binarise at before detection (blank: none)");
+            field("Minimum corners:", &mut f.min_corners, "Images with fewer corners found are not used");
         });
 
         ui.add_space(8.0);

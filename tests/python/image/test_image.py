@@ -15,7 +15,7 @@ Strategy (per plan §Phase 3 — Validation):
 
 Image loading: cv2 is used to replicate geopyv's pre-processing exactly
 (BGR2GRAY + GaussianBlur), then the resulting numpy array is passed to
-`Image(image_gs=arr, border=20)`.  This decouples the B-spline math from
+`Image(pixel_intensities=arr, border=20)`.  This decouples the B-spline math from
 any image-loading discrepancy.
 
 Tolerance tiers:
@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 
 from geopyv_dev import Image
+from geopyv_dev._geopyv_dev import _internal
 
 # ---------------------------------------------------------------------------
 # Shared test image
@@ -49,26 +50,26 @@ def rust_image():
     img = cv2.imread(REF_JPG, cv2.IMREAD_COLOR)
     gs = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     gs = cv2.GaussianBlur(gs, ksize=(5, 5), sigmaX=1.1, sigmaY=1.1)
-    image_gs_f64 = gs.astype(np.float64)
-    return Image(image_gs=image_gs_f64, border=BORDER)
+    pixel_intensities_f64 = gs.astype(np.float64)
+    return Image(pixel_intensities=pixel_intensities_f64, border=BORDER)
 
 
 # ---------------------------------------------------------------------------
-# image_gs property
+# pixel_intensities property
 # ---------------------------------------------------------------------------
 
 
-def test_image_gs_shape(rust_image):
-    assert rust_image.image_gs.shape == (1001, 1001)
+def test_pixel_intensities_shape(rust_image):
+    assert rust_image.pixel_intensities.shape == (1001, 1001)
 
 
-def test_image_gs_dtype(rust_image):
-    assert rust_image.image_gs.dtype == np.float64
+def test_pixel_intensities_dtype(rust_image):
+    assert rust_image.pixel_intensities.dtype == np.float64
 
 
-def test_image_gs_spot_values(rust_image):
+def test_pixel_intensities_spot_values(rust_image):
     """Values must exactly match the Python uint8 greyscale intensities."""
-    gs = rust_image.image_gs
+    gs = rust_image.pixel_intensities
     assert gs[0, 0] == 0.0
     assert gs[0, 1000] == 66.0
     assert gs[500, 500] == 143.0
@@ -91,11 +92,11 @@ def test_border(rust_image):
 
 
 def test_qcqt_shape(rust_image):
-    assert rust_image.qcqt.shape == (1001 * 6, 1001 * 6)
+    assert _internal.image_qcqt(rust_image).shape == (1001 * 6, 1001 * 6)
 
 
 def test_qcqt_dtype(rust_image):
-    assert rust_image.qcqt.dtype == np.float64
+    assert _internal.image_qcqt(rust_image).dtype == np.float64
 
 
 def _block(qcqt, i, j):
@@ -118,7 +119,7 @@ def test_qcqt_block_pixel_50_100(rust_image):
         [-3.21170097e-01,  2.32357673e-01,  2.96092192e-01,
          -1.40902419e-01, -1.30745939e-01,  6.34944538e-02],
     ])
-    np.testing.assert_allclose(_block(rust_image.qcqt, 50, 100), expected, atol=1e-12)
+    np.testing.assert_allclose(_block(_internal.image_qcqt(rust_image), 50, 100), expected, atol=1e-12)
 
 
 def test_qcqt_block_pixel_200_400(rust_image):
@@ -137,7 +138,7 @@ def test_qcqt_block_pixel_200_400(rust_image):
         [-1.54189207e-01, -4.35991355e-01, -2.93271520e-01,
           3.14781230e-01,  2.98225759e-01, -1.69668067e-01],
     ])
-    np.testing.assert_allclose(_block(rust_image.qcqt, 200, 400), expected, atol=1e-12)
+    np.testing.assert_allclose(_block(_internal.image_qcqt(rust_image), 200, 400), expected, atol=1e-12)
 
 
 def test_qcqt_block_pixel_500_500(rust_image):
@@ -156,7 +157,7 @@ def test_qcqt_block_pixel_500_500(rust_image):
         [-1.21714772e-01,  3.95085338e-01,  1.80177059e-01,
          -1.54063858e-01, -2.34214927e-01,  1.15647384e-01],
     ])
-    np.testing.assert_allclose(_block(rust_image.qcqt, 500, 500), expected, atol=1e-12)
+    np.testing.assert_allclose(_block(_internal.image_qcqt(rust_image), 500, 500), expected, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------
@@ -169,3 +170,17 @@ def test_repr(rust_image):
     assert "Image" in r
     assert "1001" in r
     assert "20" in r
+
+
+def test_load_blur_option(tmp_path):
+    """blur=False keeps the file's greyscale values; the default blurs them."""
+    from PIL import Image as PILImage
+    import geopyv_dev as gp
+    rng = np.random.default_rng(0)
+    raw = rng.integers(0, 256, (40, 50)).astype(np.uint8)
+    p = tmp_path / "g.png"
+    PILImage.fromarray(raw).save(p)
+    plain = np.asarray(gp.Image(path=str(p), blur=False).pixel_intensities)
+    blurred = np.asarray(gp.Image(path=str(p)).pixel_intensities)
+    assert np.array_equal(plain, raw.astype(float))
+    assert blurred.std() < 0.6 * plain.std()

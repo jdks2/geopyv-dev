@@ -55,6 +55,10 @@ const CURRENT_VERSION: u32 = 1;
 pub struct ProjectMeta {
     pub name: String,
     pub version: u32,
+    /// How every solve loads its images (`Image(path, blur=, border=)`),
+    /// set on the Images tab.
+    #[serde(default)]
+    pub image: geopyv_dev::image::ImageConfig,
 }
 
 // ---------------------------------------------------------------------------
@@ -103,6 +107,7 @@ impl Project {
         let meta = ProjectMeta {
             name,
             version: CURRENT_VERSION,
+            image: Default::default(),
         };
         write_meta(root, &meta)?;
 
@@ -134,6 +139,12 @@ impl Project {
             root: root.to_path_buf(),
             meta,
         })
+    }
+
+    /// Set the image loading settings and save them to `project.json`.
+    pub fn set_image_config(&mut self, image: geopyv_dev::image::ImageConfig) -> Result<(), ProjectError> {
+        self.meta.image = image;
+        write_meta(&self.root, &self.meta)
     }
 
     // -----------------------------------------------------------------------

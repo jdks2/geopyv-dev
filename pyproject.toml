@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "geopyv_dev"
-version = "0.2.4"
+version = "0.3.0"
 description = "A PIV/DIC analysis package for geotechnics."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -46,3 +46,10 @@ exclude = [
     { path = "demo/**/*", format = "sdist" },
     { path = "images/**/*", format = "sdist" },
 ]
+
+[tool.pyright]
+# `pyright demo` type-checks the demos against the package's .pyi stubs.
+include = ["demo"]
+pythonVersion = "3.10"
+venvPath = "."
+venv = ".venv"

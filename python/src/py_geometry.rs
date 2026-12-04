@@ -1,416 +1,228 @@
-//! PyO3 wrappers for `geopyv_dev::geometry` (utilities, region, meshing).
+//! PyO3 wrappers for `geopyv_dev::geometry` (region, meshing).
 
 use ndarray::{Array2, ArrayView2};
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2, PyReadonlyArray3};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
+use pyo3_stub_gen::derive::*;
 
-use geopyv_dev::geometry::{meshing, region, utilities};
+use geopyv_dev::geometry::{meshing, region};
+use geopyv_dev::masks::{LocalMask, MaskShape};
 
-use crate::Error;
-
-// ===========================================================================
-// Utilities — free functions
-// ===========================================================================
-
-/// Return the characteristic element length for an equilateral triangle of
-/// the given area: ``sqrt(4 * |area| / sqrt(3))``.
-#[pyfunction]
-pub fn area_to_length(area: f64) -> f64 {
-    utilities::area_to_length(area)
-}
-
-/// Compute the area of a polygon (Shoelace formula).
-///
-/// Parameters
-/// ----------
-/// pts : np.ndarray (N, 2)
-///     Vertices as ``[x, y]`` rows (clockwise or counter-clockwise).
-#[pyfunction]
-pub fn poly_area(pts: PyReadonlyArray2<f64>) -> f64 {
-    utilities::poly_area(pts.as_array())
-}
-
-/// Test whether three points A, B, C are arranged counter-clockwise.
-#[pyfunction]
-pub fn ccw(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
-    utilities::ccw(a, b, c)
-}
-
-/// Test whether line segment AB intersects line segment CD.
-#[pyfunction]
-pub fn intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
-    utilities::intersect(a, b, c, d)
-}
-
-/// Check a 6-node polygon for self-intersection between non-adjacent segments.
-///
-/// Parameters
-/// ----------
-/// n : np.ndarray (6, 2)
-///     Six ``[x, y]`` polygon vertices.
-///
-/// Returns
-/// -------
-/// list[int] or None
-///     ``[i, j]`` segment-index pair of the first intersection, or ``None``.
-#[pyfunction]
-pub fn polysect(n: PyReadonlyArray2<f64>) -> PyResult<Option<[usize; 2]>> {
-    let arr = n.as_array();
-    if arr.nrows() != 6 {
-        return Err(PyValueError::new_err("polysect requires exactly 6 points"));
-    }
-    let pts: [[f64; 2]; 6] =
-        std::array::from_fn(|i| [arr[[i, 0]], arr[[i, 1]]]);
-    Ok(utilities::polysect(&pts))
-}
-
-/// Compute the centroid of a polygon.
-///
-/// Note: replicates a typo in the Python source where the y-centroid
-/// accumulation uses the x-component of the first vertex instead of y.
-/// This is preserved for numerical equivalence.
-///
-/// Parameters
-/// ----------
-/// coords : np.ndarray (N, 2)
-///     Polygon vertices as ``[x, y]`` rows.
-///
-/// Returns
-/// -------
-/// np.ndarray (2,)
-#[pyfunction]
-pub fn polycentroid<'py>(
-    py: Python<'py>,
-    coords: PyReadonlyArray2<f64>,
-) -> Bound<'py, PyArray1<f64>> {
-    let c = utilities::polycentroid(coords.as_array());
-    ndarray::Array1::from_vec(vec![c[0], c[1]]).into_pyarray_bound(py)
-}
-
-/// Compute a plottable triangulation from a mesh element connectivity array.
-///
-/// Parameters
-/// ----------
-/// elements : np.ndarray (N, 3 or 6), dtype uint32
-///     Element connectivity (node indices).
-/// x, y : np.ndarray (M,)
-///     Node coordinates.
-/// mesh_order : int
-///     1 for linear (3-node) or 2 for quadratic (6-node) triangles.
-///
-/// Returns
-/// -------
-/// (triangulation, x_path, y_path) — all numpy arrays.
-#[pyfunction]
-pub fn plot_triangulation<'py>(
-    py: Python<'py>,
-    elements: PyReadonlyArray2<u32>,
-    x: PyReadonlyArray1<f64>,
-    y: PyReadonlyArray1<f64>,
-    mesh_order: u32,
-) -> PyResult<(
-    Bound<'py, PyArray2<u32>>,
-    Bound<'py, PyArray2<f64>>,
-    Bound<'py, PyArray2<f64>>,
-)> {
-    let (tri, xp, yp) = utilities::plot_triangulation(
-        elements.as_array(),
-        x.as_array(),
-        y.as_array(),
-        mesh_order,
-    );
-    Ok((
-        tri.into_pyarray_bound(py),
-        xp.into_pyarray_bound(py),
-        yp.into_pyarray_bound(py),
-    ))
-}
+use crate::{py_mask::PyMask, Error};
 
 // ===========================================================================
 // Region classes
 // ===========================================================================
 
+/// Getters shared by the two region classes (a region is a description: it
+/// has no setters, and solving never changes it).
 macro_rules! impl_region_pymethods {
     ($ty:ty, $repr_name:literal) => {
+        #[gen_stub_pymethods]
         #[pymethods]
         impl $ty {
+            /// ``"flexible"``, ``"rigid"``, ``"static"`` or ``"defined"``.
             #[getter]
-            fn option(&self) -> String {
-                self.inner.option.to_string()
+            fn tracking(&self) -> &'static str {
+                self.inner.tracking.name()
             }
 
+            /// Whether the region's pixels are masked out of the subsets
+            /// (outside a boundary, inside an exclusion).
             #[getter]
-            fn hard(&self) -> bool {
-                self.inner.hard
+            fn region_mask_subsets(&self) -> bool {
+                self.inner.region_mask_subsets
             }
 
+            /// Centre ``[x, y]`` in the first image.
             #[getter]
-            fn compensate(&self) -> bool {
-                self.inner.compensate
+            fn centre(&self) -> [f64; 2] {
+                self.inner.centre
             }
 
+            /// Vertices ``(N, 2)`` in the first image, or ``(n_images, N, 2)``
+            /// for a ``"defined"`` region.
             #[getter]
-            fn solved(&self) -> bool {
-                self.inner.solved
+            fn positions<'py>(&self, py: Python<'py>) -> PyObject {
+                match &self.inner.defined_positions {
+                    Some(d) => d.clone().into_pyarray_bound(py).into_any().unbind(),
+                    None => self.inner.positions.clone().into_pyarray_bound(py).into_any().unbind(),
+                }
             }
 
+            /// The local Mask of the subset that registers a rigid region.
             #[getter]
-            fn counter(&self) -> usize {
-                self.inner.counter
-            }
-
-            #[getter]
-            fn calibrated(&self) -> bool {
-                self.inner.calibrated
-            }
-
-            #[setter]
-            fn set_calibrated(&mut self, val: bool) {
-                self.inner.calibrated = val;
-            }
-
-            #[getter]
-            fn current_nodes<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-                self.inner.current_nodes.clone().into_pyarray_bound(py)
-            }
-
-            #[setter]
-            fn set_current_nodes(&mut self, nodes: PyReadonlyArray2<f64>) {
-                self.inner.current_nodes = nodes.as_array().to_owned();
-            }
-
-            #[getter]
-            fn current_centre<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-                ndarray::arr1(&self.inner.current_centre).into_pyarray_bound(py)
-            }
-
-            #[setter]
-            fn set_current_centre(&mut self, centre: [f64; 2]) {
-                self.inner.current_centre = centre;
-            }
-
-            #[getter]
-            fn history_nodes<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyArray2<f64>>> {
-                self.inner.history_nodes.iter()
-                    .map(|n| n.clone().into_pyarray_bound(py))
-                    .collect()
-            }
-
-            #[setter]
-            fn set_history_nodes(&mut self, nodes_list: Vec<PyReadonlyArray2<f64>>) {
-                self.inner.history_nodes = nodes_list.iter()
-                    .map(|n| n.as_array().to_owned())
-                    .collect();
-            }
-
-            #[getter]
-            fn history_centres(&self) -> Vec<[f64; 2]> {
-                self.inner.history_centres.clone()
-            }
-
-            #[setter]
-            fn set_history_centres(&mut self, centres: Vec<[f64; 2]>) {
-                self.inner.history_centres = centres;
-            }
-
-            #[setter]
-            fn set_counter(&mut self, val: usize) {
-                self.inner.counter = val;
-            }
-
-            #[setter]
-            fn set_ref_index(&mut self, val: Option<usize>) {
-                self.inner.ref_index = val;
-            }
-
-            fn store_rigid(&mut self, warp: PyReadonlyArray1<f64>) -> PyResult<()> {
-                let w: Vec<f64> = warp.as_array().to_vec();
-                self.inner.store_rigid(&w).map_err(Error::from)?;
-                Ok(())
-            }
-
-            fn store_flexible(&mut self, warp: PyReadonlyArray2<f64>) -> PyResult<()> {
-                self.inner.store_flexible(warp.as_array()).map_err(Error::from)?;
-                Ok(())
-            }
-
-            fn update(&mut self, filepath: &str) {
-                self.inner.update(filepath);
+            fn tracking_local_mask(&self) -> PyResult<PyMask> {
+                let (shape, size) = self.inner.tracking_mask.clone();
+                Ok(PyMask::from_local(LocalMask::new(shape, size).map_err(Error::from)?))
             }
 
             fn __repr__(&self) -> String {
                 format!(
-                    concat!($repr_name, "(n_nodes={}, option='{}')"),
-                    self.inner.current_nodes.nrows(),
-                    self.inner.option,
+                    concat!($repr_name, "(vertices={}, tracking='{}', region_mask_subsets={})"),
+                    self.inner.n_vertices(),
+                    self.inner.tracking.name(),
+                    if self.inner.region_mask_subsets { "True" } else { "False" },
                 )
             }
         }
     };
 }
 
-/// Circular tracked boundary region.
+/// The shape and size of a local Mask given as ``tracking_local_mask``.
+fn tracking_mask(mask: Option<PyRef<'_, PyMask>>) -> PyResult<Option<(MaskShape, usize)>> {
+    mask.map(|m| m.local_mask_ref().map(|lm| (lm.shape.clone(), lm.size))).transpose()
+}
+
+/// A circular region: the boundary of a mesh or an exclusion from it.
 ///
 /// Parameters
 /// ----------
-/// centre : array-like [x, y]
-/// radius : float, optional (default 50.0)
-/// size : float, optional — arc spacing between vertices (default 20.0)
-/// option : str, optional — 'D', 'S', 'R', or 'F' (default 'F')
-/// hard : bool, optional (default True)
-/// compensate : bool, optional (default True)
+/// centre : (float, float)
+///     Centre ``[x, y]`` in px.
+/// radius : float, optional
+///     Radius in px. Default 50.
+/// vertex_spacing : float, optional
+///     Distance between the polygon's vertices in px (at least 6
+///     vertices). Default 20.
+/// tracking : {"flexible", "rigid", "static"}, optional
+///     How it follows the specimen through a sequence: every vertex with
+///     the measured displacement (``"flexible"``, default), translating and
+///     rotating as one body (``"rigid"``, registered by its own subset at the
+///     centre), or not at all (``"static"``).
+/// region_mask_subsets : bool, optional
+///     Mask its pixels out of the subsets (outside a boundary, inside an
+///     exclusion). Default True.
+/// tracking_local_mask : Mask, optional
+///     The local Mask of the subset that registers a ``"rigid"`` region.
+///     Default: a circle of the region's radius.
+#[gen_stub_pyclass]
 #[pyclass(name = "CircleRegion")]
 pub struct PyCircleRegion {
-    inner: region::Region,
+    pub(crate) inner: region::Region,
 }
+
+#[gen_stub_pymethods]
 
 #[pymethods]
 impl PyCircleRegion {
     #[new]
-    #[pyo3(signature = (centre, radius=50.0, size=20.0, option="F", hard=true, compensate=true))]
+    #[pyo3(signature = (centre, radius=50.0, *, vertex_spacing=20.0, tracking="flexible", region_mask_subsets=true, tracking_local_mask=None))]
     fn new(
         centre: [f64; 2],
         radius: f64,
-        size: f64,
-        option: &str,
-        hard: bool,
-        compensate: bool,
+        vertex_spacing: f64,
+        tracking: &str,
+        region_mask_subsets: bool,
+        tracking_local_mask: Option<PyRef<'_, PyMask>>,
     ) -> PyResult<Self> {
-        let opt: region::RegionOption = option.parse().map_err(Error::from)?;
-        let r = region::Region::circle(centre, radius, size, opt, hard, compensate)
-            .map_err(Error::from)?;
-        Ok(PyCircleRegion { inner: r })
+        let tracking: region::Tracking = tracking.parse().map_err(Error::from)?;
+        let inner = region::Region::circle(
+            centre, radius, vertex_spacing, tracking, region_mask_subsets, tracking_mask(tracking_local_mask)?,
+        )
+        .map_err(Error::from)?;
+        Ok(PyCircleRegion { inner })
+    }
+
+    /// Radius in px. Default 50.
+    #[getter]
+    fn radius(&self) -> Option<f64> {
+        match self.inner.shape {
+            region::RegionShape::Circle { radius, .. } => Some(radius),
+            region::RegionShape::Path => None,
+        }
+    }
+
+    /// Distance between the polygon's vertices in px (at least 6
+    /// vertices). Default 20.
+    #[getter]
+    fn vertex_spacing(&self) -> Option<f64> {
+        match self.inner.shape {
+            region::RegionShape::Circle { vertex_spacing, .. } => Some(vertex_spacing),
+            region::RegionShape::Path => None,
+        }
     }
 }
 
 impl_region_pymethods!(PyCircleRegion, "CircleRegion");
 
-/// Arbitrary-polygon tracked boundary region.
+/// A polygonal region: the boundary of a mesh or an exclusion from it.
 ///
 /// Parameters
 /// ----------
-/// nodes : np.ndarray (N, 2)
-///     Polygon vertices ``[x, y]``.
-/// centre : array-like [x, y], optional
-///     If not supplied, computed as the mean of `nodes`.
-/// option : str, optional (default 'F')
-/// hard : bool, optional (default True)
-/// compensate : bool, optional (default True)
-/// radius : float, optional (default 25.0) — stored for mesh use.
+/// positions : numpy.ndarray
+///     Vertices ``(N, 2)`` ``[x, y]`` in px; or, with
+///     ``tracking="defined"``, the polygon in every image of the sequence,
+///     ``(n_images, N, 2)``.
+/// centre : (float, float), optional
+///     Centre for ``"rigid"`` tracking. Default: the vertices' mean.
+/// tracking : {"flexible", "rigid", "static", "defined"}, optional
+///     As for :class:`CircleRegion`, plus ``"defined"``: the position in every
+///     image is given. Default ``"flexible"``.
+/// region_mask_subsets : bool, optional
+///     Mask its pixels out of the subsets. Default True.
+/// tracking_local_mask : Mask, optional
+///     The local Mask of the subset that registers a ``"rigid"`` region.
+///     Default: a circle of radius 25.
+#[gen_stub_pyclass]
 #[pyclass(name = "PathRegion")]
 pub struct PyPathRegion {
-    inner: region::Region,
+    pub(crate) inner: region::Region,
 }
+
+#[gen_stub_pymethods]
 
 #[pymethods]
 impl PyPathRegion {
     #[new]
-    #[pyo3(signature = (nodes, centre=None, option="F", hard=true, compensate=true, radius=25.0))]
+    #[pyo3(signature = (positions, *, centre=None, tracking="flexible", region_mask_subsets=true, tracking_local_mask=None))]
     fn new(
-        nodes: PyReadonlyArray2<f64>,
+        positions: &Bound<'_, PyAny>,
         centre: Option<[f64; 2]>,
-        option: &str,
-        hard: bool,
-        compensate: bool,
-        radius: f64,
+        tracking: &str,
+        region_mask_subsets: bool,
+        tracking_local_mask: Option<PyRef<'_, PyMask>>,
     ) -> PyResult<Self> {
-        let opt: region::RegionOption = option.parse().map_err(Error::from)?;
-        let n = nodes.as_array().to_owned();
-        let r = region::Region::path(centre, n, opt, hard, compensate, radius)
-            .map_err(Error::from)?;
-        Ok(PyPathRegion { inner: r })
+        let tracking: region::Tracking = tracking.parse().map_err(Error::from)?;
+        let inner = if tracking == region::Tracking::Defined {
+            let p: PyReadonlyArray3<f64> = positions.extract().map_err(|_| {
+                PyTypeError::new_err("tracking='defined' needs positions of shape (n_images, N, 2)")
+            })?;
+            region::Region::defined(p.as_array().to_owned(), region_mask_subsets)
+        } else {
+            let p: PyReadonlyArray2<f64> = positions.extract().map_err(|_| {
+                PyTypeError::new_err("positions must be an array of shape (N, 2)")
+            })?;
+            region::Region::path(p.as_array().to_owned(), centre, tracking, region_mask_subsets, tracking_mask(tracking_local_mask)?)
+        }
+        .map_err(Error::from)?;
+        Ok(PyPathRegion { inner })
     }
 }
 
 impl_region_pymethods!(PyPathRegion, "PathRegion");
 
 // ===========================================================================
-// Extraction helpers (pub(crate) — used by py_mesh and py_sequence)
+// Extraction helper (used by py_mesh, py_mask and py_sequence)
 // ===========================================================================
 
-/// A `Region` that has already been through `Calibration.calibrate()` holds
-/// physical-unit coordinates, not pixels — silently accepting it here would
-/// build a triangulation/pixel-mask at the wrong scale with no error. Regions
-/// are meant to be calibrated *after* they've been used to build a Mesh/Sequence
-/// (a reporting step), never before.
-fn check_not_calibrated(calibrated: bool) -> PyResult<()> {
-    if calibrated {
-        return Err(PyTypeError::new_err(
-            "this Region has already been calibrated (region.calibrated is True) — \
-             Mesh/Sequence geometry must be built from pixel-space coordinates. \
-             Calibrate a Region only after it has been used to build a Mesh/Sequence, \
-             as a reporting step.",
-        ));
-    }
-    Ok(())
-}
-
-/// Extract `(nodes, hard)` from a region argument.
-/// Accepts PyCircleRegion, PyPathRegion, or a raw numpy array (hard=false).
-pub(crate) fn extract_region(obj: &Bound<'_, PyAny>) -> PyResult<(Array2<f64>, bool)> {
+/// A region argument as a [`region::Region`]: a CircleRegion or PathRegion
+/// as described, or a raw ``(N, 2)`` array as a static region that does not
+/// mask subsets.
+pub(crate) fn extract_region(obj: &Bound<'_, PyAny>) -> PyResult<region::Region> {
     if let Ok(r) = obj.extract::<PyRef<PyCircleRegion>>() {
-        check_not_calibrated(r.inner.calibrated)?;
-        return Ok((r.inner.current_nodes.clone(), r.inner.hard));
+        return Ok(r.inner.clone());
     }
     if let Ok(r) = obj.extract::<PyRef<PyPathRegion>>() {
-        check_not_calibrated(r.inner.calibrated)?;
-        return Ok((r.inner.current_nodes.clone(), r.inner.hard));
+        return Ok(r.inner.clone());
     }
     if let Ok(a) = obj.extract::<PyReadonlyArray2<f64>>() {
-        return Ok((a.as_array().to_owned(), false));
+        return region::Region::static_path(a.as_array().to_owned()).map_err(|e| Error::from(e).into());
     }
     Err(PyTypeError::new_err(
         "must be a CircleRegion, PathRegion, or numpy array (N, 2)",
     ))
-}
-
-/// Extract a full `Region` (not just `nodes`/`hard`) for `Sequence`-level
-/// displacement tracking across reference-image updates.
-///
-/// `CircleRegion`/`PathRegion` -> clone of `.inner` (preserves the region's
-/// tracking `option`). Raw ndarray -> `Region` with `option = S`
-/// (static/untracked), which preserves today's frozen-boundary behaviour for
-/// plain-array callers (there is no object to track displacement into).
-pub(crate) fn extract_region_full(obj: &Bound<'_, PyAny>) -> PyResult<region::Region> {
-    if let Ok(r) = obj.extract::<PyRef<PyCircleRegion>>() {
-        check_not_calibrated(r.inner.calibrated)?;
-        return Ok(r.inner.clone());
-    }
-    if let Ok(r) = obj.extract::<PyRef<PyPathRegion>>() {
-        check_not_calibrated(r.inner.calibrated)?;
-        return Ok(r.inner.clone());
-    }
-    if let Ok(a) = obj.extract::<PyReadonlyArray2<f64>>() {
-        let nodes = a.as_array().to_owned();
-        let region = region::Region::path(None, nodes, region::RegionOption::S, false, false, 0.0)
-            .map_err(Error::from)?;
-        return Ok(region);
-    }
-    Err(PyTypeError::new_err(
-        "must be a CircleRegion, PathRegion, or numpy array (N, 2)",
-    ))
-}
-
-/// Write a solved `Region`'s final tracked state back into a Python
-/// `CircleRegion`/`PathRegion` object — a no-op if `obj` is a raw ndarray
-/// (there's no tracked object to write into).
-///
-/// Used by `Sequence::solve` so the caller's original region object reflects
-/// the displaced boundary/exclusion positions accumulated over the whole run,
-/// matching the fact that Python's `Mesh._store_region`/`_update_region`
-/// mutate the same `boundary_obj`/`exclusion_objs` instances the caller
-/// passed in.
-pub(crate) fn write_region_state(obj: &Bound<'_, PyAny>, region: &region::Region) -> PyResult<()> {
-    if let Ok(mut r) = obj.extract::<PyRefMut<PyCircleRegion>>() {
-        r.inner = region.clone();
-        return Ok(());
-    }
-    if let Ok(mut r) = obj.extract::<PyRefMut<PyPathRegion>>() {
-        r.inner = region.clone();
-        return Ok(());
-    }
-    Ok(())
 }
 
 // ===========================================================================
@@ -423,29 +235,29 @@ pub(crate) fn write_region_state(obj: &Bound<'_, PyAny>, region: &region::Region
 /// ----------
 /// img_shape : (int, int)
 ///     ``(height, width)`` of the output mask.
-/// boundary_nodes : np.ndarray (N, 2)
+/// boundary_positions : np.ndarray (N, 2)
 ///     Boundary polygon ``[x, y]`` vertices.
 /// boundary_hard : bool
 ///     If ``True``, fill inside the boundary polygon.
 ///     If ``False``, fill the entire image.
-/// exclusion_nodes : list[np.ndarray (K, 2)], optional
+/// exclusion_positions : list[np.ndarray (K, 2)], optional
 ///     Exclusion polygons whose interiors are zeroed out.
 ///
 /// Returns
 /// -------
 /// np.ndarray (H, W), dtype uint8
 #[pyfunction]
-#[pyo3(signature = (img_shape, boundary_nodes, boundary_hard=true, exclusion_nodes=None, exclusions_hard=None))]
-pub fn mask_image<'py>(
+#[pyo3(signature = (img_shape, boundary_positions, boundary_hard=true, exclusion_positions=None, exclusions_hard=None))]
+pub fn region_mask<'py>(
     py: Python<'py>,
     img_shape: (usize, usize),
-    boundary_nodes: PyReadonlyArray2<f64>,
+    boundary_positions: PyReadonlyArray2<f64>,
     boundary_hard: bool,
-    exclusion_nodes: Option<Vec<PyReadonlyArray2<f64>>>,
+    exclusion_positions: Option<Vec<PyReadonlyArray2<f64>>>,
     exclusions_hard: Option<Vec<bool>>,
 ) -> Bound<'py, PyArray2<u8>> {
-    let bn = boundary_nodes.as_array();
-    let excl_list = exclusion_nodes.unwrap_or_default();
+    let bn = boundary_positions.as_array();
+    let excl_list = exclusion_positions.unwrap_or_default();
     let excl_owned: Vec<Array2<f64>> = excl_list
         .iter()
         .map(|a| a.as_array().to_owned())
@@ -453,7 +265,7 @@ pub fn mask_image<'py>(
     let excl_views: Vec<ArrayView2<f64>> =
         excl_owned.iter().map(|a: &Array2<f64>| a.view()).collect();
     let excl_hard = exclusions_hard.unwrap_or_else(|| vec![false; excl_owned.len()]);
-    let mask = meshing::mask_image(img_shape, bn, boundary_hard, &excl_views, &excl_hard);
+    let mask = meshing::region_mask(img_shape, bn, boundary_hard, &excl_views, &excl_hard);
     mask.into_pyarray_bound(py)
 }
 
@@ -462,18 +274,13 @@ pub fn mask_image<'py>(
 // ===========================================================================
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // Utility functions.
-    m.add_function(wrap_pyfunction!(area_to_length, m)?)?;
-    m.add_function(wrap_pyfunction!(poly_area, m)?)?;
-    m.add_function(wrap_pyfunction!(ccw, m)?)?;
-    m.add_function(wrap_pyfunction!(intersect, m)?)?;
-    m.add_function(wrap_pyfunction!(polysect, m)?)?;
-    m.add_function(wrap_pyfunction!(polycentroid, m)?)?;
-    m.add_function(wrap_pyfunction!(plot_triangulation, m)?)?;
-    // Region classes.
     m.add_class::<PyCircleRegion>()?;
     m.add_class::<PyPathRegion>()?;
-    // Meshing functions.
-    m.add_function(wrap_pyfunction!(mask_image, m)?)?;
+    Ok(())
+}
+
+/// Helpers for the package's own tests, in the private ``_internal`` module.
+pub fn register_internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(region_mask, m)?)?;
     Ok(())
 }

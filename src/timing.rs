@@ -50,36 +50,6 @@ impl TimeSource {
     }
 }
 
-/// What an increment is measured from, for plots of a multi-pair solution.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum IncrementMode {
-    /// From the reference image the pair was solved against.
-    #[default]
-    Leapfrog,
-    /// From the previous target image.
-    Sequential,
-}
-
-impl IncrementMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            IncrementMode::Leapfrog => "leapfrog",
-            IncrementMode::Sequential => "sequential",
-        }
-    }
-}
-
-impl std::str::FromStr for IncrementMode {
-    type Err = Error;
-    fn from_str(s: &str) -> Result<Self, Error> {
-        match s {
-            "leapfrog" => Ok(IncrementMode::Leapfrog),
-            "sequential" => Ok(IncrementMode::Sequential),
-            _ => Err(Error::InvalidInput(format!("mode must be 'leapfrog' or 'sequential', got {s:?}"))),
-        }
-    }
-}
-
 /// The user's `time=` argument.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimeInput {

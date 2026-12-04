@@ -9,7 +9,7 @@ Generates:
   around a subset centre) vs a global mask (binary image-space region).
 
 Each `quad_deformation.gif` panel is rendered frame-by-frame: every frame is
-its own tiny ``Speckle(scale_cfg={"n": 2})`` instance (image 0 = undeformed
+its own tiny two-image ``Speckle`` instance (image 0 = undeformed
 reference, image 1 = the fully-scaled deformation for that instant), built
 with the same RNG seed every time so every frame starts from the identical
 base speckle point cloud. `Speckle` renders each output image directly from
@@ -56,23 +56,17 @@ def _render_frame_raw(name, comp, angle=None):
     """Solve a fresh 2-image Speckle series and return its full-resolution
     frame 1 as a plain grayscale array (image 0 is always the undeformed
     reference; image 1 carries `comp`/`angle` at full strength, since
-    scale_cfg n=2 gives mult=1 at index 1)."""
+    n_images=2 gives full strength at index 1)."""
     os.makedirs(QUAD_DIR, exist_ok=True)
-    deformation_cfg = {"comp": comp}
     if angle is not None:
-        deformation_cfg["mode"] = "rotation"
-        deformation_cfg["angle"] = angle
-    speckle = gp.Speckle(
-        image_cfg={"image_dir": QUAD_DIR, "name": name, "image_size": (QUAD_SIZE, QUAD_SIZE)},
-        speckle_cfg={"speckle_size": SPECKLE_SIZE, "speckle_number": SPECKLE_NUMBER},
-        progression="deformation",
-        deformation_cfg=deformation_cfg,
-        noise_cfg=(0.0, 0.0),
-        scale_cfg={"scale": "lin", "n": 2},
-    )
+        deformation = gp.speckle.deformation.Rotation(angle)
+    else:
+        deformation = gp.speckle.deformation.Uniform((comp[0], comp[1]), [[comp[2], comp[4]], [comp[3], comp[5]]])
+    speckle = gp.Speckle(QUAD_DIR, name, 2, material=gp.speckle.material.Synthetic(SPECKLE_SIZE, SPECKLE_NUMBER),
+                         deformation=deformation, image_size=(QUAD_SIZE, QUAD_SIZE))
     speckle.solve(seed=SEED)
     from PIL import Image as _PILImage
-    return np.array(_PILImage.open(os.path.join(QUAD_DIR, f"{name}_1.jpg")).convert("L"))
+    return np.array(_PILImage.open(os.path.join(QUAD_DIR, f"{name}_1.png")).convert("L"))
 
 
 def _downsample_blur(arr, size=DISPLAY_SIZE, blur=0.5):
@@ -163,20 +157,20 @@ def build_quad_gif():
 
 
 def build_mask_comparison():
-    f_img = gp.Image(filepath=os.path.join(REPO_ROOT, "images", "shear", "shear_0.jpg"))
+    f_img = gp.Image(path=os.path.join(REPO_ROOT, "images", "shear", "shear_0.jpg"))
     img = load_downsampled(os.path.join(REPO_ROOT, "images", "shear", "shear_0.jpg"), size=400, blur=1.0)
 
-    boundary_nodes = np.array([
+    boundary_vertices = np.array([
         [250.0, 250.0], [250.0, 750.0], [750.0, 750.0], [750.0, 250.0],
     ])
-    excl_nodes = np.array([
+    exclusion_vertices = np.array([
         [560.0, 560.0], [560.0, 680.0], [680.0, 680.0], [680.0, 560.0],
     ])
     global_mask = gp.Mask(
         mask_type="global",
-        f_img=f_img,
-        boundary=gp.PathRegion(nodes=boundary_nodes, hard=True),
-        exclusions=[gp.PathRegion(nodes=excl_nodes, hard=True)],
+        reference_image=f_img,
+        boundary=gp.PathRegion(boundary_vertices, region_mask_subsets=True),
+        exclusions=[gp.PathRegion(exclusion_vertices, region_mask_subsets=True)],
     )
     binary = np.asarray(global_mask.binary)
 

@@ -140,7 +140,7 @@ for ``matplotlib``.
    plt.savefig("summary.png", dpi=300)
 
    mesh.contour(
-       quantity = "R", 
+       quantity = "displacement_magnitude",
        show     = False,
        save     = "example_mesh.png"
    )
@@ -158,15 +158,18 @@ choose whichever form reads more naturally:
 .. code-block:: python
 
    # Free function
-   gp.plots.contour_sequence(sequence, mesh_idx=2, quantity="displacements", component=0)
+   gp.plots.contour_mesh(mesh, "u")
 
    # Equivalent method
-   sequence.contour(quantity="displacements", mesh_idx=2, component=0)
-
-   # Or another...
-   sequence.meshes[i](quantity="displacements", component=0)
+   mesh.contour("u")
 
 The same pattern applies throughout: ``mesh.contour(...)``, ``mesh.convergence(...)``,
 ``field.trace(...)``, ``particle.history(...)``, and so on.
+
+Plot arguments follow three rules throughout: a ``quantity`` string is the name
+of the getter that holds it (``"c_zncc"``, ``"iterations"``, ``"update_norms"``,
+``"displacement_magnitude"``, ...); an index argument ends in ``_index``
+(``mesh_index``, ``subset_index``, ``particle_index``, ``image_index``); and
+``save=None`` (default) means "don't save".
 
 Next up: :doc:`01_images_and_masks` — loading images and building masks.

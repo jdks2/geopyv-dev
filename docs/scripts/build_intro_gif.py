@@ -108,13 +108,12 @@ def phase_a(anchor_coord, n_reveal=7, n_morph=14):
 
 
 def build_sequence():
-    boundary = gp.PathRegion(nodes=BOUNDARY, hard=False)
+    boundary = gp.PathRegion(BOUNDARY, region_mask_subsets=False)
     local_mask = gp.Mask(mask_type="local", shape="circle", size=25)
-    seq = gp.Sequence(image_dir=SHEAR_DIR, boundary=boundary, target_nodes=70,
-                       size=(15., 70.), mesh_order=1)
-    seq.solve(local_mask=local_mask, seed_coord=[500.0, 500.0], seed_warp=[0.0] * 6,
-              subset_order=1, tolerance=0.75, seed_tolerance=0.9, method="icgn",
-              options=gp.SequenceOptions(guide=True, sync=True))
+    seq = gp.Sequence(image_dir=SHEAR_DIR, boundary=boundary, target_number_subsets=70,
+                      element_size=(15., 70.), mesh_order=1)
+    seq.solve(local_mask, [500.0, 500.0], subset_order=1, min_c_zncc=0.75,
+              seed_min_c_zncc=0.9, solver="icgn")
     return seq
 
 
@@ -160,8 +159,8 @@ def _unique_edges(elements):
 
 def phase_b(seq, anchor_idx, n_zoom=16):
     img = load_downsampled(os.path.join(SHEAR_DIR, "shear_0.jpg"))
-    nodes = np.asarray(seq.nodes(0))
-    elements = np.asarray(seq.elements(0))[:, :3].astype(int)
+    nodes = np.asarray(seq.mesh_at(0).positions)
+    elements = np.asarray(seq.mesh_at(0).elements)[:, :3].astype(int)
     anchor_coord = nodes[anchor_idx]
 
     hops = _bfs_hops(elements, anchor_idx, len(nodes))
@@ -226,10 +225,10 @@ DISPLAY_SCALE = 40.0  # exaggerate real (sub-px to few-px) displacements for vis
 
 def _sequence_states(seq):
     """List of (nodes, u, v) per frame, frame 0 = undeformed reference."""
-    nodes0 = np.asarray(seq.nodes(0))
+    nodes0 = np.asarray(seq.mesh_at(0).positions)
     states = [(nodes0, np.zeros(len(nodes0)), np.zeros(len(nodes0)))]
     for i in range(seq.n_pairs):
-        d = np.asarray(seq.displacements(i))
+        d = np.asarray(seq.mesh_at(i).displacements)
         states.append((nodes0, d[:, 0], d[:, 1]))
     return states
 
@@ -242,7 +241,7 @@ def _sequence_states(seq):
 
 def phase_c(seq, anchor_idx, u_vmax_c, n_sub=6):
     states = _sequence_states(seq)
-    elements = np.asarray(seq.elements(0))[:, :3].astype(int)
+    elements = np.asarray(seq.mesh_at(0).elements)[:, :3].astype(int)
     nodes0 = states[0][0]
 
     bx0, bx1 = BOUNDARY[:, 0].min() - 40, BOUNDARY[:, 0].max() + 40
@@ -326,7 +325,7 @@ def _seq_u_vmax(seq):
     and would wash phase C out to near-white on a shared scale."""
     vmax = 1e-6
     for i in range(seq.n_pairs):
-        d = np.asarray(seq.displacements(i))
+        d = np.asarray(seq.mesh_at(i).displacements)
         vmax = max(vmax, np.abs(d[:, 0]).max())
     return vmax
 
@@ -341,8 +340,8 @@ def _field_u_vmax(nodes, n_probe=60):
 
 
 def phase_d(seq, anchor_idx, u_vmax_d, trail_x0, trail_y0, n_frames=30):
-    nodes = np.asarray(seq.nodes(0))
-    elements = np.asarray(seq.elements(0))[:, :3].astype(int)
+    nodes = np.asarray(seq.mesh_at(0).positions)
+    elements = np.asarray(seq.mesh_at(0).elements)[:, :3].astype(int)
     bx0, bx1 = BOUNDARY[:, 0].min() - 40, BOUNDARY[:, 0].max() + 40
     by0, by1 = BOUNDARY[:, 1].min() - 40, BOUNDARY[:, 1].max() + 40
     bg = load_downsampled(os.path.join(SHEAR_DIR, "shear_4.jpg"))
@@ -389,20 +388,20 @@ def phase_d(seq, anchor_idx, u_vmax_d, trail_x0, trail_y0, n_frames=30):
 def build_results_panel(seq, anchor_coord):
     coord = [float(anchor_coord[0]), float(anchor_coord[1])]
 
-    particle = gp.Particle(source=seq, coordinate=coord)
+    particle = gp.Particle(seq, coord)
     particle.solve()
 
-    f_img = gp.Image(filepath=os.path.join(SHEAR_DIR, "shear_0.jpg"))
-    g_img = gp.Image(filepath=os.path.join(SHEAR_DIR, "shear_4.jpg"))
+    f_img = gp.Image(path=os.path.join(SHEAR_DIR, "shear_0.jpg"))
+    g_img = gp.Image(path=os.path.join(SHEAR_DIR, "shear_4.jpg"))
     local_mask = gp.Mask(mask_type="local", shape="circle", size=25)
-    subset = gp.Subset(coord=coord, local_mask=local_mask, f_img=f_img, g_img=g_img)
+    subset = gp.Subset(coord, local_mask, f_img, g_img)
     subset.solve()
 
     # Kept at the same overall pixel width as every other scene (CANVAS x CANVAS)
     # so the stitched gif has one consistent frame size — two narrow subplots
     # rather than a wider canvas.
     fig, axes = plt.subplots(1, 2, figsize=(CANVAS, CANVAS), dpi=DPI)
-    particle.history(quantity="strains", ax=axes[0], show=False)
+    particle.history(["eps_xx", "eps_yy", "eps_xy"], ax=axes[0], show=False)
     axes[0].set_title("particle strain history", fontsize=9)
     subset.inspect(ax=axes[1], show=False)
     axes[1].set_title("subset inspect", fontsize=9)
@@ -468,7 +467,7 @@ def _crossfade(frame_a, frame_b, n=5, duration_ms=60):
 def build_full_gif():
     """Stitch every phase into the final looping hero gif."""
     seq = build_sequence()
-    nodes0 = np.asarray(seq.nodes(0))
+    nodes0 = np.asarray(seq.mesh_at(0).positions)
     anchor_idx = _anchor_index(nodes0, FIX_COORD)
     anchor_coord = nodes0[anchor_idx]
     u_vmax_c = _seq_u_vmax(seq)
@@ -499,26 +498,26 @@ if __name__ == "__main__":
 
     if args.phase == "A":
         seq = build_sequence()
-        nodes0 = np.asarray(seq.nodes(0))
+        nodes0 = np.asarray(seq.mesh_at(0).positions)
         anchor_idx = _anchor_index(nodes0, FIX_COORD)
         frames, durations = phase_a(nodes0[anchor_idx])
         save_gif(frames, os.path.join(GIF_DIR, "_preview_phase_a.gif"), duration_ms=durations)
     elif args.phase == "B":
         seq = build_sequence()
-        nodes0 = np.asarray(seq.nodes(0))
+        nodes0 = np.asarray(seq.mesh_at(0).positions)
         anchor_idx = _anchor_index(nodes0, FIX_COORD)
         frames, durations = phase_b(seq, anchor_idx)
         save_gif(frames, os.path.join(GIF_DIR, "_preview_phase_b.gif"), duration_ms=durations)
     elif args.phase == "C":
         seq = build_sequence()
-        nodes0 = np.asarray(seq.nodes(0))
+        nodes0 = np.asarray(seq.mesh_at(0).positions)
         anchor_idx = _anchor_index(nodes0, FIX_COORD)
         u_vmax_c = _seq_u_vmax(seq)
         frames, durations, _, _ = phase_c(seq, anchor_idx, u_vmax_c)
         save_gif(frames, os.path.join(GIF_DIR, "_preview_phase_c.gif"), duration_ms=durations)
     elif args.phase == "D":
         seq = build_sequence()
-        nodes0 = np.asarray(seq.nodes(0))
+        nodes0 = np.asarray(seq.mesh_at(0).positions)
         anchor_idx = _anchor_index(nodes0, FIX_COORD)
         u_vmax_c = _seq_u_vmax(seq)
         u_vmax_d = _field_u_vmax(nodes0)
@@ -527,7 +526,7 @@ if __name__ == "__main__":
         save_gif(frames, os.path.join(GIF_DIR, "_preview_phase_d.gif"), duration_ms=durations)
     elif args.phase == "E":
         seq = build_sequence()
-        nodes0 = np.asarray(seq.nodes(0))
+        nodes0 = np.asarray(seq.mesh_at(0).positions)
         anchor_idx = _anchor_index(nodes0, FIX_COORD)
         anchor_coord = nodes0[anchor_idx]
         u_vmax_c = _seq_u_vmax(seq)
@@ -539,7 +538,7 @@ if __name__ == "__main__":
         save_gif(frames, os.path.join(GIF_DIR, "_preview_phase_e.gif"), duration_ms=durations)
     elif args.phase == "F":
         seq = build_sequence()
-        nodes0 = np.asarray(seq.nodes(0))
+        nodes0 = np.asarray(seq.mesh_at(0).positions)
         anchor_idx = _anchor_index(nodes0, FIX_COORD)
         anchor_coord = nodes0[anchor_idx]
         panel = build_results_panel(seq, anchor_coord)

@@ -24,37 +24,27 @@ Setup
 Distributing particles
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-By default ``Field`` places one particle at the centroid of each element in the
-first mesh of the sequence:
+By default ``Field`` places one particle at the centroid of each element of the
+first mesh, with volume = element area × ``depth``:
 
 .. code-block:: python
 
-   field = gp.Field(sequence_solution=sequence, track=True, depth=1.0)
+   field = gp.Field(sequence, description="lagrangian", depth=1.0)
 
-To override the distribution, supply explicit ``coordinates`` and ``volumes``:
+To place particles yourself, give ``initial_positions`` and ``volumes``
+together:
 
 .. code-block:: python
-
-   m0 = sequence.mesh_solution_at(0)
-   coords, volumes = gp.field_distribute_particles(
-       nodes    = m0.nodes,
-       elements = m0.elements,
-       depth    = 1.0,
-   )
 
    field = gp.Field(
-       sequence_solution = sequence,
-       track             = True,
-       depth             = 1.0,
-       coordinates       = coords,
-       volumes           = volumes,
+       sequence,
+       initial_positions = my_positions,   # (N, 2) array, px
+       volumes           = my_volumes,     # (N,) array
    )
    print(f"n_particles : {field.n_particles}")
 
-``field_distribute_particles`` returns the element centroids together with the
-corresponding element areas scaled by ``depth``.  Particle volumes are used for
-volumetric strain tracking; set ``depth`` to the specimen thickness in
-physical units once calibration is applied.
+Set ``depth`` to the specimen thickness in physical units once calibration is
+applied.
 
 Constructor parameters
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -65,50 +55,38 @@ Constructor parameters
    * - Parameter
      - Default
      - Description
-   * - ``sequence_solution``
+   * - ``sequence``
      - —
      - Solved ``Sequence`` or ``Mesh``
-   * - ``track``
-     - ``True``
-     - ``True`` = Lagrangian (particles move); ``False`` = Eulerian (fixed in space)
+   * - ``description``
+     - ``"lagrangian"``
+     - ``"lagrangian"`` (particles move with the material) or ``"eulerian"``
+       (fixed in space); see :doc:`05_particle`
    * - ``depth``
      - 1.0
      - Out-of-plane depth; must be > 0
-   * - ``coordinates``
+   * - ``initial_positions``
      - ``None``
-     - ``(N, 2)`` array of initial particle positions; if omitted, uses element centroids
+     - ``(N, 2)`` initial particle positions; if omitted, element centroids
    * - ``volumes``
      - ``None``
-     - ``(N,)`` array of initial particle volumes; required when ``coordinates`` is supplied
+     - ``(N,)`` initial particle volumes; given with ``initial_positions``
 
 Solve
 ------
 
 .. code-block:: python
 
-   field.solve(
-       factor    = 0.0,   # volumetric correction factor
-       true_incs = True,  # logarithmic strain increments
-   )
+   field.solve()     # strain_method="overlapping_subsets"; see tutorial 05
    print(f"solved      : {field.solved}")
    print(f"n_particles : {field.n_particles}")
-   print(f"inc_no      : {field.inc_no}")
+   print(f"n_images    : {field.n_images}")
 
-``field.solve()`` processes every mesh increment sequentially, advancing all
-particles in parallel (one mesh loaded at a time — memory-efficient for large
-sequences).
-
-``factor`` scales a volumetric correction applied during the strain-path integration.
-``true_incs=True`` computes logarithmic (true) strain increments; set to ``False``
-for engineering strain.
+``field.solve()`` steps through every image, moving all particles in parallel
+(one mesh loaded at a time, so large sequences fit in memory).
 
 Results
 --------
-
-Solved attributes
-~~~~~~~~~~~~~~~~~~~
-
-After solving, the following attributes are available:
 
 .. list-table::
    :header-rows: 1
@@ -116,128 +94,86 @@ After solving, the following attributes are available:
    * - Attribute
      - Shape / type
      - Description
-   * - ``field.particles``
-     - list of ``ParticleSolution``
-     - One entry per particle
+   * - ``field.displacements``
+     - ``(n_particles, n_images, 2)``
+     - Every particle's ``[u, v]`` since the first image
+   * - ``field.strain(measure, frame)``
+     - ``(n_particles, n_images, k)``
+     - Every particle's strain (see :doc:`05_particle`)
+   * - ``field.particle_at(i)``
+     - ``Particle``
+     - Particle ``i``, with everything a solved ``Particle`` has
    * - ``field.vol_totals``
-     - ``(inc_no,)``
-     - Sum of all particle volumes at each increment
-   * - ``field.reference_update_register``
+     - ``(n_images,)``
+     - Sum of all particle volumes in each image
+   * - ``field.reference_image_indices``
      - list of int
-     - Increment indices where the reference image was advanced
-   * - ``field.calibrated``
-     - bool
-     - Whether calibration was applied during solve
-   * - ``field.inc_no``
-     - int
-     - Number of increments solved (= number of meshes + 1)
+     - The image each image was measured against
+   * - ``field.calibration``
+     - camera model or ``None``
+     - The ``CameraModel`` applied during the solve (``None``: pixels)
    * - ``field.time``
-     - ``(inc_no,)`` or ``None``
-     - Time of each row's image, seconds — from the sequence's ``time``
-       (:doc:`04_sequence`)
-
-Per-particle access
-~~~~~~~~~~~~~~~~~~~~~
-
-Each element of ``field.particles`` is a ``ParticleSolution`` with the same
-attributes as a solved ``Particle`` (see tutorial 05):
+     - ``(n_images,)`` or ``None``
+     - Time of each image, seconds (:doc:`04_sequence`)
 
 .. code-block:: python
 
-   p0 = field.particles[0]
-   print(p0.coordinates)    # (inc_no+1, 2) trajectory
-   print(p0.strains[-1])    # final-increment strain components
-   print(p0.vol_strains[-1])  # final volumetric strain
-
-Volumetric strain at each increment for all particles:
-
-.. code-block:: python
-
-   vol_strains_final = [p.vol_strains[-1] for p in field.particles]
+   p0 = field.particle_at(0)
+   print(p0.displacements)                 # (n_images, 2)
+   eps = field.strain("true", "cartesian")
+   eps_vol_final = eps[:, -1, 3]           # compression positive (true: −ln J)
 
 Plotting
 ~~~~~~~~~~
 
-The ``geopyv_dev.plots`` module provides three plot types for fields.
+Contours, histories and traces take the quantities of :doc:`05_particle` (with
+``_accumulated`` and ``_rate``), plus ``"gamma_max_gradient"`` for contours: the
+size of the spatial gradient of ``gamma_max``, which picks out the edges of
+shear bands. Strains are in ``measure`` (default ``"true"``).
 
-**Spatial contours: total, incremental, and rates**
+**Contours**
 
-``quantity`` is one of ``"u"``, ``"v"``, ``"R"`` (displacement magnitude),
-``"ep_xx"``, ``"ep_yy"``, ``"ep_xy"``, ``"ep_vol"``, ``"ep1"``, ``"ep2"``,
-``"gamma_max"``, ``"theta_p"`` (principal strains, maximum shear strain and the
-principal angle) or ``"gamma_max_grad"`` (the spatial gradient of
-``gamma_max``). Which rows of each particle's history are used is set by
-``window`` or ``increment``:
-
-.. code-block:: python
-
-   import geopyv_dev.plots as gpp
-
-   # Total: the change over the whole test (the default)
-   gpp.contour_field(field, quantity="ep_vol", cmap="RdBu_r")
-
-   # The value at one row (increment index; -1 = last)
-   gpp.contour_field(field, quantity="gamma_max", window=-1)
-
-   # The change over a range of rows (half-open, like a slice)
-   gpp.contour_field(field, quantity="gamma_max", window=(1, 3))
-
-   # Incremental: the change into row 3 ...
-   gpp.contour_field(field, quantity="gamma_max", increment=3)                      # ... since its reference image
-   gpp.contour_field(field, quantity="gamma_max", increment=3, mode="sequential")   # ... since the previous image
-
-``mode`` has the same meaning as for a sequence (:doc:`04_sequence`):
-``"leapfrog"`` (default) measures the increment from the reference image of the
-pair that produced row 3; ``"sequential"`` from row 2, the previous image. The two
-agree whenever the reference image was advanced every frame. ``absolute=True``
-sums the size of every row-to-row change instead of taking last minus first.
-
-``rate=True`` divides by the time elapsed between the first and last rows used,
-taken from ``field.time`` — so spacing between images can be irregular:
+A contour shows one value per particle: the change over ``image_range``
+(default the whole test). A range of one image gives that image's own value.
 
 .. code-block:: python
 
-   gpp.contour_field(field, quantity="ep_xx", rate=True)                    # mean strain rate over the test, /s
-   gpp.contour_field(field, quantity="gamma_max", increment=3,
-                     mode="sequential", rate=True)                          # strain rate over one increment, /s
-   gpp.contour_field(field, quantity="R", increment=3, rate=True)           # speed, px/s
+   field.contour("eps_vol", cmap="RdBu_r")              # over the whole test
+   field.contour("gamma_max", image_range=(1, 3))       # from image 1 to image 2
+   field.contour("gamma_max", image_range=(2, 4))       # the step into image 3
+   field.contour("gamma_max_accumulated")               # the size of every step added up
+   field.contour("eps_xx_rate")                         # mean strain rate over the test, /s
+   field.contour("displacement_magnitude_rate", image_range=(2, 4))   # speed over one step, px/s
+   field.contour("u", deformed=True)                    # drawn at the particles' final positions
 
-Two quantities change meaning under ``rate=True``:
+Two quantities change meaning as rates:
 
-- ``ep1``, ``ep2``, ``gamma_max`` and ``theta_p`` become the principal values,
-  maximum shear rate and principal direction of the **strain-rate tensor**
-  (the change in strain divided by the time step) — not the rate of change of
-  the principal strains, which differs whenever the principal directions rotate,
-  as they do in a developing shear band. ``theta_p`` stays an angle.
-- ``R`` becomes the speed, the size of the change in displacement per second,
-  rather than the rate of change of the displacement's magnitude.
+- ``eps_1``, ``eps_2``, ``gamma_max`` and ``theta_principal`` become the
+  principal values, maximum shear rate and principal direction of the
+  **strain-rate tensor** (the change in strain divided by the time step), not
+  the rate of change of the principal strains, which differs whenever the
+  principal directions rotate, as they do in a developing shear band.
+- ``displacement_magnitude`` becomes the speed, the size of the change in
+  displacement per second.
 
-Rates need image times (:doc:`04_sequence`); without them ``rate=True`` raises an
+Rates need image times (:doc:`04_sequence`); without them a rate raises an
 error saying how to supply them. The colour bar shows the units: ``/s`` for
 strain rates, ``px/s`` for velocities.
 
-**Strain path for one particle**
+**One particle against time**
 
 .. code-block:: python
 
-   # u-displacement against time (image number if the sequence has no times), particle 5
-   gpp.history_field(field, particle_index=5, quantity="warps", components=[0])
+   field.history("u", particle_index=5)
+   field.history(["eps_xx_rate", "eps_yy_rate"], particle_index=5)   # drawn as steps
 
-   # Its strain rates over each increment, from the previous image (drawn as steps)
-   gpp.history_field(field, particle_index=5, quantity="strains", rate=True, mode="sequential")
-
-**Spatial traces**
+**Paths**
 
 .. code-block:: python
 
-   # All particle paths, each segment coloured by the change in u since its reference image
-   gpp.trace_field(field, quantity="warps", component=0)
-
-   # ... since the previous image, per second
-   gpp.trace_field(field, quantity="warps", component=0, mode="sequential", rate=True)
-
-   # ... or by the time each segment ends at
-   gpp.trace_field(field, mode="time")
+   field.trace("u")          # every path, each segment coloured by u over that step
+   field.trace("u_rate")     # ... per second
+   field.trace("time")       # ... or by the time each segment ends at
 
 Save and reload
 ~~~~~~~~~~~~~~~~~
@@ -250,17 +186,14 @@ Save and reload
 Key takeaways
 --------------
 
-- ``Field`` distributes many particles at element centroids by default; supply
-  explicit ``coordinates`` and ``volumes`` to override.
-- ``depth`` scales particle volumes for out-of-plane thickness; set it to the
-  specimen thickness after applying calibration.
-- Per-particle results are in ``field.particles``; index ``-1`` gives the final-increment value.
-- ``contour_field``, ``history_field``, and ``trace_field`` cover spatial, temporal,
-  and trajectory views respectively.
-- ``window`` gives totals over a range of rows, ``increment`` the change into one
-  row (``mode="leapfrog"`` from its reference image, ``"sequential"`` from the
-  previous image), and ``rate=True`` turns either into a rate using the stored
-  image times — with principal quantities taken from the strain-rate tensor.
+- ``Field`` places particles at element centroids by default; give
+  ``initial_positions`` and ``volumes`` to place them yourself.
+- ``depth`` scales particle volumes for out-of-plane thickness.
+- ``field.displacements`` and ``field.strain()`` hold every particle at once;
+  ``particle_at(i)`` gives one.
+- ``contour``, ``history`` and ``trace`` cover spatial, temporal and path views;
+  ``image_range`` picks part of the test, and ``_accumulated``/``_rate`` change
+  what is measured.
 
 **Next:** :doc:`07_validation` — checking results against known synthetic deformations
 with ``Validation``.

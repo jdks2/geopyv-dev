@@ -16,8 +16,9 @@ you cannot:
 - Compare results across different tests.
 
 Calibration solves the full camera model — intrinsic matrix, lens distortion, and
-extrinsic pose — from a set of images of a known planar target, then provides the
-``i2o`` (image-to-object) and ``o2i`` (object-to-image) mappings.
+extrinsic pose — from a set of images of a known planar target. The result is a
+``CameraModel``, which maps image points onto the specimen face
+(``image_to_object``) and back (``object_to_image``).
 
 Why ChArUco over dot grids?
 -----------------------------
@@ -67,38 +68,42 @@ Setup
 
 Acquire at least 10 images of the ChArUco board at varied orientations and distances
 — from roughly the same working distance as the test — through the viewing window.
-Name them consistently (e.g. ``cal_0.jpg``, ``cal_1.jpg``, …) in one directory.
+Name them consistently (e.g. ``cal_0.png``, ``cal_1.png``, …) in one directory.
 
 .. code-block:: python
 
    import geopyv_dev as gp
 
    cal = gp.Calibration(
-       calibration_dir  = "data/calibration/",
-       common_name      = "cal",
-       file_format      = ".jpg",
-       board_parameters = (11, 8, 0.016, 0.012),   # columns, rows, sq_len, marker_len (m)
-       show             = False,
+       "data/calibration/", "cal",   # folder, and the start of the file names ("" = all)
+       board_columns=11,
+       board_rows=8,
+       square_length=16.0,
+       marker_length=12.0,
+       units="mm",                   # unit of the two lengths and of every calibrated result
    )
+   cal.board()                       # the board these settings describe
 
-``board_parameters`` must match the physical board you printed:
+The settings must match the physical board you printed:
 
 .. list-table::
    :header-rows: 1
 
-   * - Parameter
+   * - Argument
      - Description
-   * - ``columns``
-     - Number of chessboard columns
-   * - ``rows``
-     - Number of chessboard rows
-   * - ``sq_len``
-     - Physical side length of one chessboard square (metres)
-   * - ``marker_len``
-     - Physical side length of one ArUco marker (metres)
+   * - ``board_columns``, ``board_rows``
+     - Number of chessboard squares across and down
+   * - ``square_length``
+     - Side length of one chessboard square, in ``units``
+   * - ``marker_length``
+     - Side length of one ArUco marker, in ``units``
+   * - ``aruco_dictionary``
+     - The board's marker set, OpenCV's ``DICT_<name>`` (default ``"5X5_1000"``)
+   * - ``extension``
+     - Image file extension (default ``".png"``; JPEG works but gives a warning)
 
-``show=True`` displays the board pattern at construction — useful to verify you are
-using the correct board specification before collecting images.
+``cal.board()`` draws the board the settings describe — compare it with the
+printed board before collecting images. It works before ``solve()``.
 
 Solving the calibration
 ------------------------
@@ -106,23 +111,26 @@ Solving the calibration
 .. code-block:: python
 
    cal.solve(
-       ext_id              = None,   # image index to use for the extrinsic pose
-       binary_threshold    = None,   # pixel threshold for binarisation before detection
-       acceptance_threshold= 50,     # minimum detected corners to accept an image
+       object_plane_image_index=None,   # accepted photo that sets the object plane (default: the last)
+       binarisation_threshold=None,     # grey level to binarise at before detection (default: off)
+       min_corners=50,                  # fewest detected corners for a photo to be used
    )
 
-   print(cal.params)   # CalibrationParams(fx=..., fy=..., cx=..., cy=...)
+   camera = cal.camera_model
+   print(camera)   # CameraModel(fx=..., fy=..., cx=..., cy=..., units="mm")
 
-``acceptance_threshold`` controls how many ChArUco corners must be detected for an
-image to contribute to the calibration.  Images with fewer corners are discarded.
-Increase it if poor images are degrading the fit; decrease it if too few images pass.
+``min_corners`` controls how many ChArUco corners must be detected for an image to
+contribute to the calibration. Images with fewer corners are left out; the ones used
+are listed in ``cal.accepted_images``. Increase it if poor images are degrading the
+fit; decrease it if too few images pass.
 
-``ext_id`` selects which accepted image is used to set the object-space coordinate
-frame (the extrinsic pose). The default is the last accepted image.  Choose an image
-taken with the board at the specimen face — in the same plane as the object you want
-to track — to minimise depth-of-field and perspective errors.
+``object_plane_image_index`` picks, by its position in ``cal.accepted_images``, the
+photo taken with the board flat on the specimen face; that board sets the object
+plane and its coordinates (origin at a corner of the board, axes along its
+edges). The default is the last accepted photo. An index past the end raises a
+``ValueError``.
 
-After ``solve()``, ``cal.params`` is a ``CalibrationParams`` object containing:
+``cal.camera_model`` is a ``CameraModel``:
 
 .. list-table::
    :header-rows: 1
@@ -130,15 +138,18 @@ After ``solve()``, ``cal.params`` is a ``CalibrationParams`` object containing:
    * - Attribute
      - Shape
      - Description
-   * - ``params.intmat``
+   * - ``intrinsic_matrix``
      - (3, 3)
-     - Intrinsic camera matrix (focal lengths + principal point)
-   * - ``params.extmat``
-     - (4, 4)
-     - Extrinsic pose matrix (rotation + translation)
-   * - ``params.dist``
+     - Focal lengths and principal point (px)
+   * - ``distortion_coefficients``
      - (5,)
-     - Distortion coefficients ``[k1, k2, p1, p2, k3]``
+     - Lens distortion ``[k1, k2, p1, p2, k3]``
+   * - ``surface``
+     - ``Plane``
+     - The specimen face; ``surface.extrinsic_matrix`` is its (4, 4) pose
+   * - ``units``
+     - str
+     - Unit of object coordinates
 
 Inspecting the solve
 -----------------------
@@ -148,36 +159,40 @@ on ``cal`` (and as free functions in ``geopyv_dev.plots``):
 
 .. code-block:: python
 
-   cal.inspect(image_index=0)      # one accepted image + its detected ChArUco corners
-   cal.visualise()                 # detected corners across every accepted image — coverage map
-   cal.contour(quantity="R")       # per-corner undistortion magnitude (lens model only)
-   cal.error(quantity="R")         # reprojection error: detected vs. model-reprojected corners
+   cal.inspect(image_index=0)                    # one accepted photo + its detected corners
+   cal.coverage()                                # detected corners of every accepted photo
+   cal.contour("distortion_magnitude")           # how far the lens moves each corner (px)
+   cal.contour("reprojection_error_magnitude")   # detected vs. model-reprojected corners (px)
 
-``inspect``/``visualise`` are purely about corner **detection** — did enough of the
-board get seen, and how well is it spread across the frame? ``contour``/``error`` are
-about the **fit** — ``contour`` shows how much the lens model itself distorts each
-corner (independent of pose), while ``error`` shows the actual residual between each
-detected corner and where the solved camera model predicts it should be; a good
-calibration keeps this low and evenly spread, with no strong spatial pattern (a
-pattern usually means the board wasn't rigid, or coverage was too sparse in that
-region).
+``inspect`` and ``coverage`` are about corner **detection** — did enough of the
+board get seen, and how well is it spread across the frame? ``contour`` is about the
+**fit**: ``distortion_u``, ``distortion_v`` and ``distortion_magnitude`` show how far
+the lens model moves each corner (independent of the board's pose), while
+``reprojection_error_u``, ``_v`` and ``_magnitude`` show the residual between each
+detected corner and where the solved model puts it. A good calibration keeps the
+reprojection error low and evenly spread, with no strong spatial pattern (a pattern
+usually means the board wasn't rigid, or coverage was too sparse in that region).
 
-Adjusting the pose
+Moving the object axes
 ----------------------
 
-``modify()`` perturbs the solved extrinsic matrix by an additional rotation and/or
-translation — e.g. to compensate for a small, known camera movement between the
-calibration and the test, without re-shooting the whole board sequence:
+The object plane's origin and axes come from the board in the object-plane photo.
+``Plane.adjusted`` gives the same plane with new axes — e.g. to put the origin at a
+corner of the specimen:
 
 .. code-block:: python
 
-   cal.modify(dangles=[0.0, 0.0, 0.01], centre=[960.0, 540.0])
+   from geopyv_dev.calibration import Plane
 
-``dangles`` is an axis-angle rotation vector (Rodrigues form, as OpenCV produces)
-added to the pose's own; ``centre`` is an image-space point used to re-anchor the
-translation after rotating. This replaces ``cal.params`` with the perturbed result —
-it does not mutate the original. Call ``cal.params.modify(...)`` directly instead if
-you want the perturbed ``CalibrationParams`` without replacing ``cal.params``.
+   plane = camera.surface.adjusted(origin=(120.0, 35.0), rotation=(0.0, 0.0, 0.02))
+   camera = gp.CameraModel(camera.intrinsic_matrix, camera.distortion_coefficients, plane,
+                           units=camera.units)
+
+``origin`` is a point of the current plane, in its object coordinates, that becomes
+the new ``(0, 0)``; ``rotation`` is an axis-angle vector (rad) in the plane's own
+axes that turns the new axes about that point — ``(0, 0, a)`` turns them in the
+plane by ``a``, while a rotation about an in-plane axis tilts the plane itself.
+Neither ``camera`` nor ``plane`` is changed; both are fixed once made.
 
 Calibrating objects
 ---------------------
@@ -187,40 +202,27 @@ Not every object in the pipeline should be calibrated:
 - **``Subset``, ``Mesh``, and ``Sequence`` are never calibrated.** They are the DIC
   *solve* layer — reference/target images, node correlation, and propagation all
   happen in pixel space, and nothing about that process depends on physical units.
-  None of them has a ``calibrate()`` method.
-- **``Region`` can be calibrated — but only *after* it has been used to build a
-  ``Mesh``/``Sequence``, as a reporting step**, not before. A boundary/exclusion
-  polygon is defined in pixel space and fully consumed the moment ``Mesh``/``Sequence``
-  construction runs — its coordinates are copied into the mesh's own node/element
-  arrays, and the ``Region`` object itself is never touched again afterwards.
-  Calibrating it at that point is safe, and lets you report its coordinates in
-  physical units:
+- **Regions are never calibrated either.** A boundary or exclusion is a
+  pixel-space description that ``Mesh``/``Sequence`` build from; its positions in
+  physical units come from a calibrated ``Field`` (below). For example:
 
 .. code-block:: python
 
    boundary_nodes = np.array([
        [50.0, 50.0], [50.0, 350.0], [350.0, 350.0], [350.0, 50.0]
    ])
-   boundary = gp.PathRegion(nodes=boundary_nodes, hard=False)
+   boundary = gp.PathRegion(boundary_nodes, region_mask_subsets=False)
 
-   mesh = gp.Mesh(boundary=boundary, target_nodes=80, f_img=f_img, g_img=g_img,
-                  size=(15.0, 70.0), mesh_order=2)
-   mesh.solve(local_mask=local_mask, seed_coord=[200.0, 200.0], seed_warp=[0.0] * 12,
-              subset_order=2, tolerance=0.75, seed_tolerance=0.9, solver="icgn")
+   mesh = gp.Mesh(boundary=boundary, target_number_subsets=80, reference_image=f_img, target_image=g_img,
+                  element_size=(15.0, 70.0), mesh_order=2)
+   mesh.solve(local_mask=local_mask, seed_position=[200.0, 200.0],
+              subset_order=2, min_c_zncc=0.75, seed_min_c_zncc=0.9, solver="icgn")
 
-   # boundary has already done its job — Mesh copied its pixel-space nodes at
-   # construction — so calibrating it now is safe, and purely for reporting.
-   cal.calibrate(boundary)
-   print(boundary.current_nodes)   # now in metres (or mm, depending on sq_len)
-
-``cal.calibrate()`` accepts ``CircleRegion`` and ``PathRegion`` objects and converts
-their node coordinates and centre history in-place using ``params.i2o``.
-
-.. warning::
-   Never pass an already-calibrated ``Region`` (``region.calibrated is True``) into
-   ``Mesh(...)`` or ``Sequence(...)`` — its coordinates are in physical units, not
-   pixels, and the mesh would be built at the wrong scale. This is enforced: doing
-   so raises a ``TypeError``.
+Regions stay in pixels: a region is a description the mesh is built from, and
+is never changed. The boundary and exclusions in physical units come from a
+calibrated ``Field``: ``field.boundary_positions`` and
+``field.exclusion_positions`` give their vertices in every image, converted with
+the particles.
 
 - **``Particle``/``Field`` calibrate at solve time.** This is where a physically
   meaningful, continuous position and strain path is actually constructed, so it's
@@ -230,46 +232,42 @@ Calibrated Mesh contours
 ----------------------------
 
 For a quick full-field look at calibrated displacement without building a
-``Particle``/``Field``, pass ``calibration=`` to ``mesh.contour()``:
+``Particle``/``Field``, pass ``calibration=`` (a ``CameraModel`` or a solved
+``Calibration``) to ``mesh.contour()``:
 
 .. code-block:: python
 
-   mesh.contour("R", calibration=cal.params)
+   mesh.contour("displacement_magnitude", calibration=cal)
 
 Only the **plotted value** changes — the background image and the mesh's own node
 layout stay in pixel space. The image is a photograph, and lens distortion means a
 calibrated node position isn't just a rescaled pixel position; overlaying calibrated
 node positions on the pixel-space image would misalign the two. ``calibration=``
-only applies to ``quantity="u"``/``"v"``/``"R"``; passing it alongside
-``"C_ZNCC"``, ``"iterations"``, or ``"norm"`` raises a ``ValueError``, since those
+only applies to ``"u"``, ``"v"`` and ``"displacement_magnitude"``; passing it alongside
+``"c_zncc"``, ``"iterations"``, or ``"update_norms"`` raises a ``ValueError``, since those
 aren't spatial quantities.
 
 Applying calibration to a Field
 ----------------------------------
 
-Pass the ``CalibrationParams`` to ``Field.solve()``:
+Pass the solved ``Calibration`` (or its ``CameraModel``) to ``Field.solve()``:
 
 .. code-block:: python
 
    sequence = gp.load("data/sequence.pyv")
 
-   field = gp.Field(sequence_solution=sequence, track=True, depth=0.050)
-   field.solve(
-       factor      = 0.0,
-       true_incs   = True,
-       calibration = cal.params,
-   )
-   print(f"calibrated : {field.calibrated}")
+   field = gp.Field(sequence, depth=50.0)
+   field.solve(calibration=cal)
+   print(field.calibration)   # the CameraModel used
 
 With ``calibration`` supplied:
 
-- Particle initial coordinates are converted from pixels to object space before
-  the first increment.
-- Displacement increments are converted from pixels to physical units at each
-  increment.
-- ``field.calibrated`` is set to ``True``.
-- ``field.depth`` should be set to the specimen thickness in **physical units**
-  (matching ``sq_len``) so that volumetric strains are computed correctly.
+- Particle initial positions are converted from pixels to object space before
+  the first step.
+- Each step's displacement and deformation gradient are converted to object space.
+- ``field.calibration`` holds the camera model used, and plot labels show its units.
+- ``field.depth`` should be set to the specimen thickness in the camera model's
+  ``units`` so that volumetric strains are computed correctly.
 
 Save and reload
 -----------------
@@ -279,35 +277,40 @@ Save and reload
    cal.save("data/calibration.pyv")
    cal = gp.load("data/calibration.pyv")
 
-This persists the camera model (``intmat``/``extmat``/``dist``) plus the diagnostic
-data behind ``inspect``/``visualise``/``contour``/``error`` (detected corners, ids,
-accepted image paths, reprojection points) — a reloaded ``Calibration`` supports all
-of those immediately. It does **not** persist the ChArUco board/dictionary setup, so
-a reloaded object is ready for using the result, but not for a fresh ``solve()``.
+   cal.camera_model.save("data/camera.pyv")   # the camera model on its own
+   camera = gp.load("data/camera.pyv")
 
-Using ``CalibrationParams`` directly
---------------------------------------
+A saved ``Calibration`` keeps its settings, the camera model, and the detections
+behind ``inspect``/``coverage``/``contour`` (corners, ids, accepted photo paths,
+reprojected corners), so a reloaded one supports all of those immediately; it can
+also be solved again while the photos are still where they were.
 
-``CalibrationParams`` can be constructed without a ``Calibration`` if you already
-have the intrinsic and extrinsic matrices from another source (e.g. a previous
-OpenCV calibration):
+Making a ``CameraModel`` directly
+----------------------------------
+
+A ``CameraModel`` can be built without a ``Calibration`` if you already have the
+matrices from another source (e.g. a previous OpenCV calibration):
 
 .. code-block:: python
 
    import numpy as np
+   from geopyv_dev.calibration import Plane
 
-   params = gp.CalibrationParams(
-       intmat = np.array([[2150.0, 0.0, 960.0],
-                          [0.0, 2150.0, 540.0],
-                          [0.0,    0.0,   1.0]]),
-       extmat = np.eye(4),
-       dist   = np.array([-0.12, 0.05, 0.0, 0.0, 0.0]),
+   pose = np.eye(4)
+   pose[2, 3] = 500.0            # specimen face 500 mm in front of the camera, facing it
+   camera = gp.CameraModel(
+       np.array([[2150.0, 0.0, 960.0],
+                 [0.0, 2150.0, 540.0],
+                 [0.0,    0.0,   1.0]]),
+       [-0.12, 0.05, 0.0, 0.0, 0.0],
+       Plane(pose),
+       units="mm",
    )
 
    # Map image pixels to object coordinates
    imgpnts = np.array([[960.0, 540.0]])   # image centre
-   objpnts = params.i2o(imgpnts)
-   print(objpnts)
+   objpnts = camera.image_to_object(imgpnts)
+   print(objpnts)                          # about [[0, 0]]
 
    # Round-trip check
-   recovered = params.o2i(objpnts)
+   recovered = camera.object_to_image(objpnts)

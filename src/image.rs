@@ -41,6 +41,23 @@ type Mat6 = SMatrix<f64, 6, 6>;
 /// Default padding border (pixels) for B-spline coefficient computation.
 pub const DEFAULT_BORDER: usize = 20;
 
+/// How an image file is loaded: the Gaussian load blur and the B-spline
+/// padding border. One struct behind `Image(path, blur=, border=)` and
+/// `Sequence(image_kwargs=)`.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ImageConfig {
+    /// Apply the 5×5 Gaussian load blur (σ = 1.1).
+    pub blur: bool,
+    /// Padding border for the B-spline coefficients (≥ 3).
+    pub border: usize,
+}
+
+impl Default for ImageConfig {
+    fn default() -> Self {
+        ImageConfig { blur: true, border: DEFAULT_BORDER }
+    }
+}
+
 /// Pre-processed image ready for bi-quintic B-spline DIC interpolation.
 pub struct Image {
     /// Grayscale pixel intensities (height × width), values 0.0–255.0.
@@ -53,6 +70,9 @@ pub struct Image {
     pub border: usize,
     /// File path used to load the image; `None` when constructed from an array.
     pub filepath: Option<PathBuf>,
+    /// Whether the load blur was applied (`false` for an image built from an
+    /// array, which is taken as given).
+    pub blur: bool,
     /// Rigid-texture curvature maps, built on the first rigid solve against
     /// this reference (`None` inside: no measurable speckle).
     pub(crate) grain: OnceLock<Option<crate::texture::GrainMaps>>,
@@ -67,13 +87,25 @@ impl Image {
     /// Gaussian blur uses a 5×5 kernel with σ = 1.1 and BORDER_REFLECT_101
     /// boundary handling, matching `cv2.GaussianBlur(…, sigmaX=1.1, sigmaY=1.1)`.
     pub fn from_file(path: &Path, border: usize) -> Result<Self, Error> {
+        Self::from_file_blur(path, border, true)
+    }
+
+    /// [`Self::from_file`], with the load blur on (`blur`, the default
+    /// everywhere) or off (the greyscale values as stored in the file).
+    pub fn from_file_blur(path: &Path, border: usize, blur: bool) -> Result<Self, Error> {
         if !path.exists() {
             return Err(Error::FileNotFound(path.display().to_string()));
         }
-        let image_gs = load_grayscale(path)?;
+        let image_gs = load_grayscale(path, blur)?;
         let mut img = Self::from_array(image_gs, border);
         img.filepath = Some(path.to_path_buf());
+        img.blur = blur;
         Ok(img)
+    }
+
+    /// Load a file with `config`'s blur and border.
+    pub fn load(path: &Path, config: &ImageConfig) -> Result<Self, Error> {
+        Self::from_file_blur(path, config.border, config.blur)
     }
 
     /// Create directly from a pre-loaded greyscale array (values 0.0–255.0).
@@ -82,7 +114,7 @@ impl Image {
     /// performed loading and Gaussian pre-filtering on the Python side.
     pub fn from_array(image_gs: Array2<f64>, border: usize) -> Self {
         let coef = get_c(&image_gs, border);
-        Self { image_gs, coef, border, filepath: None, grain: OnceLock::new() }
+        Self { image_gs, coef, border, filepath: None, blur: false, grain: OnceLock::new() }
     }
 
     /// Rigid-texture curvature maps of this image as a reference, built once
@@ -446,8 +478,9 @@ fn pad_replicate(arr: &Array2<f64>, border: usize) -> Array2<f64> {
 ///
 /// Conversion: `Y = (2126·R + 7152·G + 722·B + 5000) / 10000`  (integer division),
 /// then 5×5 Gaussian blur (σ = 1.1, BORDER_REFLECT_101) and rounding to 0–255,
-/// matching `cv2.GaussianBlur(gs, ksize=(5,5), sigmaX=1.1, sigmaY=1.1)`.
-fn load_grayscale(path: &Path) -> Result<Array2<f64>, Error> {
+/// matching `cv2.GaussianBlur(gs, ksize=(5,5), sigmaX=1.1, sigmaY=1.1)`;
+/// without `blur`, the greyscale values alone.
+fn load_grayscale(path: &Path, blur: bool) -> Result<Array2<f64>, Error> {
     let img = image::open(path)
         .map_err(|e| Error::ImageLoad(e.to_string()))?
         .to_rgb8();
@@ -464,7 +497,7 @@ fn load_grayscale(path: &Path) -> Result<Array2<f64>, Error> {
         ((2126 * r + 7152 * g + 722 * b + 5000) / 10000) as f64
     });
 
-    Ok(gaussian_blur_5x5(&gs))
+    Ok(if blur { gaussian_blur_5x5(&gs) } else { gs })
 }
 
 /// 5×5 separable Gaussian blur with σ = 1.1, BORDER_REFLECT_101.
@@ -473,6 +506,21 @@ fn load_grayscale(path: &Path) -> Result<Array2<f64>, Error> {
 /// matching cv2's uint8 output.
 /// Width (px) of the Gaussian blur applied to images loaded from a file.
 pub(crate) const LOAD_BLUR_SIGMA: f64 = 1.1;
+
+/// Standard deviation, in pre-processed grey levels, of independent camera noise of
+/// standard deviation `sigma` (raw grey levels) after the load pre-processing: the 5×5
+/// blur scales it by Σw² of the 1-D weights (sqrt of the 2-D kernel's Σw²), and the
+/// rounding adds a variance of 1/12.
+pub fn preprocessed_noise(sigma: f64) -> f64 {
+    let s = LOAD_BLUR_SIGMA;
+    let raw: [f64; 5] = std::array::from_fn(|i| {
+        let x = i as f64 - 2.0;
+        (-x * x / (2.0 * s * s)).exp()
+    });
+    let sum: f64 = raw.iter().sum();
+    let s2: f64 = raw.iter().map(|w| (w / sum) * (w / sum)).sum();
+    (sigma * sigma * s2 * s2 + 1.0 / 12.0).sqrt()
+}
 
 fn gaussian_blur_5x5(gs: &Array2<f64>) -> Array2<f64> {
     let sigma = LOAD_BLUR_SIGMA;
@@ -534,6 +582,14 @@ fn reflect101(idx: isize, len: isize) -> isize {
 mod tests {
     use super::*;
     use ndarray::Array2;
+
+    #[test]
+    fn preprocessed_noise_matches_blur_and_rounding() {
+        // no camera noise: rounding only, 1/sqrt(12)
+        assert!((preprocessed_noise(0.0) - (1.0f64 / 12.0).sqrt()).abs() < 1e-12);
+        // 1 grey level: blur factor ~0.266 (sum of squared 2-D weights 0.0708), plus rounding
+        assert!((preprocessed_noise(1.0) - 0.3926).abs() < 5e-4);
+    }
 
     /// Tier B: constant image → constant C (B-spline kernel sums to 1).
     #[test]

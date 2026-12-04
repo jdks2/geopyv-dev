@@ -34,6 +34,25 @@ pytest tests/python/mesh/test_mesh.py
 source .venv/bin/activate && python demo/3_sequence.py
 ```
 
+### Type stubs
+
+`geopyv_dev/**/*.pyi` (what IDEs and type checkers read) are generated, never
+edited by hand. After changing any public class, method or signature:
+
+```bash
+source .venv/bin/activate
+maturin develop --release --manifest-path python/Cargo.toml
+python tools/generate_stubs.py      # runs the stub_gen binary, then writes the .pyi files
+pytest tests/python/api/test_stubs.py
+pyright                             # checks the demos against the stubs (pip install pyright)
+```
+
+The generator combines the compiled module's typed stubs (`python/src/bin/stub_gen.rs`,
+from the `#[gen_stub_*]` annotations on every public PyO3 class) with the runtime
+signatures and docstrings. PyO3 array arguments are taken as `Bound<PyArrayN<T>>`
+and borrowed with `try_readonly()`, because pyo3-stub-gen 0.6 has no type for
+`PyReadonlyArray`.
+
 ### Build the GUI
 
 ```bash
@@ -63,14 +82,15 @@ PyO3 extension crate cannot link a test binary).
 
 The `.github/workflows/release.yml` workflow triggers **only on version tags** — pushing a branch does nothing. Steps:
 
-1. Update the version string in all three places (they must match):
+1. Update the version string in all four places (they must match):
    - `Cargo.toml` (workspace root) — `version = "x.y.z"`
    - `pyproject.toml` — `version = "x.y.z"`
    - `python/Cargo.toml` — `version = "x.y.z"`
+   - `geopyv-gui/Cargo.toml` — `version = "x.y.z"`
 
 2. Commit the version bump and push the branch:
    ```bash
-   git add Cargo.toml pyproject.toml python/Cargo.toml
+   git add Cargo.toml pyproject.toml python/Cargo.toml geopyv-gui/Cargo.toml
    git commit -m "Bump version to x.y.z"
    git push origin <branch>
    ```
@@ -97,8 +117,8 @@ geopyv-dev/          ← workspace root
 ```
 
 The Python package that users import (`geopyv_dev`) is **not** the `.so` directly. It lives in `geopyv_dev/` and consists of:
-- `__init__.py` — re-exports `_geopyv_dev.*`, then shadows the raw Rust classes (`Subset`, `Mesh`, `Sequence`, `Field`, `Particle`) with thin Python wrappers that add `.solve()`, `.inspect()`, `.convergence()`, `.contour()`.
-- `wrappers.py` — `MeshWrapper`, `SequenceSolutionWrapper`, `FieldWrapper`, `ParticleWrapper`, `SubsetWrapper` — returned by `.solve()` on the wrapper classes.
+- `__init__.py` — re-exports `_geopyv_dev.*`, then shadows the raw Rust classes (`Subset`, `Mesh`, `Sequence`, `Field`, `Particle`, `Validation`) with thin Python classes that add `.solve()`, `.inspect()`, `.convergence()`, `.contour()`. Each declares every compiled member explicitly (`_result()` getters, `_method()` methods; no `__getattr__` forwarding); a compiled object returned by a member comes back as its Python class.
+- `_objects.py` — the shared `_Object` base and `_result` / `_method` / `_wrap` helpers. `tests/python/api/test_parity.py` fails if a compiled member is neither declared nor listed in the class's `_internal`.
 - `plots.py` — all matplotlib visualisation functions.
 - `_geopyv_dev.cpython-*.so` — the compiled Rust extension.
 
@@ -127,7 +147,7 @@ Error bridging: `geopyv_dev::Error` cannot implement `From<PyErr>` directly (orp
 
 `Image::from_file` → FFT → B-spline coefficients C (stored on `Image`; the per-pixel QCQT blocks are applied on the fly) → `Subset::new` takes the reference image + template coordinates + centre → computes `f`, `f_m`, `delta_f`, `grad_f` → `solve_icgn` / `solve_fagn` takes the target image + initial warp → returns `SolveResult`.
 
-At the Python level: `gp.Image(filepath=...)` → `gp.Template(...)` → `gp.Subset(coord, template, f_img)` → `subset.solve(g_img, p_0)`.
+At the Python level: `gp.Image(path=...)` → `gp.Mask(mask_type="local", ...)` → `gp.Subset(position, local_mask, reference_image, target_image)` → `subset.solve()`.
 
 ### Mesh pipeline
 

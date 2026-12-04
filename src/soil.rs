@@ -186,10 +186,10 @@ impl SoilConfig {
     pub fn validate(&self) -> Result<(), Error> {
         let bad = |m: &str| Err(Error::InvalidInput(m.into()));
         if !(0.0..=255.0).contains(&self.matrix_brightness) || !(0.0..=255.0).contains(&self.seed_brightness) {
-            return bad("matrix and seed brightness must be between 0 and 255");
+            return bad("matrix_brightness and artificial_seeding_brightness must be between 0 and 255");
         }
         if !(self.matrix_spread >= 0.0) || !(self.seed_spread >= 0.0) {
-            return bad("matrix_spread and seed_spread must be >= 0");
+            return bad("matrix_spread and artificial_seeding_spread must be >= 0");
         }
         if !(self.d_p > 0.0) {
             return bad("d_p must be > 0");
@@ -198,29 +198,29 @@ impl SoilConfig {
             return bad("aspect_ratio must be in (0, 1]");
         }
         if !(self.aspect_ratio_sd >= 0.0) {
-            return bad("aspect_ratio_sd must be >= 0");
+            return bad("aspect_ratio_std must be >= 0");
         }
         if let Some(o) = &self.outlines {
             o.validate()?;
         }
         SizeDraw::new(self)?;
         if !(0.0..=1.0).contains(&self.asr) {
-            return bad("asr must be between 0 and 1");
+            return bad("artificial_seeding_ratio must be between 0 and 1");
         }
         if self.kind == SoilKind::Clay && !(self.asr < 0.55) {
-            return bad("clay asr must be below 0.55: grains placed at random without crossing cannot cover more");
+            return bad("clay artificial_seeding_ratio must be below 0.55: grains placed at random without crossing cannot cover more");
         }
         if self.kind == SoilKind::Sand && self.depth_layers == 0 {
             return bad("sand needs depth_layers >= 1");
         }
         if !(self.pattern_size > 0.0) || !(self.blur >= 0.0) {
-            return bad("pattern_size > 0 and blur >= 0 are required");
+            return bad("matrix_pattern_size > 0 and lens_blur >= 0 are required");
         }
         if !(self.grain_tilt >= 0.0 && self.grain_dome >= 0.0 && self.grain_rim >= 0.0 && self.grain_texture >= 0.0) {
             return bad("grain_tilt, grain_dome, grain_rim and grain_texture must be >= 0");
         }
         if !(self.texture_size > 0.0) {
-            return bad("texture_size must be > 0");
+            return bad("grain_texture_size must be > 0");
         }
         Ok(())
     }
@@ -472,11 +472,11 @@ impl SizeDraw {
         }
         for w in cfg.psd.windows(2) {
             if !(w[1][0] > w[0][0]) || !(w[1][1] >= w[0][1]) {
-                return bad("psd sizes must increase and % passing must not decrease");
+                return bad("particle_size_distribution sizes must increase and % passing must not decrease");
             }
         }
         if cfg.psd.iter().any(|p| !(p[0] > 0.0) || !(0.0..=100.0).contains(&p[1])) {
-            return bad("psd sizes must be > 0 and % passing between 0 and 100");
+            return bad("particle_size_distribution sizes must be > 0 and % passing between 0 and 100");
         }
         // (ln size, z): keep the last 0 % point and the first 100 % point, then
         // only points where z rises
@@ -490,7 +490,7 @@ impl SizeDraw {
             }
         }
         if pts.len() < 2 {
-            return bad("psd needs at least two points with different % passing");
+            return bad("particle_size_distribution needs at least two points with different % passing");
         }
         // ln size at probability z: straight lines, end segments extended
         let lnx = |z: f64| -> f64 {
@@ -516,7 +516,7 @@ impl SizeDraw {
             cum.push(total);
         }
         if bins.is_empty() {
-            return bad("every grain of the psd is below one pixel: raise d_p");
+            return bad("every grain of the particle_size_distribution is below one pixel: raise d_p");
         }
         cum.iter_mut().for_each(|c| *c /= total);
         Ok(SizeDraw::Curve(bins, cum))
@@ -913,9 +913,9 @@ pub(crate) fn describe(grains: &[Grain], centres: ArrayView2<f64>, turn: &[f64])
 /// Which grain each pixel shows: grain index + 1 where that grain is seen over
 /// more than half of the pixel (see [`pixel_mixes`]); 0 where the matrix is;
 /// -1 where nothing is (a pixel shared along an edge). Row-major `(h, w)`.
-pub(crate) fn ownership(size: (usize, usize), grains: &[Grain], centres: ArrayView2<f64>, turn: &[f64]) -> Array2<i64> {
+pub(crate) fn ownership(size: (usize, usize), grains: &[Grain], centres: ArrayView2<f64>, frame: &[Frame]) -> Array2<i64> {
     let (w, h) = size;
-    let mixes = pixel_mixes(size, grains, centres, turn);
+    let mixes = pixel_mixes(size, grains, centres, frame);
     let owner: Vec<i64> = mixes
         .par_iter()
         .map(|mix| match mix.iter().copied().fold((0i64, 0.0), |b, c| if c.1 > b.1 { c } else { b }) {
@@ -929,24 +929,48 @@ pub(crate) fn ownership(size: (usize, usize), grains: &[Grain], centres: ArrayVi
 /// Samples per pixel side for pixels shared between grains or with the matrix.
 const SUB: usize = 8;
 
+/// Map from an image offset (pixel minus grain centre) to a grain's own frame,
+/// `[m00, m01, m10, m11]`: `g = M d`. A rigid grain turned by `t` has
+/// `M = R(-t)` ([`rigid_frame`]); a deformable one the inverse deformation
+/// gradient at its centre.
+pub(crate) type Frame = [f64; 4];
+
+/// Frames of rigid grains turned by `turn` (rad).
+pub(crate) fn rigid_frame(turn: &[f64]) -> Vec<Frame> {
+    turn.iter().map(|t| { let (s, c) = t.sin_cos(); [c, s, -s, c] }).collect()
+}
+
+/// Smallest and largest singular values of a frame.
+fn frame_svals(m: &Frame) -> (f64, f64) {
+    if (m[0] - m[3]).abs() < 1e-12 && (m[1] + m[2]).abs() < 1e-12 && (m[0] * m[0] + m[1] * m[1] - 1.0).abs() < 1e-12 {
+        return (1.0, 1.0); // a rotation: rigid grains render exactly as before
+    }
+    let (p, q, r) = (m[0] * m[0] + m[2] * m[2], m[0] * m[1] + m[2] * m[3], m[1] * m[1] + m[3] * m[3]);
+    let root = ((p - r) * (p - r) + 4.0 * q * q).sqrt();
+    ((0.5 * (p + r - root)).max(1e-12).sqrt(), (0.5 * (p + r + root)).sqrt())
+}
+
 /// What each pixel shows: `(grain index + 1, share of the pixel)`, 0 for the
 /// matrix, shares adding to 1. A share is the part of the pixel where that
 /// grain is the nearest one seen: the pixel is sampled at SUB x SUB points and
 /// each point shows the nearest grain covering it (nearer layers in front),
 /// else the matrix. A pixel lying wholly inside one grain with nothing in
 /// front of it is that grain alone, without sampling. Row-major.
-pub(crate) fn pixel_mixes(size: (usize, usize), grains: &[Grain], centres: ArrayView2<f64>, turn: &[f64]) -> Vec<Vec<(i64, f64)>> {
+pub(crate) fn pixel_mixes(size: (usize, usize), grains: &[Grain], centres: ArrayView2<f64>, frame: &[Frame]) -> Vec<Vec<(i64, f64)>> {
     let (w, h) = size;
-    let trig: Vec<(f64, f64)> = turn.iter().map(|t| (t.cos(), t.sin())).collect();
     // signed distance from grain k's outline at (x, y), in its own frame
     let dist = |k: usize, x: f64, y: f64| {
         let (dx, dy) = (x - centres[[k, 0]], y - centres[[k, 1]]);
-        let (c, s) = trig[k];
-        grains[k].outline.distance(c * dx + s * dy, -s * dx + c * dy)
+        let m = &frame[k];
+        grains[k].outline.distance(m[0] * dx + m[1] * dy, m[2] * dx + m[3] * dy)
     };
+    // a grain-frame distance d is at least d / smax px in the image and its
+    // reach at most reach / smin px (both 1 for rigid grains)
+    let svals: Vec<(f64, f64)> = frame.iter().map(frame_svals).collect();
+    let reach = |k: usize| grains[k].reach / svals[k].0 + 1.5;
     let mut rows: Vec<Vec<usize>> = vec![Vec::new(); h];
-    for (k, g) in grains.iter().enumerate() {
-        let (cy, r) = (centres[[k, 1]], g.reach + 1.5);
+    for k in 0..grains.len() {
+        let (cy, r) = (centres[[k, 1]], reach(k));
         let (y0, y1) = ((cy - r).floor().max(0.0) as usize, ((cy + r).ceil().max(0.0) as usize).min(h));
         for row in rows.iter_mut().take(y1).skip(y0) {
             row.push(k);
@@ -958,10 +982,10 @@ pub(crate) fn pixel_mixes(size: (usize, usize), grains: &[Grain], centres: Array
             // grains that may reach into each pixel of this row
             let mut cand: Vec<Vec<(usize, f64)>> = vec![Vec::new(); w];
             for &k in &rows[py] {
-                let (cx, r) = (centres[[k, 0]], grains[k].reach + 1.5);
+                let (cx, r) = (centres[[k, 0]], reach(k));
                 let (x0, x1) = ((cx - r).floor().max(0.0) as usize, ((cx + r).ceil().max(0.0) as usize).min(w));
                 for (px, c) in cand.iter_mut().enumerate().take(x1).skip(x0) {
-                    let d = dist(k, px as f64, py as f64);
+                    let d = dist(k, px as f64, py as f64) / svals[k].1;
                     if d < 1.0 {
                         c.push((k, d));
                     }
@@ -1024,8 +1048,8 @@ impl Pattern {
     }
 }
 
-/// Render one image. `centres`: grain centres in this image; `turn`: each
-/// grain's rotation (rad); `material`: each pixel's original (reference)
+/// Render one image. `centres`: grain centres in this image; `frame`: each
+/// grain's map from the image to its own frame ([`Frame`]); `material`: each pixel's original (reference)
 /// position, row-major `(h*w, 2)`, for the clay pattern (`None` for sand);
 /// `texture`: the grains' texture field (in grain diameters; `None` for no
 /// texture), the same for every image of a set.
@@ -1035,7 +1059,7 @@ pub(crate) fn render(
     size: (usize, usize),
     grains: &[Grain],
     centres: ArrayView2<f64>,
-    turn: &[f64],
+    frame: &[Frame],
     material: Option<&Array2<f64>>,
     pattern: Option<&Pattern>,
     texture: Option<&Pattern>,
@@ -1053,8 +1077,7 @@ pub(crate) fn render(
     };
     // each pixel: the grains and matrix seen in it, weighted by the part of
     // the pixel each is seen over
-    let mixes = pixel_mixes(size, grains, centres, turn);
-    let trig: Vec<(f64, f64)> = turn.iter().map(|t| (t.cos(), t.sin())).collect();
+    let mixes = pixel_mixes(size, grains, centres, frame);
     img.par_iter_mut().zip(mixes.par_iter()).enumerate().for_each(|(q, (v, mix))| {
         let (x, y) = ((q % w) as f64, (q / w) as f64);
         *v = mix
@@ -1064,8 +1087,8 @@ pub(crate) fn render(
                     // the grain's brightness at the pixel centre, in its own frame
                     let k = id as usize - 1;
                     let (dx, dy) = (x - centres[[k, 0]], y - centres[[k, 1]]);
-                    let (c, s) = trig[k];
-                    grains[k].shade(cfg, c * dx + s * dy, -s * dx + c * dy, texture)
+                    let m = &frame[k];
+                    grains[k].shade(cfg, m[0] * dx + m[1] * dy, m[2] * dx + m[3] * dy, texture)
                 } else {
                     *v
                 }
@@ -1275,8 +1298,8 @@ mod tests {
         let (pos, grains) = place(&cfg, (200, 200), 5);
         let c = Array2::from_shape_fn((pos.len(), 2), |(k, j)| pos[k][j]);
         let turn = vec![0.4; pos.len()];
-        let own = ownership((200, 200), &grains, c.view(), &turn);
-        let img = render(&cfg, (200, 200), &grains, c.view(), &turn, None, None, None, 0.0, 1).unwrap();
+        let own = ownership((200, 200), &grains, c.view(), &rigid_frame(&turn));
+        let img = render(&cfg, (200, 200), &grains, c.view(), &rigid_frame(&turn), None, None, None, 0.0, 1).unwrap();
         let owned = own.iter().filter(|&&o| o > 0).count() as f64 / 40000.0;
         assert!((owned - 0.2).abs() < 0.02, "owned share {owned}");
         for (q, &o) in own.iter().enumerate() {
@@ -1295,10 +1318,41 @@ mod tests {
         let sand = SoilConfig::sand(120.0, 60.0, 0.2);
         let (pos, grains) = place(&sand, (150, 150), 3);
         let c = Array2::from_shape_fn((pos.len(), 2), |(k, j)| pos[k][j]);
-        let own = ownership((150, 150), &grains, c.view(), &vec![0.0; pos.len()]);
+        let own = ownership((150, 150), &grains, c.view(), &rigid_frame(&vec![0.0; pos.len()]));
         let shared = own.iter().filter(|&&o| o < 0).count() as f64 / 22500.0;
         assert!(shared < 0.1, "edge-shared share {shared}");
         assert!(own.iter().all(|&o| o >= -1 && o <= grains.len() as i64));
+    }
+
+    /// A deformable grain (frame = F⁻¹): under simple shear 0.5 it covers the
+    /// pixels whose reference point X = F⁻¹ (x - c') lies inside the undeformed
+    /// outline, so its reach grows with the stretch and its edge follows the
+    /// material; a rigid frame keeps the reference outline.
+    #[test]
+    fn deformable_grain_follows_the_material() {
+        let g = 0.5;
+        let grain = Grain { outline: Outline::Shaped { r0: 20.0, shape: Shape::tabulate(|t| ellipse_radius(0.6, 1.8, t)) },
+                            brightness: 1.0, look: Look::default(), dyed: true, layer: 0, reach: 20.0, area: 0.0 };
+        let c = ndarray::array![[50.0, 50.0]];
+        let finv: Frame = [1.0, -g, 0.0, 1.0]; // F = [[1, g], [0, 1]]
+        let own = ownership((100, 100), &[grain.clone()], c.view(), &[finv]);
+        let (mut checked, mut far) = (0, 0);
+        for py in 0..100 {
+            for px in 0..100 {
+                let (dx, dy) = (px as f64 - 50.0, py as f64 - 50.0);
+                let d = grain.outline.distance(dx - g * dy, dy);
+                // more than one pixel (in the image) from the deformed edge
+                if d.abs() > 1.0 + g {
+                    checked += 1;
+                    assert_eq!(own[[py, px]] > 0, d < 0.0, "pixel ({px}, {py}) at reference distance {d}");
+                }
+                // inside the sheared grain but outside the undeformed one
+                far += (d < -1.5 && grain.outline.distance(dx, dy) > 1.5) as usize;
+            }
+        }
+        assert!(checked > 9000 && far > 50, "checked {checked}, far {far}");
+        let rigid = ownership((100, 100), &[grain.clone()], c.view(), &rigid_frame(&[0.0]));
+        assert!(rigid.iter().zip(own.iter()).filter(|(a, b)| a != b).count() > 20);
     }
 
     /// A pixel takes each grain's brightness weighted by the part of the pixel
@@ -1312,12 +1366,12 @@ mod tests {
         let grains = vec![big(0, 40.0), big(0, 200.0), big(1, 120.0)];
         // A: x < 9.625 (1/8); B: x > 9.875 (5/8); C (behind): x < 9.875 (3/8, 2/8 seen)
         let centres = ndarray::array![[9.625 - 1000.0, 10.0], [9.875 + 1000.0, 10.0], [9.875 - 1000.0, 10.0]];
-        let mixes = pixel_mixes((20, 20), &grains, centres.view(), &[0.0; 3]);
+        let mixes = pixel_mixes((20, 20), &grains, centres.view(), &rigid_frame(&[0.0; 3]));
         let mut mix = mixes[10 * 20 + 10].clone();
         mix.sort_by_key(|m| m.0);
         assert_eq!(mix, vec![(1, 0.125), (2, 0.625), (3, 0.25)]);
         let cfg = flat(SoilConfig { matrix_spread: 0.0, ..SoilConfig::sand(80.0, 60.0, 0.0) });
-        let img = render(&cfg, (20, 20), &grains, centres.view(), &[0.0; 3], None, None, None, 0.0, 1).unwrap();
+        let img = render(&cfg, (20, 20), &grains, centres.view(), &rigid_frame(&[0.0; 3]), None, None, None, 0.0, 1).unwrap();
         assert_eq!(img[[10, 10]], (0.125f64 * 40.0 + 0.625 * 200.0 + 0.25 * 120.0).round() as u8);
     }
 
@@ -1370,7 +1424,7 @@ mod tests {
         let cfg = SoilConfig { matrix_spread: 0.0, grain_tilt: 1.0, grain_dome: 1.0, ..SoilConfig::clay(0.0, 100.0, 0.2) };
         let look = Look { tilt: [0.2, -0.1], dome: 0.3, offset: [3.0, 7.0] };
         let c = ndarray::array![[60.0, 60.0]];
-        let img = render(&cfg, (n, n), &[grain(look.clone())], c.view(), &[0.0], None, None, None, 0.0, 1).unwrap();
+        let img = render(&cfg, (n, n), &[grain(look.clone())], c.view(), &rigid_frame(&[0.0]), None, None, None, 0.0, 1).unwrap();
         // fit v = a + b x/R + c y/R + e (2/3 - rho) over the inside
         let (mut ata, mut atb) = (nalgebra::Matrix4::<f64>::zeros(), nalgebra::Vector4::<f64>::zeros());
         let mut sum = (0.0, 0.0);
@@ -1402,7 +1456,7 @@ mod tests {
         // texture: spread as asked over a grain much larger than its features
         let t = SoilConfig { grain_tilt: 0.0, grain_dome: 0.0, grain_texture: 0.1, texture_size: 0.05, ..cfg.clone() };
         let field = Pattern::new(t.texture_size, 9);
-        let img = render(&t, (n, n), &[flat.clone()], c.view(), &[0.0], None, None, Some(&field), 0.0, 1).unwrap();
+        let img = render(&t, (n, n), &[flat.clone()], c.view(), &rigid_frame(&[0.0]), None, None, Some(&field), 0.0, 1).unwrap();
         let inside: Vec<f64> = (0..n * n)
             .filter(|q| ((q % n) as f64 - 60.0).hypot((q / n) as f64 - 60.0) < 45.0)
             .map(|q| img[[q / n, q % n]] as f64)
@@ -1413,9 +1467,9 @@ mod tests {
         // moved by (7, -4) and turned a quarter: the same texture at the moved, turned pixels
         let tilted = Grain { look: Look { tilt: [0.15, 0.05], ..flat.look.clone() }, ..flat.clone() };
         let t2 = SoilConfig { grain_tilt: 1.0, ..t.clone() };
-        let a = render(&t2, (n, n), &[tilted.clone()], c.view(), &[0.0], None, None, Some(&field), 0.0, 1).unwrap();
+        let a = render(&t2, (n, n), &[tilted.clone()], c.view(), &rigid_frame(&[0.0]), None, None, Some(&field), 0.0, 1).unwrap();
         let c2 = ndarray::array![[67.0, 56.0]];
-        let b = render(&t2, (n, n), &[tilted], c2.view(), &[std::f64::consts::FRAC_PI_2], None, None, Some(&field), 0.0, 1).unwrap();
+        let b = render(&t2, (n, n), &[tilted], c2.view(), &rigid_frame(&[std::f64::consts::FRAC_PI_2]), None, None, Some(&field), 0.0, 1).unwrap();
         for dy in -30i64..=30 {
             for dx in -30i64..=30 {
                 // grain-frame point (dx, dy) sits at centre + R(turn) (dx, dy)

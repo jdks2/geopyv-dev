@@ -2,358 +2,128 @@
 
 use std::sync::Arc;
 
-use ndarray::Array2;
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use ndarray::{Array1, Array2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 
-use crate::utils::{arc_array1, arc_array2};
 use pyo3::prelude::*;
+use pyo3_stub_gen::derive::*;
 use pyo3::types::PyTuple;
 
 use geopyv_dev::particle::{
-    self, Particle, ParticleConfig, ParticleSolution, ParticleSource,
+    self, Particle, ParticleConfig, ParticleSource, StrainFrame, StrainMeasure,
 };
-use geopyv_dev::field::SeriesQuantity;
+use geopyv_dev::field::QuantitySpec;
+use geopyv_dev::displacement::PointDisplacement;
 use geopyv_dev::mesh;
 
 use crate::{
-    py_calibration::PyCalibrationParams,
-    py_mesh::{PyMesh, PyMeshSolution},
+    py_calibration::{camera_model_arg, PyCameraModel},
+    py_mesh::PyMesh,
     py_sequence::PySequence,
     Error,
 };
 
-/// The [`SeriesQuantity`] `history()`/`trace()` name: ``"warps"`` /
-/// ``"strains"`` (column ``component``) or ``"vol_strains"``.
-fn series_quantity(quantity: &str, component: usize) -> PyResult<SeriesQuantity> {
-    match quantity {
-        "warps" => Ok(SeriesQuantity::Warp(component)),
-        "strains" => Ok(SeriesQuantity::Strain(component)),
-        "vol_strains" => Ok(SeriesQuantity::VolStrain),
-        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "quantity must be one of ['strains', 'vol_strains', 'warps'], got {quantity:?}"
+/// A strain measure / frame name, as a Python `ValueError` when unknown.
+pub(crate) fn parse_measure(measure: &str) -> PyResult<StrainMeasure> {
+    measure.parse().map_err(|e: geopyv_dev::Error| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+pub(crate) fn parse_frame(frame: &str) -> PyResult<StrainFrame> {
+    frame.parse().map_err(|e: geopyv_dev::Error| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+/// `strain_method=`: ``"overlapping_subsets"`` (default) or ``"element_subsets"``.
+pub(crate) fn parse_strain_method(name: &str) -> PyResult<particle::StrainMethod> {
+    match name {
+        "overlapping_subsets" => Ok(particle::StrainMethod::Subsets),
+        "element_subsets" => Ok(particle::StrainMethod::ElementWarps),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "strain_method must be 'overlapping_subsets' or 'element_subsets', got {other:?}"
         ))),
     }
 }
 
-/// [`ParticleSolution::series_increments`] for the Python bindings.
-fn series_increments<'py>(
-    py: Python<'py>,
-    sol: &ParticleSolution,
-    quantity: &str,
-    component: usize,
-    mode: &str,
-    rate: bool,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let q = series_quantity(quantity, component)?;
-    let n_cols = match q {
-        SeriesQuantity::Warp(_) => sol.warps.ncols(),
-        SeriesQuantity::Strain(_) => sol.strains.ncols(),
-        SeriesQuantity::VolStrain => 1,
-    };
-    if !matches!(q, SeriesQuantity::VolStrain) && component >= n_cols {
-        return Err(pyo3::exceptions::PyIndexError::new_err(format!(
-            "component {component} out of range for {n_cols} columns"
-        )));
-    }
-    let mode = crate::utils::parse_mode(mode)?;
-    let v = sol.series_increments(q, mode, rate)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-    Ok(v.into_pyarray_bound(py))
-}
-
-// ---------------------------------------------------------------------------
-// ParticleSolution class
-// ---------------------------------------------------------------------------
-
-/// Read-only result from :meth:`Particle.solve`.
-#[pyclass(name = "ParticleSolution")]
-pub struct PyParticleSolution {
-    pub(crate) inner: Arc<ParticleSolution>,
-}
-
-#[pymethods]
-impl PyParticleSolution {
-    #[getter]
-    fn coordinates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        arc_array2(py, &self.inner, |s| &s.coordinates)
-    }
-
-    #[getter]
-    fn warps<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        arc_array2(py, &self.inner, |s| &s.warps)
-    }
-
-    #[getter]
-    fn incs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        arc_array2(py, &self.inner, |s| &s.incs)
-    }
-
-    #[getter]
-    fn volumes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        arc_array1(py, &self.inner, |s| &s.volumes)
-    }
-
-    #[getter]
-    fn strains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        arc_array2(py, &self.inner, |s| &s.strains)
-    }
-
-    #[getter]
-    fn strain_incs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        arc_array2(py, &self.inner, |s| &s.strain_incs)
-    }
-
-    #[getter]
-    fn vol_strains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        arc_array1(py, &self.inner, |s| &s.vol_strains)
-    }
-
-    #[getter]
-    fn reference_update_register(&self) -> Vec<i64> {
-        self.inner.reference_update_register.iter().map(|&x| x as i64).collect()
-    }
-
-    #[getter]
-    fn initial_coord(&self) -> [f64; 2] {
-        if self.inner.coordinates.nrows() > 0 {
-            [self.inner.coordinates[[0, 0]], self.inner.coordinates[[0, 1]]]
-        } else {
-            [0.0, 0.0]
-        }
-    }
-
-    #[getter]
-    fn image_0_path(&self) -> Option<String> {
-        self.inner.image_0_path.as_ref().map(|p| p.to_string_lossy().into_owned())
-    }
-
-    #[getter]
-    fn calibrated(&self) -> bool {
-        self.inner.calibrated
-    }
-
-    /// Mohr/principal strains per increment: ``[ep1, ep2, gamma_max,
-    /// theta_p]``, shape ``(inc_no, 4)``. Computed once at solve time.
-    /// Raises if this solution predates the field (re-solve to populate).
-    #[getter]
-    fn principal_strains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        if self.inner.principal_strains.is_none() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "principal_strains is not available on this ParticleSolution (it predates this \
-                 field -- re-solve to populate it)",
-            ));
-        }
-        arc_array2(py, &self.inner, |s| s.principal_strains.as_ref().unwrap())
-    }
-
-    /// Spatial gradient of ``gamma_max`` per increment: ``[dgamma/dx,
-    /// dgamma/dy]``, shape ``(inc_no, 2)``. Only populated when this
-    /// particle was solved via ``Field.solve()`` (not a standalone
-    /// ``Particle.solve()`` -- no neighbours to estimate a gradient from)
-    /// with ``strain_method`` left as the default (subset average) or a
-    /// ``MeshlessParams``. Raises otherwise, rather than silently returning
-    /// NaN/zero.
-    #[getter]
-    fn gamma_max_grad<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        if self.inner.gamma_max_grad.is_none() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "gamma_max_grad is not available on this ParticleSolution -- it requires \
-                 solving via Field.solve() (not a standalone Particle) with strain_method left \
-                 as the default or a MeshlessParams; it is never computed when \
-                 strain_method=False (StrainMethod::Mesh), for a standalone Particle, or on \
-                 solutions predating this field",
-            ));
-        }
-        arc_array2(py, &self.inner, |s| s.gamma_max_grad.as_ref().unwrap())
-    }
-
-    /// Time of each row (image) in seconds ``(inc_no,)``, or ``None``.
-    #[getter]
-    fn time<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
-        Ok(self.inner.time.clone().map(|t| PyArray1::from_vec_bound(py, t)))
-    }
-
-    /// The change of ``quantity`` (column ``component``) into each row
-    /// ``k = 1..inc_no``: from row ``k - 1`` (``mode="sequential"``) or from
-    /// that row's reference image (``mode="leapfrog"``); with ``rate``,
-    /// divided by that time step (seconds).
-    #[pyo3(signature = (quantity="warps", component=0, mode="leapfrog", rate=false))]
-    fn series_increments<'py>(
-        &self,
-        py: Python<'py>,
-        quantity: &str,
-        component: usize,
-        mode: &str,
-        rate: bool,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        series_increments(py, &self.inner, quantity, component, mode, rate)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "ParticleSolution(inc_no={}, warp_len={})",
-            self.inner.coordinates.nrows(),
-            self.inner.warps.ncols(),
-        )
+/// The Python name of a solve's strain method (the methods kept in Rust for
+/// comparison report their internal names).
+pub(crate) fn strain_method_name(m: &particle::StrainMethod) -> &'static str {
+    match m {
+        particle::StrainMethod::Subsets => "overlapping_subsets",
+        particle::StrainMethod::ElementWarps => "element_subsets",
+        particle::StrainMethod::Meshless(_) => "meshless",
+        particle::StrainMethod::Mesh => "mesh",
     }
 }
 
-// ---------------------------------------------------------------------------
-// MeshlessParams class
-// ---------------------------------------------------------------------------
-
-/// Parameters for the meshless (IRLS-robust MLS) strain estimator — pass to
-/// ``Field.solve()`` / ``Particle.solve()`` as ``strain_method`` to use it
-/// instead of the default mesh-element interpolation.
-///
-/// Parameters
-/// ----------
-/// radius : float
-///     Neighbourhood search radius (pixels).
-/// quality_gate : float, optional
-///     Minimum node ``c_zncc`` to include as a neighbour. Default ``None``
-///     (no gate).
-/// min_neighbours : int, optional
-///     Minimum accepted neighbours before falling back to the nearest
-///     node's own warp. Default 6.
-/// max_iterations : int, optional
-///     Number of IRLS reweighting iterations. Default 5.
-/// tukey_c : float, optional
-///     Tukey biweight tuning constant. Default 4.685.
-#[pyclass(name = "MeshlessParams")]
-#[derive(Clone)]
-pub struct PyMeshlessParams {
-    pub(crate) inner: particle::MeshlessParams,
-}
-
-#[pymethods]
-impl PyMeshlessParams {
-    #[new]
-    #[pyo3(signature = (radius, quality_gate=None, min_neighbours=6, max_iterations=5, tukey_c=4.685))]
-    fn new(
-        radius: f64,
-        quality_gate: Option<f64>,
-        min_neighbours: usize,
-        max_iterations: usize,
-        tukey_c: f64,
-    ) -> Self {
-        Self {
-            inner: particle::MeshlessParams {
-                radius,
-                quality_gate,
-                min_neighbours,
-                max_iterations,
-                tukey_c,
-            },
-        }
-    }
-
-    #[getter]
-    fn radius(&self) -> f64 { self.inner.radius }
-    #[getter]
-    fn quality_gate(&self) -> Option<f64> { self.inner.quality_gate }
-    #[getter]
-    fn min_neighbours(&self) -> usize { self.inner.min_neighbours }
-    #[getter]
-    fn max_iterations(&self) -> usize { self.inner.max_iterations }
-    #[getter]
-    fn tukey_c(&self) -> f64 { self.inner.tukey_c }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "MeshlessParams(radius={:.1}, quality_gate={:?}, min_neighbours={}, max_iterations={}, tukey_c={:.3})",
-            self.inner.radius, self.inner.quality_gate, self.inner.min_neighbours,
-            self.inner.max_iterations, self.inner.tukey_c,
-        )
+/// ``"lagrangian"`` (the particle moves with the material) or ``"eulerian"``
+/// (it stays where it was placed).
+pub(crate) fn parse_description(description: &str) -> PyResult<bool> {
+    match description {
+        "lagrangian" => Ok(true),
+        "eulerian" => Ok(false),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "description must be 'lagrangian' or 'eulerian', got {other:?}"
+        ))),
     }
 }
 
-/// Build a `StrainMethod` from the optional Python-facing `strain_method`
-/// argument on `Field.solve()`/`Particle.solve()`.
-///
-/// `strain_method=None` (the default) means the core default,
-/// `StrainMethod::Subsets` (the subset average). Passing a `MeshlessParams`
-/// instance selects meshless with those parameters; `"element_warps"` selects
-/// `StrainMethod::ElementWarps`. `StrainMethod::Mesh`
-/// (shape-function differentiation) is retained for comparison purposes and
-/// must be requested explicitly by passing `strain_method=False`.
-pub(crate) fn strain_method_from_py(
-    strain_method: Option<&Bound<'_, PyAny>>,
-) -> PyResult<particle::StrainMethod> {
-    match strain_method {
-        // The core default (`StrainMethod::default()`), so the boundary and
-        // the core can never disagree about it.
-        None => Ok(particle::StrainMethod::default()),
-        Some(obj) => {
-            if let Ok(p) = obj.extract::<PyRef<'_, PyMeshlessParams>>() {
-                Ok(particle::StrainMethod::Meshless(p.inner.clone()))
-            } else if let Ok(name) = obj.extract::<String>() {
-                match name.as_str() {
-                    "element_warps" => Ok(particle::StrainMethod::ElementWarps),
-                    other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "strain_method {other:?} is not known -- the one named method is \
-                         \"element_warps\""
-                    ))),
-                }
-            } else if let Ok(force_mesh) = obj.extract::<bool>() {
-                if force_mesh {
-                    Err(pyo3::exceptions::PyValueError::new_err(
-                        "strain_method=True is not valid -- pass None (subset average, the \
-                         default), \"element_warps\", a MeshlessParams instance (meshless fit), \
-                         or False (mesh-element interpolation, StrainMethod::Mesh)",
-                    ))
-                } else {
-                    Ok(particle::StrainMethod::Mesh)
-                }
-            } else {
-                Err(pyo3::exceptions::PyTypeError::new_err(
-                    "strain_method must be None, \"element_warps\", a MeshlessParams instance, or False",
-                ))
-            }
-        }
-    }
+pub(crate) fn description_name(track: bool) -> &'static str {
+    if track { "lagrangian" } else { "eulerian" }
+}
+
+/// A plot quantity name (see `QuantitySpec`), as a Python `ValueError` when unknown.
+pub(crate) fn parse_quantity(quantity: &str) -> PyResult<QuantitySpec> {
+    quantity.parse().map_err(|e: geopyv_dev::Error| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+/// For every image, the image it was measured against (image 0: itself).
+pub(crate) fn reference_image_indices(register: &[usize], n_images: usize) -> Vec<usize> {
+    (0..n_images).map(|k| geopyv_dev::sequence::reference_row(register, k)).collect()
 }
 
 // ---------------------------------------------------------------------------
 // Particle class
 // ---------------------------------------------------------------------------
 
-/// Lagrangian / Eulerian particle tracking and strain-path computation.
+/// A particle followed through a solved Sequence or Mesh: its position,
+/// displacement and strain path.
 ///
 /// Parameters
 /// ----------
-/// source : SequenceSolution or MeshSolution
-///     Data source for mesh geometry and displacements.
-/// coordinate : list[float]
-///     Initial position ``[x, y]``.
-/// initial_warp : list[float], optional
-///     Initial warp vector; zero-padded if shorter than ``6 * mesh_order``.
-/// track : bool, optional
-///     ``True`` for Lagrangian (coordinate moves). Default ``True``.
+/// source : Sequence or Mesh
+///     A solved Sequence or Mesh.
+/// initial_position : (float, float)
+///     Position ``[x, y]`` in the first image, px.
+/// initial_displacement_gradient : 2x2 array, optional
+///     Displacement gradient the particle starts with,
+///     ``[i][j] = du_i/dx_j``. Default zero.
+/// description : {"lagrangian", "eulerian"}, optional
+///     ``"lagrangian"`` (default): the particle moves with the material;
+///     ``"eulerian"``: it stays where it was placed.
+#[gen_stub_pyclass]
 #[pyclass(name = "Particle")]
 pub struct PyParticle {
     pub(crate) inner: Particle,
 }
 
+#[gen_stub_pymethods]
+
 #[pymethods]
 impl PyParticle {
     #[new]
-    #[pyo3(signature = (source, coordinate, initial_warp=None, track=true))]
+    #[pyo3(signature = (source, initial_position, *, initial_displacement_gradient=None, description="lagrangian"))]
     fn new(
-        _py: Python<'_>,
         source: &Bound<'_, PyAny>,
-        coordinate: [f64; 2],
-        initial_warp: Option<Vec<f64>>,
-        track: bool,
+        initial_position: [f64; 2],
+        initial_displacement_gradient: Option<[[f64; 2]; 2]>,
+        description: &str,
     ) -> PyResult<Self> {
+        let track = parse_description(description)?;
         let ps: ParticleSource = if let Ok(seq) = source.downcast::<PySequence>() {
             let borrowed = seq.borrow();
             let sol = borrowed.inner.solution().ok_or_else(|| {
                 pyo3::exceptions::PyRuntimeError::new_err("Sequence has not been solved")
             })?;
             ParticleSource::Sequence(Arc::new(sol.clone()))
-        } else if let Ok(mesh) = source.downcast::<PyMeshSolution>() {
-            ParticleSource::Mesh(Arc::new(mesh.borrow().inner.clone()))
         } else if let Ok(mesh) = source.downcast::<PyMesh>() {
             let borrowed = mesh.borrow();
             let sol = borrowed.inner.solution().ok_or_else(|| {
@@ -365,195 +135,176 @@ impl PyParticle {
                 "source must be a solved Sequence or Mesh",
             ));
         };
-        let mesh_order = ps.mesh_order();
-        let warp = initial_warp.unwrap_or_else(|| vec![0.0; 6 * mesh_order as usize]);
-        let p = Particle::new(ps, coordinate, &warp, 1.0, track).map_err(Error::from)?;
+        let start = PointDisplacement {
+            displacement: [0.0; 2],
+            gradient: initial_displacement_gradient.unwrap_or([[0.0; 2]; 2]),
+            second_gradient: None,
+        };
+        let warp = start.to_warp(6 * ps.mesh_order() as usize);
+        let p = Particle::new(ps, initial_position, &warp, 1.0, track).map_err(Error::from)?;
         Ok(PyParticle { inner: p })
     }
 
-    /// Solve for all increments using mesh data from the source.
+    /// Follow the particle through every image. Mutates it; returns ``None``.
     ///
     /// Parameters
     /// ----------
-    /// factor : float, optional
-    ///     Volumetric correction factor. Default 0.0.
-    /// true_incs : bool, optional
-    ///     Logarithmic strain increments. Default ``True``.
-    /// strain_method : MeshlessParams, str or False, optional
-    ///     ``None`` (default): the subset average -- the weighted average of
-    ///     the warps of every subset whose template holds the particle and
-    ///     whose cuts (adaptive masking) keep it, each evaluated at the
-    ///     particle. ``"element_warps"``: the warps of the particle's own mesh
-    ///     element's subsets, evaluated at the particle and blended with the
-    ///     element weights (cut-away subsets and subsets whose template does
-    ///     not reach it left out). A ``MeshlessParams`` instance: the meshless
-    ///     fit with those parameters. ``False``: mesh-element (shape-function)
-    ///     interpolation of node displacements.
-    #[pyo3(signature = (factor=0.0, true_incs=true, calibration=None, strain_method=None))]
+    /// strain_method : {"overlapping_subsets", "element_subsets"}, optional
+    ///     Which subsets give the particle its displacement and gradient at
+    ///     each step. ``"overlapping_subsets"`` (default): every subset whose
+    ///     local mask holds the particle, each subset's own result evaluated
+    ///     at the particle and averaged (nearer subsets weigh more).
+    ///     ``"element_subsets"``: the subsets at the corners of the
+    ///     particle's mesh element, blended with the element weights (lower
+    ///     displacement error; see
+    ///     ``geopyv_dev_pub/docs/particle_interp_report.pdf``). Both skip
+    ///     subsets cut away from the particle by subset adaptivity.
+    /// calibration : CameraModel or Calibration, optional
+    ///     Report positions, displacements and strains in its object units.
+    #[pyo3(signature = (*, strain_method="overlapping_subsets", calibration=None))]
     fn solve(
         &mut self,
-        factor: f64,
-        true_incs: bool,
-        calibration: Option<Bound<'_, PyCalibrationParams>>,
-        strain_method: Option<Bound<'_, PyAny>>,
+        strain_method: &str,
+        calibration: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let cfg = ParticleConfig {
-            factor, true_incs,
-            strain_method: strain_method_from_py(strain_method.as_ref())?,
-        };
-        let borrowed = calibration.as_ref().map(|b| b.borrow());
-        let cal = borrowed.as_ref().map(|b| &b.inner);
+        let cfg = ParticleConfig { strain_method: parse_strain_method(strain_method)?, ..Default::default() };
+        let cal = camera_model_arg(calibration)?;
+        let cal = cal.as_ref();
         Ok(self.inner.solve(&cfg, cal).map_err(Error::from)?)
     }
 
-    /// Solve a single increment.
-    ///
-    /// Parameters
-    /// ----------
-    /// m : int
-    ///     Increment index (0-based); result stored at ``m + 1``.
-    ///
-    /// Returns
-    /// -------
-    /// bool  — ``True`` on success; raises ``RuntimeError`` on I/O failure.
-    fn solve_increment(&mut self, m: usize) -> PyResult<bool> {
-        let mesh = self.inner.source.load_mesh_at(m).map_err(Error::from)?;
-        Ok(self.inner.solve_increment(m, &mesh, &ParticleConfig::default(), None))
+    /// Save the solved particle to a ``.pyv`` file.
+    fn save(&self, path: &str) -> PyResult<()> {
+        let sol = self.require_solved()?;
+        geopyv_dev::io::save(path, &geopyv_dev::io::GeopyvObject::Particle((**sol).clone())).map_err(Error::from)?;
+        Ok(())
     }
 
+    /// Position ``[x, y]`` in the first image.
     #[getter]
-    fn coordinates<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        self.inner.coordinates.clone().into_pyarray_bound(py)
+    fn initial_position(&self) -> [f64; 2] {
+        match self.inner.solution() {
+            Some(sol) => sol.coordinate_0,
+            None => [self.inner.coordinates[[0, 0]], self.inner.coordinates[[0, 1]]],
+        }
     }
 
+    /// The displacement gradient the particle started with.
     #[getter]
-    fn warps<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        self.inner.warps.clone().into_pyarray_bound(py)
+    fn initial_displacement_gradient(&self) -> [[f64; 2]; 2] {
+        self.inner.accumulated_displacements.get(0).gradient
     }
 
+    /// ``"lagrangian"`` or ``"eulerian"``.
     #[getter]
-    fn incs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        self.inner.incs.clone().into_pyarray_bound(py)
-    }
+    fn description(&self) -> &'static str { description_name(self.inner.track) }
 
-    #[getter]
-    fn volumes<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        self.inner.volumes.clone().into_pyarray_bound(py)
-    }
-
-    #[getter]
-    fn solved(&self) -> bool { self.inner.solved() }
-
+    /// Mesh order of the source the particle follows: 1 or 2.
     #[getter]
     fn mesh_order(&self) -> u8 { self.inner.mesh_order() }
 
+    /// Number of images.
     #[getter]
-    fn track(&self) -> bool { self.inner.track }
+    fn n_images(&self) -> usize { self.inner.inc_no() }
 
+    /// Whether :meth:`solve` has run (or a solved object was loaded).
     #[getter]
-    fn image_0_path(&self) -> Option<String> {
-        let s = self.inner.image_0_path()?.to_string_lossy().into_owned();
-        if s.is_empty() { None } else { Some(s) }
+    fn solved(&self) -> bool { self.inner.solved() }
+
+    /// The strain method the solve used.
+    #[getter]
+    fn strain_method(&self) -> PyResult<Option<&'static str>> {
+        Ok(self.require_solved()?.config.as_ref().map(|c| strain_method_name(&c.strain_method)))
     }
 
+    /// The camera model the solve used (positions, displacements and volumes
+    /// are in its object units), or ``None`` when solved uncalibrated.
     #[getter]
-    fn initial_coord(&self) -> [f64; 2] {
-        if self.inner.coordinates.nrows() > 0 {
-            [self.inner.coordinates[[0, 0]], self.inner.coordinates[[0, 1]]]
-        } else {
-            [0.0, 0.0]
-        }
+    fn calibration(&self) -> PyResult<Option<PyCameraModel>> {
+        Ok(self.require_solved()?.calibration.clone().map(|inner| PyCameraModel { inner }))
     }
 
-    #[getter]
-    fn strains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        arc_array2(py, self.require_solved()?, |s| &s.strains)
-    }
-
-    #[getter]
-    fn strain_incs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        arc_array2(py, self.require_solved()?, |s| &s.strain_incs)
-    }
-
-    #[getter]
-    fn vol_strains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        arc_array1(py, self.require_solved()?, |s| &s.vol_strains)
-    }
-
-    #[getter]
-    fn reference_update_register(&self) -> PyResult<Vec<i64>> {
-        Ok(self.require_solved()?.reference_update_register.iter().map(|&x| x as i64).collect())
-    }
-
-    #[getter]
-    fn calibrated(&self) -> PyResult<bool> {
-        Ok(self.require_solved()?.calibrated)
-    }
-
-    /// Mohr/principal strains per increment: ``[ep1, ep2, gamma_max,
-    /// theta_p]``, shape ``(inc_no, 4)``. Computed once at solve time.
-    #[getter]
-    fn principal_strains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let sol = self.require_solved()?;
-        if sol.principal_strains.is_none() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "principal_strains is not available on this Particle (it predates this field \
-                 -- re-solve to populate it)",
-            ));
-        }
-        arc_array2(py, sol, |s| s.principal_strains.as_ref().unwrap())
-    }
-
-    /// Spatial gradient of ``gamma_max`` per increment: ``[dgamma/dx,
-    /// dgamma/dy]``, shape ``(inc_no, 2)``. Only populated when this
-    /// particle was solved via ``Field.solve()`` (not a standalone
-    /// ``Particle.solve()`` -- no neighbours to estimate a gradient from)
-    /// with ``strain_method`` left as the default (subset average) or a
-    /// ``MeshlessParams``. Raises otherwise, rather than silently returning
-    /// NaN/zero.
-    #[getter]
-    fn gamma_max_grad<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let sol = self.require_solved()?;
-        if sol.gamma_max_grad.is_none() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "gamma_max_grad is not available on this Particle -- it requires solving via \
-                 Field.solve() (not a standalone Particle) with strain_method left as the \
-                 default or a MeshlessParams; it is never computed when strain_method=False \
-                 (StrainMethod::Mesh), for a standalone Particle, or on solutions predating \
-                 this field",
-            ));
-        }
-        arc_array2(py, sol, |s| s.gamma_max_grad.as_ref().unwrap())
-    }
-
-    /// Time of each row (image) in seconds ``(inc_no,)``, or ``None``.
+    /// Time of each image in seconds, ``(n_images,)``, or ``None``.
     #[getter]
     fn time<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
         Ok(self.require_solved()?.time.clone().map(|t| PyArray1::from_vec_bound(py, t)))
     }
 
-    /// The change of ``quantity`` (column ``component``) into each row
-    /// ``k = 1..inc_no``: from row ``k - 1`` (``mode="sequential"``) or from
-    /// that row's reference image (``mode="leapfrog"``); with ``rate``,
-    /// divided by that time step (seconds).
-    #[pyo3(signature = (quantity="warps", component=0, mode="leapfrog", rate=false))]
-    fn series_increments<'py>(
-        &self,
-        py: Python<'py>,
-        quantity: &str,
-        component: usize,
-        mode: &str,
-        rate: bool,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        series_increments(py, self.require_solved()?, quantity, component, mode, rate)
+    /// For every image, the image it was measured against (image 0: itself).
+    #[getter]
+    fn reference_image_indices(&self) -> PyResult<Vec<usize>> {
+        let sol = self.require_solved()?;
+        Ok(reference_image_indices(&sol.reference_update_register, sol.inc_no()))
+    }
+
+    /// Displacement ``[u, v]`` since the first image, ``(n_images, 2)``.
+    #[getter]
+    fn displacements<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        Ok(self.require_solved()?.displacements().into_pyarray_bound(py))
+    }
+
+    /// Deformation gradient since the first image, ``(n_images, 2, 2)``:
+    /// ``F = I + du/dX``, ``[k, i, j] = dx_i/dX_j``.
+    #[getter]
+    fn deformation_gradients<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let f = self.require_solved()?.deformation_gradients();
+        let n = f.nrows();
+        Ok(f.into_shape_with_order((n, 2, 2)).expect("4 columns").into_pyarray_bound(py))
+    }
+
+    /// Strain in every image, compression positive, in ``measure``
+    /// (``"true"``, ``"small"``, ``"green_lagrange"`` or ``"hencky"``).
+    /// ``frame="cartesian"``: ``(n_images, 4)`` ``[eps_xx, eps_yy, eps_xy,
+    /// eps_vol]`` (tensor shear); ``frame="principal"``: ``(n_images, 5)``
+    /// ``[eps_1, eps_2, gamma_max, theta_principal, eps_vol]``.
+    #[pyo3(signature = (measure="true", frame="cartesian"))]
+    fn strain<'py>(&self, py: Python<'py>, measure: &str, frame: &str) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let sol = self.require_solved()?;
+        Ok(sol.strain(parse_measure(measure)?, parse_frame(frame)?).into_pyarray_bound(py))
+    }
+
+    // -----------------------------------------------------------------------
+    // Private members used by the plots
+    // -----------------------------------------------------------------------
+
+    /// Positions in every image in pixels (drawn over the image), ``(n_images, 2)``.
+    fn _coordinates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        Ok(self.require_solved()?.image_coordinates().into_pyarray_bound(py))
+    }
+
+    /// ``(images, values)`` of a quantity for a history plot.
+    #[pyo3(signature = (quantity, image_range=None, measure="true"))]
+    fn _history_values<'py>(&self, py: Python<'py>, quantity: &str, image_range: Option<(usize, usize)>, measure: &str)
+        -> PyResult<(Vec<usize>, Bound<'py, PyArray1<f64>>)> {
+        let (rows, v) = self.require_solved()?
+            .history_values(parse_quantity(quantity)?, parse_measure(measure)?, image_range)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok((rows, v.into_pyarray_bound(py)))
+    }
+
+    /// A quantity for each step of ``image_range`` (path colours).
+    #[pyo3(signature = (quantity, image_range=None, measure="true"))]
+    fn _step_values<'py>(&self, py: Python<'py>, quantity: &str, image_range: Option<(usize, usize)>, measure: &str)
+        -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let v = self.require_solved()?
+            .step_values(parse_quantity(quantity)?, parse_measure(measure)?, image_range)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok(v.into_pyarray_bound(py))
+    }
+
+    /// The first image's file (plot backdrop), or ``None``.
+    #[getter(_first_image_path)]
+    fn first_image_path(&self) -> Option<String> {
+        let s = self.inner.image_0_path()?.to_string_lossy().into_owned();
+        if s.is_empty() { None } else { Some(s) }
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "Particle(inc_no={}, mesh_order={}, track={}, solved={})",
+            "Particle(n_images={}, mesh_order={}, description='{}', solved={})",
             self.inner.inc_no(),
             self.inner.mesh_order(),
-            self.inner.track,
+            description_name(self.inner.track),
             self.inner.solved(),
         )
     }
@@ -578,14 +329,16 @@ impl PyParticle {
 // ---------------------------------------------------------------------------
 
 #[pyfunction]
+#[pyo3(name = "barycentric_coordinates")]
 fn particle_local_coordinates(
     coordinate: [f64; 2],
     element_nodes: PyReadonlyArray2<f64>,
 ) -> (f64, f64, f64, f64) {
-    particle::local_coordinates(coordinate, element_nodes.as_array())
+    particle::barycentric_coordinates(coordinate, element_nodes.as_array())
 }
 
 #[pyfunction]
+#[pyo3(name = "shape_functions")]
 fn particle_shape_function(
     py: Python<'_>,
     mesh_order: u8,
@@ -593,7 +346,7 @@ fn particle_shape_function(
     eta: f64,
     theta: f64,
 ) -> PyResult<Bound<'_, PyTuple>> {
-    let (n, dn, d2n_opt) = particle::shape_function(mesh_order, zeta, eta, theta);
+    let (n, dn, d2n_opt) = mesh::shape_functions(mesh_order, zeta, eta, theta);
     let n_any = n.into_pyarray_bound(py).into_any();
     let dn_any = dn.into_pyarray_bound(py).into_any();
     let d2n_any = match d2n_opt {
@@ -604,6 +357,7 @@ fn particle_shape_function(
 }
 
 #[pyfunction]
+#[pyo3(name = "warp_increment")]
 fn particle_warp_increment<'py>(
     py: Python<'py>,
     coordinate: [f64; 2],
@@ -611,16 +365,12 @@ fn particle_warp_increment<'py>(
     element_disps: PyReadonlyArray2<f64>,
     mesh_order: u8,
 ) -> Bound<'py, PyArray1<f64>> {
-    particle::warp_increment(
-        coordinate,
-        element_nodes.as_array(),
-        element_disps.as_array(),
-        mesh_order,
-    )
-    .into_pyarray_bound(py)
+    let d = particle::displacement_increment(coordinate, element_nodes.as_array(), element_disps.as_array(), mesh_order);
+    Array1::from(d.to_warp(6 * mesh_order as usize)).into_pyarray_bound(py)
 }
 
 #[pyfunction]
+#[pyo3(name = "locate_element")]
 fn particle_element_locator(
     coordinate: [f64; 2],
     nodes: PyReadonlyArray2<f64>,
@@ -630,11 +380,12 @@ fn particle_element_locator(
     let n = nodes.as_array().to_owned();
     let e: Array2<usize> = elements.as_array().map(|&x| x as usize);
     let c = centroids.as_array().to_owned();
-    let (idx, _) = particle::element_locator(coordinate, &n, &e, &c);
+    let (idx, _) = particle::locate_element(coordinate, &n, &e, &c);
     idx as i64
 }
 
 #[pyfunction]
+#[pyo3(name = "element_centroid_positions")]
 fn particle_compute_centroids<'py>(
     py: Python<'py>,
     nodes: PyReadonlyArray2<f64>,
@@ -642,11 +393,11 @@ fn particle_compute_centroids<'py>(
 ) -> Bound<'py, PyArray2<f64>> {
     let n = nodes.as_array().to_owned();
     let e: Array2<usize> = elements.as_array().map(|&x| x as usize);
-    mesh::compute_centroids(&n, &e).into_pyarray_bound(py)
+    mesh::element_centroid_positions(&n, &e).into_pyarray_bound(py)
 }
 
 #[pyfunction]
-#[pyo3(signature = (warps, factor=1.0, true_incs=true))]
+#[pyo3(name = "accumulated_strains", signature = (warps, factor=1.0, true_incs=true))]
 fn particle_strain_def<'py>(
     py: Python<'py>,
     warps: PyReadonlyArray2<f64>,
@@ -654,19 +405,20 @@ fn particle_strain_def<'py>(
     true_incs: bool,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let w = warps.as_array().to_owned();
-    let (strains, strain_incs) = particle::strain_def(&w, factor, true_incs);
+    let (strains, strain_incs) = particle::accumulated_strains(&geopyv_dev::displacement::Displacements::from_warps(w.view()), factor, true_incs);
     let s_any = strains.into_pyarray_bound(py).into_any();
     let si_any = strain_incs.into_pyarray_bound(py).into_any();
     Ok(PyTuple::new_bound(py, [s_any, si_any]))
 }
 
 #[pyfunction]
+#[pyo3(name = "volumetric_strains")]
 fn particle_vol_strains<'py>(
     py: Python<'py>,
     volumes: PyReadonlyArray1<f64>,
 ) -> Bound<'py, PyArray1<f64>> {
     let v = volumes.as_array().to_owned();
-    particle::vol_strains(&v).into_pyarray_bound(py)
+    particle::volumetric_strains(&v).into_pyarray_bound(py)
 }
 
 // ---------------------------------------------------------------------------
@@ -675,8 +427,11 @@ fn particle_vol_strains<'py>(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyParticle>()?;
-    m.add_class::<PyParticleSolution>()?;
-    m.add_class::<PyMeshlessParams>()?;
+    Ok(())
+}
+
+/// Helpers for the package's own tests, in the private ``_internal`` module.
+pub fn register_internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(particle_local_coordinates, m)?)?;
     m.add_function(wrap_pyfunction!(particle_shape_function, m)?)?;
     m.add_function(wrap_pyfunction!(particle_warp_increment, m)?)?;

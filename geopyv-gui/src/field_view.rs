@@ -1,16 +1,18 @@
-//! Field tab — view mode. Mirrors the Python `Field` plotting API:
-//! `inspect`, `contour`, `history` and `trace`. Contour values, positions
-//! and triangles come from the core (`FieldSolution::contour_*`), the same
-//! functions `Field.contour()` uses; this module only draws them.
+//! Field and Particle tabs — view mode. Mirrors the Python plotting API:
+//! `Field.inspect`, `contour`, `history` and `trace`, and `Particle.inspect`,
+//! `history` and `trace` (a particle is shown as a one-particle field, so
+//! both tabs share these panels). Contour values, positions and triangles
+//! come from the core (`FieldSolution::contour_*`), the same functions
+//! `Field.contour()` uses; this module only draws them.
 
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 
-use geopyv_dev::field::{ContourReduction, FieldQuantity, FieldSolution, SeriesQuantity};
+use geopyv_dev::field::{ContourReduction, FieldQuantity, FieldSolution, QuantitySpec};
+use geopyv_dev::particle::{ParticleSolution, StrainFrame, StrainMeasure};
 use geopyv_dev::io::GeopyvObject;
-use geopyv_dev::timing::IncrementMode;
 
 use crate::colormap::{self, ColormapType};
 use crate::draw::ImageCoord;
@@ -31,95 +33,124 @@ pub enum FieldPlotMode {
 }
 
 impl FieldPlotMode {
-    const ALL: [FieldPlotMode; 4] = [Self::Contour, Self::Inspect, Self::History, Self::Trace];
+    /// The plots each kind of object has, as its Python methods.
+    fn all(kind: ViewKind) -> &'static [FieldPlotMode] {
+        match kind {
+            ViewKind::Field => &[Self::Contour, Self::Inspect, Self::History, Self::Trace],
+            ViewKind::Particle => &[Self::Inspect, Self::History, Self::Trace],
+        }
+    }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Contour => "Contour",
-            Self::Inspect => "Inspect — particle positions",
-            Self::History => "History — one particle",
-            Self::Trace => "Trace — particle paths",
+    fn label(self, kind: ViewKind) -> &'static str {
+        match (self, kind) {
+            (Self::Contour, _) => "Contour",
+            (Self::Inspect, ViewKind::Field) => "Inspect — particle positions",
+            (Self::Inspect, ViewKind::Particle) => "Inspect — starting position",
+            (Self::History, ViewKind::Field) => "History — one particle",
+            (Self::History, ViewKind::Particle) => "History",
+            (Self::Trace, ViewKind::Field) => "Trace — particle paths",
+            (Self::Trace, ViewKind::Particle) => "Trace — path",
         }
     }
 }
 
-/// The per-particle series `history()` / `trace()` plot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum SeriesKind {
-    #[default]
-    Warps,
-    Strains,
-    VolStrains,
+/// What the view shows: a Field, or one Particle (as a one-particle field).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewKind {
+    Field,
+    Particle,
 }
 
-impl SeriesKind {
-    const ALL: [SeriesKind; 3] = [Self::Warps, Self::Strains, Self::VolStrains];
-
-    fn label(self) -> &'static str {
+impl ViewKind {
+    fn noun(self) -> &'static str {
         match self {
-            Self::Warps => "Warps",
-            Self::Strains => "Strains",
-            Self::VolStrains => "Volumetric strain",
+            Self::Field => "field",
+            Self::Particle => "particle",
         }
     }
 }
 
-/// Matches `plots.py`'s `_WARP_LABELS_HISTORY`.
-const WARP_LABELS: [&str; 12] = [
-    "u (px)", "v (px)", "du/dx", "dv/dx", "du/dy", "dv/dy",
-    "d²u/dx²", "d²v/dx²", "d²u/dxdy", "d²v/dxdy", "d²u/dy²", "d²v/dy²",
-];
-/// Matches `plots.py`'s `_STRAIN_LABELS_HISTORY`.
-const STRAIN_LABELS: [&str; 6] = ["ε_xx", "ε_yy", "ε_zz", "ε_yz", "ε_xz", "ε_xy"];
-
-fn warp_label(c: usize) -> String {
-    WARP_LABELS.get(c).map_or_else(|| c.to_string(), |s| s.to_string())
-}
-
-/// How `trace()` colours each path segment (row `k - 1` → `k`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum TraceMode {
-    /// Change since the segment's reference image.
-    #[default]
-    Leapfrog,
-    /// Change since the previous image.
-    Sequential,
-    /// The time (or image number) the segment ends at.
-    Time,
-}
-
-/// Rate label for `name`: displacement-like series get `(px/s)` (or
-/// calibrated units), dimensionless ones `(/s)`.
-fn rate_label(name: &str, displacement: bool, calibrated: bool) -> String {
-    match (displacement, calibrated) {
-        (true, false) => format!("{name} (px/s)"),
-        (true, true) => format!("{name} (units/s)"),
-        (false, _) => format!("{name} (/s)"),
+/// `p` as a field of one particle, so the Field plots draw it.
+fn particle_as_field(p: ParticleSolution) -> FieldSolution {
+    let start = p.image_coordinates();
+    let start = ndarray::Array2::from_shape_fn((1, 2), |(_, j)| start[[0, j]]);
+    FieldSolution {
+        initial_coordinates: start,
+        vol_totals: p.volumes(),
+        reference_update_register: p.reference_update_register.clone(),
+        image_0_path: p.image_0_path.clone(),
+        calibrated: p.calibrated,
+        calibration: p.calibration.clone(),
+        depth: 1.0,
+        track: p.track,
+        region: None,
+        boundary_positions: None,
+        exclusion_positions: vec![],
+        time: p.time.clone(),
+        particles: vec![std::sync::Arc::new(p)],
     }
+}
+
+/// What `history()` / `trace()` can plot: every quantity but the
+/// `gamma_max` gradient, which needs the neighbouring particles.
+fn series_quantities() -> impl Iterator<Item = FieldQuantity> {
+    FieldQuantity::ALL.into_iter().filter(|&q| q != FieldQuantity::GammaMaxGrad)
+}
+
+/// Axis / colour-bar label of a quantity, as `plots.py`'s `_quantity_label`
+/// (`length`: the unit of positions and displacements).
+fn quantity_label(spec: QuantitySpec, length: &str) -> String {
+    let (symbol, unit) = match spec.base {
+        FieldQuantity::U => ("u", length.to_string()),
+        FieldQuantity::V => ("v", length.to_string()),
+        FieldQuantity::R => ("|u|", length.to_string()),
+        FieldQuantity::EpXx => ("ε_xx", "-".to_string()),
+        FieldQuantity::EpYy => ("ε_yy", "-".to_string()),
+        FieldQuantity::EpXy => ("ε_xy", "-".to_string()),
+        FieldQuantity::EpVol => ("ε_vol", "-".to_string()),
+        FieldQuantity::Ep1 => ("ε_1", "-".to_string()),
+        FieldQuantity::Ep2 => ("ε_2", "-".to_string()),
+        FieldQuantity::GammaMax => ("γ_max", "-".to_string()),
+        FieldQuantity::ThetaP => ("θ_p", "rad".to_string()),
+        FieldQuantity::Rotation => ("ω", "deg".to_string()),
+        FieldQuantity::GammaMaxGrad => ("|∇γ_max|", format!("/{length}")),
+    };
+    if spec.base == FieldQuantity::ThetaP && spec.rate {
+        return "θ_p of the strain rate (rad)".to_string();
+    }
+    let unit = match (spec.rate, unit.as_str()) {
+        (false, _) => unit,
+        (true, "-") => "/s".to_string(),
+        (true, u) => format!("{u}/s"),
+    };
+    let prefix = if spec.accumulated { "accumulated " } else { "" };
+    format!("{prefix}{symbol} ({unit})")
+}
+
+/// Unit of a field's positions and displacements: its camera model's, else px.
+fn length_unit(sol: &FieldSolution) -> &str {
+    sol.calibration.as_ref().map_or("px", |c| c.units.as_str())
 }
 
 // ---------------------------------------------------------------------------
 // Contour settings + caches
 // ---------------------------------------------------------------------------
 
-/// Which rows a contour reduces: a free window, or one increment.
+/// Which images a contour reduces: the view's image range, or one step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Extent {
     #[default]
-    Window,
-    Increment,
+    ImageRange,
+    Step,
 }
 
 struct ContourSettings {
     quantity: FieldQuantity,
     extent: Extent,
-    /// Half-open increment window `[start, stop)`.
-    window: (usize, usize),
-    /// Row `k` of `Extent::Increment` (the change into row `k`).
-    increment: usize,
-    mode: IncrementMode,
+    /// `Extent::Step`: the step into image `k` (from image `k - 1`).
+    step: usize,
     rate: bool,
-    absolute: bool,
+    accumulated: bool,
     deformed: bool,
     /// matplotlib's `tricontourf` default `N = 7` (→ `MaxNLocator(N + 1)`).
     n_levels: usize,
@@ -131,12 +162,10 @@ impl Default for ContourSettings {
     fn default() -> Self {
         Self {
             quantity: FieldQuantity::U,
-            extent: Extent::Window,
-            window: (0, 1),
-            increment: 1,
-            mode: IncrementMode::Leapfrog,
+            extent: Extent::ImageRange,
+            step: 1,
             rate: false,
-            absolute: false,
+            accumulated: false,
             deformed: false,
             n_levels: 7,
             smooth: false,
@@ -146,33 +175,25 @@ impl Default for ContourSettings {
 }
 
 impl ContourSettings {
-    fn reduction(&self) -> ContourReduction {
-        ContourReduction {
-            window: (self.extent == Extent::Window).then_some(self.window),
-            increment: (self.extent == Extent::Increment).then_some(self.increment),
-            mode: self.mode,
-            rate: self.rate,
-            absolute: self.absolute,
-        }
+    fn spec(&self) -> QuantitySpec {
+        QuantitySpec { base: self.quantity, accumulated: self.accumulated, rate: self.rate }
     }
 
-    /// Colorbar label, as `contour_field` builds it.
-    fn label(&self, calibrated: bool) -> String {
-        let name = self.quantity.name();
-        let abs = if self.absolute { " (abs)" } else { "" };
-        match self.quantity {
-            _ if !self.rate => format!("{name}{abs}"),
-            FieldQuantity::ThetaP => "theta_p of strain rate (rad)".to_string(),
-            FieldQuantity::GammaMaxGrad if calibrated => format!("{name}{abs} (/unit/s)"),
-            FieldQuantity::GammaMaxGrad => format!("{name}{abs} (/px/s)"),
-            q => rate_label(&format!("{name}{abs}"), matches!(q, FieldQuantity::U | FieldQuantity::V | FieldQuantity::R), calibrated),
-        }
+    /// The core reduction, as `Field.contour(image_range=...)` builds it
+    /// (every step from the previous image).
+    fn reduction(&self, image_range: (usize, usize)) -> ContourReduction {
+        let range = match self.extent {
+            Extent::ImageRange => image_range,
+            Extent::Step => (self.step - 1, self.step + 1),
+        };
+        self.spec().reduction(Some(range))
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct ContourKey {
     quantity: FieldQuantity,
+    measure: StrainMeasure,
     reduction: ContourReduction,
     deformed: bool,
 }
@@ -199,10 +220,15 @@ struct BandsCache {
 // ---------------------------------------------------------------------------
 
 pub struct FieldViewState {
+    kind: ViewKind,
     pub loaded_path: Option<PathBuf>,
     pub solution: Option<FieldSolution>,
     mode: FieldPlotMode,
     contour: ContourSettings,
+    /// `measure=` of every plot.
+    measure: StrainMeasure,
+    /// `image_range=` (half-open) of every plot.
+    image_range: (usize, usize),
     colormap: ColormapType,
     range_auto: bool,
     range_min_text: String,
@@ -210,13 +236,13 @@ pub struct FieldViewState {
     range_min: f64,
     range_max: f64,
     selected_particle: Option<usize>,
-    history_kind: SeriesKind,
-    history_warps: [bool; 12],
+    /// Per `series_quantities()` entry: drawn in the history plot.
+    history_quantities: Vec<bool>,
+    history_accumulated: bool,
     history_rate: bool,
-    history_mode: IncrementMode,
-    trace_kind: SeriesKind,
-    trace_component: usize,
-    trace_mode: TraceMode,
+    /// `None`: colour by time.
+    trace_quantity: Option<FieldQuantity>,
+    trace_accumulated: bool,
     trace_rate: bool,
     /// Core `contour_triangles()` for the loaded solution.
     triangles: Vec<[usize; 3]>,
@@ -232,14 +258,27 @@ pub struct FieldViewState {
 
 impl FieldViewState {
     pub fn new() -> Self {
-        let mut history_warps = [false; 12];
-        history_warps[0] = true;
-        history_warps[1] = true;
+        Self::of(ViewKind::Field)
+    }
+
+    /// The Particle tab's view: inspect, history and trace of one particle.
+    pub fn for_particles() -> Self {
+        let mut view = Self::of(ViewKind::Particle);
+        view.mode = FieldPlotMode::History;
+        view
+    }
+
+    fn of(kind: ViewKind) -> Self {
+        // u and v, as history_particle's usual first look
+        let history_quantities = series_quantities().map(|q| matches!(q, FieldQuantity::U | FieldQuantity::V)).collect();
         Self {
+            kind,
             loaded_path: None,
             solution: None,
             mode: FieldPlotMode::default(),
             contour: ContourSettings::default(),
+            measure: StrainMeasure::default(),
+            image_range: (0, 1),
             colormap: ColormapType::default(),
             range_auto: true,
             range_min_text: String::new(),
@@ -247,13 +286,11 @@ impl FieldViewState {
             range_min: 0.0,
             range_max: 1.0,
             selected_particle: None,
-            history_kind: SeriesKind::default(),
-            history_warps,
+            history_quantities,
+            history_accumulated: false,
             history_rate: false,
-            history_mode: IncrementMode::Leapfrog,
-            trace_kind: SeriesKind::default(),
-            trace_component: 0,
-            trace_mode: TraceMode::default(),
+            trace_quantity: Some(FieldQuantity::R),
+            trace_accumulated: false,
             trace_rate: false,
             triangles: Vec::new(),
             contour_cache: None,
@@ -274,18 +311,24 @@ impl FieldViewState {
             .map(|s| s.contour_triangles().rows().into_iter().map(|r| [r[0], r[1], r[2]]).collect())
             .unwrap_or_default();
         let inc_no = solution.as_ref().map_or(1, |s| s.inc_no().max(1));
-        self.contour.window = (0, inc_no);
-        self.contour.increment = inc_no.saturating_sub(1).max(1);
+        self.image_range = (0, inc_no);
+        self.contour.step = inc_no.saturating_sub(1).max(1);
         if solution.as_ref().is_some_and(|s| s.time.is_none()) {
             self.contour.rate = false;
             self.history_rate = false;
             self.trace_rate = false;
         }
-        self.selected_particle = None;
+        // a particle's view always shows its one particle
+        self.selected_particle = (self.kind == ViewKind::Particle && solution.is_some()).then_some(0);
         self.contour_cache = None;
         self.bands_cache = None;
         self.status = None;
         self.solution = solution;
+    }
+
+    /// Show the particle `solution` (just solved), saved at `path`.
+    pub fn set_particle(&mut self, path: Option<PathBuf>, solution: ParticleSolution) {
+        self.set_solution(path, Some(particle_as_field(solution)));
     }
 
     /// Save the viewer area (whatever mode is shown) to `dest` as a PNG,
@@ -307,7 +350,7 @@ impl FieldViewState {
         let stem = selected_path
             .and_then(|p| p.file_stem())
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "field".to_string());
+            .unwrap_or_else(|| self.kind.noun().to_string());
         format!("{stem}_{}.png", format!("{:?}", self.mode).to_lowercase())
     }
 
@@ -315,8 +358,9 @@ impl FieldViewState {
         if self.loaded_path.as_deref() == selected_path {
             return;
         }
-        let sol = selected_path.and_then(|p| match geopyv_dev::io::load(p) {
-            Ok(GeopyvObject::Field(s)) => Some(s),
+        let sol = selected_path.and_then(|p| match (geopyv_dev::io::load(p), self.kind) {
+            (Ok(GeopyvObject::Field(s)), ViewKind::Field) => Some(s),
+            (Ok(GeopyvObject::Particle(s)), ViewKind::Particle) => Some(particle_as_field(s)),
             _ => None,
         });
         self.set_solution(selected_path.map(Path::to_path_buf), sol);
@@ -325,7 +369,8 @@ impl FieldViewState {
     fn contour_key(&self) -> ContourKey {
         ContourKey {
             quantity: self.contour.quantity,
-            reduction: self.contour.reduction(),
+            measure: self.measure,
+            reduction: self.contour.reduction(self.image_range),
             deformed: self.contour.deformed,
         }
     }
@@ -337,7 +382,7 @@ impl FieldViewState {
         }
         let Some(sol) = &self.solution else { return };
         let data = (|| {
-            let values = sol.contour_values(key.quantity, &key.reduction).map_err(|e| e.to_string())?;
+            let values = sol.contour_values(key.quantity, key.measure, &key.reduction).map_err(|e| e.to_string())?;
             let coords = sol.contour_coordinates(key.deformed, &key.reduction).map_err(|e| e.to_string())?;
             let points: Vec<[f64; 2]> = coords.rows().into_iter().map(|r| [r[0], r[1]]).collect();
             let finite = values.iter().copied().filter(|v| v.is_finite());
@@ -378,7 +423,7 @@ impl FieldViewState {
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(viewer_rect), |ui| {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        egui::RichText::new("Select a field from the list")
+                        egui::RichText::new(format!("Select a {} from the list", self.kind.noun()))
                             .size(16.0)
                             .color(ui.visuals().weak_text_color()),
                     );
@@ -420,8 +465,8 @@ impl FieldViewState {
         cache: &mut TextureCache,
     ) -> (Option<HoverInfo>, ImageCoord) {
         let sol = self.solution.as_ref().expect("checked by caller");
-        // a calibrated field's positions are in board units, not on the image
-        let image = sol.image_0_path.clone().filter(|p| p.exists() && !sol.calibrated);
+        // drawn in image pixels, calibrated or not (values carry the units)
+        let image = sol.image_0_path.clone().filter(|p| p.exists());
         let mut hover = None;
         let mut coord = None;
         if let Some(path) = image {
@@ -455,7 +500,7 @@ impl FieldViewState {
         }
         let (lo, hi) = self.colour_range(data.range);
         let alpha = (self.contour.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let label = self.contour.label(self.solution.as_ref().is_some_and(|s| s.calibrated));
+        let label = quantity_label(self.contour.spec(), self.solution.as_ref().map_or("px", length_unit));
 
         if self.contour.smooth {
             let (lo, hi) = if hi > lo { (lo, hi) } else { (lo - 1e-12, hi + 1e-12) };
@@ -519,27 +564,23 @@ impl FieldViewState {
         }
     }
 
-    /// `trace_field`: every particle's path, each segment (row `k - 1` →
-    /// `k`) coloured per `trace_mode`: the change since its reference image
-    /// (leapfrog) or the previous image (sequential), optionally per second,
-    /// or the time it ends at.
+    /// `trace_field`: every particle's path through the image range, each
+    /// segment (image `k - 1` → `k`) coloured by the quantity over that step
+    /// (from the previous image), or by the time it ends at.
     fn paint_trace(&self, painter: &egui::Painter, viewer_rect: egui::Rect, coord: &ImageCoord) {
         let sol = self.solution.as_ref().expect("checked by caller");
-        let q = self.trace_quantity();
+        let (start, stop) = self.image_range;
         let mut segments = Vec::new();
         for p in &sol.particles {
-            let values: Vec<f64> = match self.trace_mode {
-                TraceMode::Time => match &p.time {
-                    Some(t) => t[1..].to_vec(),
-                    None => (1..p.coordinates.nrows()).map(|k| k as f64).collect(),
-                },
-                TraceMode::Leapfrog | TraceMode::Sequential => {
-                    let mode = if self.trace_mode == TraceMode::Leapfrog {
-                        IncrementMode::Leapfrog
-                    } else {
-                        IncrementMode::Sequential
-                    };
-                    match p.series_increments(q, mode, self.trace_rate) {
+            let coordinates = p.image_coordinates();
+            let values: Vec<f64> = match self.trace_quantity {
+                None => {
+                    let x = image_axis(p.time.as_ref(), p.inc_no()).0;
+                    x[start + 1..stop].to_vec()
+                }
+                Some(base) => {
+                    let spec = QuantitySpec { base, accumulated: self.trace_accumulated, rate: self.trace_rate };
+                    match p.step_values(spec, self.measure, Some(self.image_range)) {
                         Ok(v) => v.to_vec(),
                         Err(e) => {
                             paint_message(painter, viewer_rect, &e.to_string());
@@ -548,10 +589,10 @@ impl FieldViewState {
                     }
                 }
             };
-            for m in 1..p.coordinates.nrows().min(values.len() + 1) {
-                let a = egui::pos2(p.coordinates[[m - 1, 0]] as f32, p.coordinates[[m - 1, 1]] as f32);
-                let b = egui::pos2(p.coordinates[[m, 0]] as f32, p.coordinates[[m, 1]] as f32);
-                segments.push((a, b, values[m - 1]));
+            for (m, v) in (start + 1..stop).zip(values) {
+                let a = egui::pos2(coordinates[[m - 1, 0]] as f32, coordinates[[m - 1, 1]] as f32);
+                let b = egui::pos2(coordinates[[m, 0]] as f32, coordinates[[m, 1]] as f32);
+                segments.push((a, b, v));
             }
         }
         let finite = segments.iter().map(|s| s.2).filter(|v| v.is_finite());
@@ -560,7 +601,7 @@ impl FieldViewState {
             finite.fold(f64::NEG_INFINITY, f64::max),
         );
         if !data_range.0.is_finite() {
-            paint_message(painter, viewer_rect, "No increments to trace");
+            paint_message(painter, viewer_rect, "No steps to trace");
             return;
         }
         let (lo, hi) = self.colour_range(data_range);
@@ -571,34 +612,19 @@ impl FieldViewState {
         overlay::render_colorbar(painter, viewer_rect, lo, hi, self.colormap, &self.trace_label());
     }
 
-    fn trace_quantity(&self) -> SeriesQuantity {
-        match self.trace_kind {
-            SeriesKind::Warps => SeriesQuantity::Warp(self.trace_component),
-            SeriesKind::Strains => SeriesQuantity::Strain(self.trace_component),
-            SeriesKind::VolStrains => SeriesQuantity::VolStrain,
-        }
-    }
-
     fn trace_label(&self) -> String {
-        let sol = self.solution.as_ref();
-        if self.trace_mode == TraceMode::Time {
-            let timed = sol.and_then(|s| s.particles.first()).is_some_and(|p| p.time.is_some());
-            return if timed { "Time (s)" } else { "Image number" }.to_string();
+        let sol = self.solution.as_ref().expect("checked by caller");
+        match self.trace_quantity {
+            None => image_axis(sol.time.as_ref(), 1).1.to_string(),
+            Some(base) => quantity_label(
+                QuantitySpec { base, accumulated: self.trace_accumulated, rate: self.trace_rate },
+                length_unit(sol),
+            ),
         }
-        let (name, displacement) = match self.trace_kind {
-            SeriesKind::Warps => (warp_label(self.trace_component), self.trace_component < 2),
-            SeriesKind::Strains => (STRAIN_LABELS.get(self.trace_component).unwrap_or(&"?").to_string(), false),
-            SeriesKind::VolStrains => ("ε_vol".to_string(), false),
-        };
-        if !self.trace_rate {
-            return name;
-        }
-        // Drop a displacement label's own "(px)" before adding the rate unit.
-        let name = name.trim_end_matches(" (px)").to_string();
-        rate_label(&name, displacement, sol.is_some_and(|s| s.calibrated))
     }
 
-    /// `history_field`: the selected particle's series against image number.
+    /// `history_field`: the selected particle's quantities against time
+    /// (image number without stored times); rates as steps.
     fn show_history_plot(&self, ui: &mut egui::Ui) {
         let sol = self.solution.as_ref().expect("checked by caller");
         let Some(p) = self.selected_particle.and_then(|i| sol.particles.get(i)) else {
@@ -611,56 +637,38 @@ impl FieldViewState {
             });
             return;
         };
-        let lines: Vec<(String, SeriesQuantity)> = match self.history_kind {
-            SeriesKind::Warps => (0..p.warps.ncols())
-                .filter(|&c| self.history_warps.get(c).copied().unwrap_or(false))
-                .map(|c| (warp_label(c), SeriesQuantity::Warp(c)))
-                .collect(),
-            // history_particle's "strains" set: ε_xx, ε_yy, ε_xy, ε_vol.
-            SeriesKind::Strains => vec![
-                (STRAIN_LABELS[0].to_string(), SeriesQuantity::Strain(0)),
-                (STRAIN_LABELS[1].to_string(), SeriesQuantity::Strain(1)),
-                (STRAIN_LABELS[5].to_string(), SeriesQuantity::Strain(5)),
-                ("ε_vol".to_string(), SeriesQuantity::VolStrain),
-            ],
-            SeriesKind::VolStrains => vec![("ε_vol".to_string(), SeriesQuantity::VolStrain)],
+        let specs: Vec<QuantitySpec> = series_quantities()
+            .zip(&self.history_quantities)
+            .filter(|(_, on)| **on)
+            .map(|(base, _)| QuantitySpec { base, accumulated: self.history_accumulated, rate: self.history_rate })
+            .collect();
+        let length = length_unit(sol);
+        let y_label = match specs.as_slice() {
+            [one] => quantity_label(*one, length),
+            _ => "Value".to_string(),
         };
-        let y_label = match (self.history_kind, self.history_rate) {
-            (SeriesKind::Warps, false) => "Value",
-            (SeriesKind::Strains, false) => "Strain, ε",
-            (SeriesKind::VolStrains, false) => "Volumetric strain, ε_vol",
-            (SeriesKind::Warps, true) => "Rate (/s; u, v in px/s)",
-            (_, true) => "Strain rate (/s)",
-        };
-        // Time when the solution has it, image number otherwise.
-        let x: Vec<f64> = match &p.time {
-            Some(t) => t.clone(),
-            None => (0..p.coordinates.nrows()).map(|i| i as f64).collect(),
-        };
-        let x_label = if p.time.is_some() { "Time, t (s)" } else { "Image number, i" };
+        let (x, x_label) = image_axis(p.time.as_ref(), p.inc_no());
         let mut error = None;
         Plot::new("field_history_plot")
             .legend(Legend::default())
             .x_axis_label(x_label)
             .y_axis_label(y_label)
             .show(ui, |plot_ui| {
-                for (name, q) in lines {
-                    let pts: Vec<[f64; 2]> = if !self.history_rate {
-                        p.series(q).iter().zip(&x).map(|(&v, &t)| [t, v]).collect()
-                    } else {
-                        match p.series_increments(q, self.history_mode, true) {
-                            // Sequential: a step over each image interval.
-                            Ok(v) if self.history_mode == IncrementMode::Sequential => (1..x.len())
-                                .flat_map(|k| [[x[k - 1], v[k - 1]], [x[k], v[k - 1]]])
-                                .collect(),
-                            Ok(v) => (1..x.len()).map(|k| [x[k], v[k - 1]]).collect(),
-                            Err(e) => {
-                                error = Some(e.to_string());
-                                Vec::new()
-                            }
+                for spec in specs {
+                    let (rows, y) = match p.history_values(spec, self.measure, Some(self.image_range)) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error = Some(e.to_string());
+                            continue;
                         }
                     };
-                    plot_ui.line(Line::new(PlotPoints::from(pts)).name(name));
+                    let pts: Vec<[f64; 2]> = if spec.rate {
+                        // each step drawn over its image interval
+                        rows.iter().zip(&y).flat_map(|(&k, &v)| [[x[k - 1], v], [x[k], v]]).collect()
+                    } else {
+                        rows.iter().zip(&y).map(|(&k, &v)| [x[k], v]).collect()
+                    };
+                    plot_ui.line(Line::new(PlotPoints::from(pts)).name(quantity_label(spec, length)));
                 }
             });
         if let Some(e) = error {
@@ -676,7 +684,7 @@ impl FieldViewState {
         self.ensure_loaded(selected_path);
         let Some(sol) = &self.solution else {
             ui.label(
-                egui::RichText::new("No field selected")
+                egui::RichText::new(format!("No {} selected", self.kind.noun()))
                     .size(15.0)
                     .color(ui.visuals().weak_text_color()),
             );
@@ -684,35 +692,51 @@ impl FieldViewState {
         };
         let n_particles = sol.particles.len();
         let inc_no = sol.inc_no();
-        let n_warps = sol.particles.first().map_or(0, |p| p.warps.ncols());
         let has_region = sol.region.is_some();
         let has_time = sol.time.is_some();
 
-        section_header(ui, "Field");
-        meta_row(ui, "Particles", &n_particles.to_string());
-        meta_row(ui, "Increments", &inc_no.saturating_sub(1).to_string());
-        meta_row(ui, "Region stored", if has_region { "yes" } else { "no (re-solve)" });
+        let length = length_unit(sol).to_string();
+        match self.kind {
+            ViewKind::Field => {
+                section_header(ui, "Field");
+                meta_row(ui, "Particles", &n_particles.to_string());
+                meta_row(ui, "Images", &inc_no.to_string());
+                meta_row(ui, "Region stored", if has_region { "yes" } else { "no (re-solve)" });
+            }
+            ViewKind::Particle => {
+                let p = &sol.particles[0];
+                section_header(ui, "Particle");
+                meta_row(ui, "Images", &inc_no.to_string());
+                meta_row(ui, "Description", if p.track { "lagrangian" } else { "eulerian" });
+                meta_row(
+                    ui,
+                    "Initial position",
+                    &format!("{:.2}, {:.2} {length}", p.coordinate_0[0], p.coordinate_0[1]),
+                );
+            }
+        }
+        meta_row(ui, "Units", &length);
         meta_row(ui, "Image times", if has_time { "yes" } else { "no" });
         separator(ui);
 
         section_header(ui, "Display");
-        for m in FieldPlotMode::ALL {
-            ui.radio_value(&mut self.mode, m, m.label());
+        for &m in FieldPlotMode::all(self.kind) {
+            ui.radio_value(&mut self.mode, m, m.label(self.kind));
         }
         separator(ui);
 
         match self.mode {
             FieldPlotMode::Contour => self.contour_controls(ui, inc_no, has_time),
             FieldPlotMode::Inspect => self.inspect_controls(ui, n_particles),
-            FieldPlotMode::History => self.history_controls(ui, n_particles, n_warps, has_time),
-            FieldPlotMode::Trace => self.trace_controls(ui, n_warps, has_time),
+            FieldPlotMode::History => self.history_controls(ui, n_particles, inc_no, has_time),
+            FieldPlotMode::Trace => self.trace_controls(ui, inc_no, has_time),
         }
 
         separator(ui);
         let field_name = selected_path
             .and_then(|p| p.file_stem())
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "field".to_string());
+            .unwrap_or_else(|| self.kind.noun().to_string());
         ui.horizontal(|ui| {
             let png = egui::Button::new("Export PNG").min_size(egui::vec2(80.0, 24.0));
             if ui.add_enabled(self.pending_png.is_none(), png).clicked() {
@@ -745,57 +769,64 @@ impl FieldViewState {
                     ui.selectable_value(&mut c.quantity, q, q.name());
                 }
             });
+        ui.checkbox(&mut c.accumulated, "Accumulated (sum of step sizes)");
+        ui.add_enabled(has_time, egui::Checkbox::new(&mut c.rate, "Rate (per second)"))
+            .on_disabled_hover_text(NO_TIME);
 
         ui.add_space(4.0);
-        section_header(ui, "Rows");
+        section_header(ui, "Images");
         ui.horizontal(|ui| {
-            ui.radio_value(&mut c.extent, Extent::Window, "Window");
+            ui.radio_value(&mut c.extent, Extent::ImageRange, "Image range");
             ui.add_enabled_ui(inc_no > 1, |ui| {
-                ui.radio_value(&mut c.extent, Extent::Increment, "Increment");
+                ui.radio_value(&mut c.extent, Extent::Step, "One step")
+                    .on_hover_text("The change into one image from the previous image");
             });
         });
-        let max = inc_no.max(1);
-        if c.extent == Extent::Window || inc_no < 2 {
-            c.extent = Extent::Window;
-            let (mut start, mut stop) = c.window;
-            ui.add(egui::Slider::new(&mut start, 0..=max - 1).text("start"));
-            ui.add(egui::Slider::new(&mut stop, 1..=max).text("stop (excl.)"));
-            if start != c.window.0 {
-                stop = stop.max(start + 1);
-            } else if stop != c.window.1 {
-                start = start.min(stop - 1);
-            }
-            c.window = (start.min(max - 1), stop.clamp(start + 1, max));
+        if c.extent == Extent::Step && inc_no >= 2 {
+            ui.add(egui::Slider::new(&mut c.step, 1..=inc_no - 1).text("into image"));
         } else {
-            ui.add(egui::Slider::new(&mut c.increment, 1..=max - 1).text("into row"));
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut c.mode, IncrementMode::Leapfrog, "Leapfrog")
-                    .on_hover_text("Change since the row's reference image");
-                ui.radio_value(&mut c.mode, IncrementMode::Sequential, "Sequential")
-                    .on_hover_text("Change since the previous image");
-            });
+            c.extent = Extent::ImageRange;
+            image_range_sliders(ui, &mut self.image_range, inc_no);
         }
 
         ui.add_space(4.0);
-        section_header(ui, "Reduction");
-        ui.add_enabled(has_time, egui::Checkbox::new(&mut c.rate, "Rate (per second)"))
-            .on_disabled_hover_text("No image times stored: set Δt or use timestamped file names, then re-solve");
-        ui.checkbox(&mut c.absolute, "Absolute (sum of |Δ|)");
-
-        ui.add_space(4.0);
         section_header(ui, "Position");
+        let c = &mut self.contour;
         ui.radio_value(&mut c.deformed, false, "Reference");
-        ui.radio_value(&mut c.deformed, true, "Deformed (window end)");
+        ui.radio_value(&mut c.deformed, true, "Deformed (range end)");
+        self.measure_combo(ui);
 
         ui.add_space(4.0);
         section_header(ui, "Style");
+        let c = &mut self.contour;
         ui.checkbox(&mut c.smooth, "Smooth shading");
         ui.add_enabled(!c.smooth, egui::Slider::new(&mut c.n_levels, 1..=30).text("levels"));
         ui.add(egui::Slider::new(&mut c.opacity, 0.0..=1.0).text("opacity"));
         self.colormap_and_range(ui);
     }
 
+    /// The `measure=` choice (strains only).
+    fn measure_combo(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        section_header(ui, "Strain measure");
+        egui::ComboBox::from_id_salt("field_measure")
+            .selected_text(self.measure.name())
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for m in StrainMeasure::ALL {
+                    ui.selectable_value(&mut self.measure, m, m.name());
+                }
+            });
+    }
+
     fn inspect_controls(&mut self, ui: &mut egui::Ui, n_particles: usize) {
+        if self.kind == ViewKind::Particle {
+            ui.label(
+                egui::RichText::new("The particle's starting position over the first image")
+                    .color(ui.visuals().weak_text_color()),
+            );
+            return;
+        }
         section_header(ui, "Selected particle");
         match self.selected_particle.filter(|&i| i < n_particles) {
             Some(i) => {
@@ -818,83 +849,57 @@ impl FieldViewState {
         }
     }
 
-    fn history_controls(&mut self, ui: &mut egui::Ui, n_particles: usize, n_warps: usize, has_time: bool) {
-        section_header(ui, "Particle");
-        let mut idx = self.selected_particle.unwrap_or(0);
-        if ui.add(egui::DragValue::new(&mut idx).range(0..=n_particles.saturating_sub(1))).changed()
-            || self.selected_particle.is_none()
-        {
-            if n_particles > 0 && self.selected_particle != Some(idx) {
-                self.selected_particle = Some(idx.min(n_particles - 1));
-            }
-        }
-        ui.add_space(4.0);
-        section_header(ui, "Quantity");
-        for k in SeriesKind::ALL {
-            ui.radio_value(&mut self.history_kind, k, k.label());
-        }
-        ui.add_space(4.0);
-        ui.add_enabled(has_time, egui::Checkbox::new(&mut self.history_rate, "Rate (per second)"))
-            .on_disabled_hover_text("No image times stored: set Δt or use timestamped file names, then re-solve");
-        if self.history_rate {
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut self.history_mode, IncrementMode::Leapfrog, "Leapfrog");
-                ui.radio_value(&mut self.history_mode, IncrementMode::Sequential, "Sequential");
-            });
-        }
-        if self.history_kind == SeriesKind::Warps {
-            ui.add_space(4.0);
-            section_header(ui, "Components");
-            egui::Grid::new("field_history_warps").num_columns(2).show(ui, |ui| {
-                for c in 0..n_warps.min(self.history_warps.len()) {
-                    ui.checkbox(&mut self.history_warps[c], warp_label(c));
-                    if c % 2 == 1 {
-                        ui.end_row();
-                    }
+    fn history_controls(&mut self, ui: &mut egui::Ui, n_particles: usize, inc_no: usize, has_time: bool) {
+        if self.kind == ViewKind::Field {
+            section_header(ui, "Particle");
+            let mut idx = self.selected_particle.unwrap_or(0);
+            if ui.add(egui::DragValue::new(&mut idx).range(0..=n_particles.saturating_sub(1))).changed()
+                || self.selected_particle.is_none()
+            {
+                if n_particles > 0 && self.selected_particle != Some(idx) {
+                    self.selected_particle = Some(idx.min(n_particles - 1));
                 }
-            });
+            }
+            ui.add_space(4.0);
         }
+        section_header(ui, "Quantities");
+        egui::Grid::new("field_history_quantities").num_columns(2).show(ui, |ui| {
+            for (i, (q, on)) in series_quantities().zip(self.history_quantities.iter_mut()).enumerate() {
+                ui.checkbox(on, q.name());
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        ui.checkbox(&mut self.history_accumulated, "Accumulated (sum of step sizes)");
+        ui.add_enabled(has_time, egui::Checkbox::new(&mut self.history_rate, "Rate (per second)"))
+            .on_disabled_hover_text(NO_TIME);
+        ui.add_space(4.0);
+        section_header(ui, "Images");
+        image_range_sliders(ui, &mut self.image_range, inc_no);
+        self.measure_combo(ui);
     }
 
-    fn trace_controls(&mut self, ui: &mut egui::Ui, n_warps: usize, has_time: bool) {
+    fn trace_controls(&mut self, ui: &mut egui::Ui, inc_no: usize, has_time: bool) {
         section_header(ui, "Colour by");
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut self.trace_mode, TraceMode::Leapfrog, "Leapfrog")
-                .on_hover_text("Change since the segment's reference image");
-            ui.radio_value(&mut self.trace_mode, TraceMode::Sequential, "Sequential")
-                .on_hover_text("Change since the previous image");
-            ui.radio_value(&mut self.trace_mode, TraceMode::Time, "Time");
+        egui::ComboBox::from_id_salt("field_trace_quantity")
+            .selected_text(self.trace_quantity.map_or("time", |q| q.name()))
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for q in series_quantities() {
+                    ui.selectable_value(&mut self.trace_quantity, Some(q), q.name());
+                }
+                ui.selectable_value(&mut self.trace_quantity, None, "time");
+            });
+        ui.add_enabled_ui(self.trace_quantity.is_some(), |ui| {
+            ui.checkbox(&mut self.trace_accumulated, "Accumulated (sum of step sizes)");
+            ui.add_enabled(has_time, egui::Checkbox::new(&mut self.trace_rate, "Rate (per second)"))
+                .on_disabled_hover_text(NO_TIME);
         });
-        ui.add_enabled(
-            has_time && self.trace_mode != TraceMode::Time,
-            egui::Checkbox::new(&mut self.trace_rate, "Rate (per second)"),
-        )
-        .on_disabled_hover_text("Needs stored image times, and a leapfrog/sequential colouring");
         ui.add_space(4.0);
-        section_header(ui, "Quantity");
-        for k in SeriesKind::ALL {
-            if ui.radio_value(&mut self.trace_kind, k, k.label()).changed() {
-                self.trace_component = 0;
-            }
-        }
-        let labels: Vec<String> = match self.trace_kind {
-            SeriesKind::Warps => (0..n_warps).map(warp_label).collect(),
-            SeriesKind::Strains => STRAIN_LABELS.iter().map(|s| s.to_string()).collect(),
-            SeriesKind::VolStrains => Vec::new(),
-        };
-        if !labels.is_empty() {
-            ui.add_space(4.0);
-            section_header(ui, "Component");
-            self.trace_component = self.trace_component.min(labels.len() - 1);
-            egui::ComboBox::from_id_salt("field_trace_component")
-                .selected_text(labels[self.trace_component].clone())
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for (c, l) in labels.iter().enumerate() {
-                        ui.selectable_value(&mut self.trace_component, c, l);
-                    }
-                });
-        }
+        section_header(ui, "Images");
+        image_range_sliders(ui, &mut self.image_range, inc_no);
+        self.measure_combo(ui);
         self.colormap_and_range(ui);
     }
 
@@ -1019,23 +1024,18 @@ fn export_csv(sol: &FieldSolution, dest: &Path) -> Result<(), String> {
     let mut f = std::fs::File::create(dest).map_err(|e| e.to_string())?;
     writeln!(
         f,
-        "increment,particle,x,y,eps_xx,eps_yy,eps_xy,eps_1,eps_2,vol_strain"
+        "image,particle,x,y,eps_xx,eps_yy,eps_xy,eps_1,eps_2,eps_vol"
     )
     .map_err(|e| e.to_string())?;
 
     for (p_idx, particle) in sol.particles.iter().enumerate() {
-        let n_incs = particle.coordinates.nrows();
-        for inc in 0..n_incs {
-            let x = particle.coordinates[[inc, 0]];
-            let y = particle.coordinates[[inc, 1]];
-            let exx = particle.strains[[inc, 0]];
-            let eyy = particle.strains[[inc, 1]];
-            let exy = if inc < particle.strains.nrows() { particle.strains[[inc, 5]] } else { 0.0 };
-            let mean = (exx + eyy) / 2.0;
-            let dev = (((exx - eyy) / 2.0).powi(2) + exy.powi(2)).sqrt();
-            let e1 = mean + dev;
-            let e2 = mean - dev;
-            let vol = if inc < particle.vol_strains.len() { particle.vol_strains[inc] } else { 0.0 };
+        let coordinates = particle.coordinates();
+        let cart = particle.strain(StrainMeasure::True, StrainFrame::Cartesian);
+        let principal = particle.strain(StrainMeasure::True, StrainFrame::Principal);
+        for inc in 0..particle.inc_no() {
+            let (x, y) = (coordinates[[inc, 0]], coordinates[[inc, 1]]);
+            let (exx, eyy, exy, vol) = (cart[[inc, 0]], cart[[inc, 1]], cart[[inc, 2]], cart[[inc, 3]]);
+            let (e1, e2) = (principal[[inc, 0]], principal[[inc, 1]]);
 
             writeln!(
                 f,
@@ -1051,6 +1051,31 @@ fn export_csv(sol: &FieldSolution, dest: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+const NO_TIME: &str = "No image times stored: set Δt or use timestamped file names, then re-solve";
+
+/// `(x, label)` of a plot's image axis, as `plots.py`'s `_time_axis`: the
+/// image times when stored, else image number.
+fn image_axis(time: Option<&Vec<f64>>, n: usize) -> (Vec<f64>, &'static str) {
+    match time {
+        Some(t) => (t[..n.min(t.len())].to_vec(), "Time, t (s)"),
+        None => ((0..n).map(|i| i as f64).collect(), "Image number, i"),
+    }
+}
+
+/// `image_range=` sliders: half-open `[start, stop)` over `n` images.
+fn image_range_sliders(ui: &mut egui::Ui, range: &mut (usize, usize), n: usize) {
+    let max = n.max(1);
+    let (mut start, mut stop) = *range;
+    ui.add(egui::Slider::new(&mut start, 0..=max - 1).text("start"));
+    ui.add(egui::Slider::new(&mut stop, 1..=max).text("stop (excl.)"));
+    if start != range.0 {
+        stop = stop.max(start + 1);
+    } else if stop != range.1 {
+        start = start.min(stop - 1);
+    }
+    *range = (start.min(max - 1), stop.clamp(start + 1, max));
+}
 
 fn paint_message(painter: &egui::Painter, rect: egui::Rect, msg: &str) {
     painter.text(
@@ -1119,22 +1144,18 @@ mod tests {
             for j in 0..6 {
                 let (x, y) = (i as f64 + 0.5, j as f64 + 0.5);
                 init.extend([x, y]);
-                let mut warps = Array2::<f64>::zeros((2, 6));
-                warps[[1, 0]] = x;
+                let mut incs = Array2::<f64>::zeros((2, 6));
+                incs[[1, 0]] = x;
                 particles.push(Arc::new(ParticleSolution {
-                    coordinates: array![[x, y], [2.0 * x, y]],
-                    warps,
-                    incs: Array2::zeros((2, 6)),
-                    volumes: Array1::ones(2),
-                    strains: Array2::zeros((2, 6)),
-                    strain_incs: Array2::zeros((1, 6)),
-                    vol_strains: Array1::zeros(2),
+                    coordinate_0: [x, y],
+                    volume_0: 1.0,
+                    displacement_increments: geopyv_dev::displacement::Displacements::from_warps(incs.view()),
                     reference_update_register: vec![],
+                    track: true,
                     image_0_path: None,
                     calibrated: false,
+                    calibration: None,
                     config: None,
-                    principal_strains: Some(Array2::zeros((2, 4))),
-                    gamma_max_grad: None,
                     time: None,
                 }));
             }
@@ -1146,6 +1167,7 @@ mod tests {
             reference_update_register: vec![],
             image_0_path: None,
             calibrated: false,
+            calibration: None,
             depth: 1.0,
             track: true,
             region: Some(FieldRegion {
@@ -1153,6 +1175,8 @@ mod tests {
                 exclusions: vec![array![[2.6, 2.6], [3.4, 2.6], [3.4, 3.4], [2.6, 3.4]]],
             }),
             time: None,
+            boundary_positions: None,
+            exclusion_positions: vec![],
         }
     }
 
@@ -1164,7 +1188,7 @@ mod tests {
     fn contour_bands_cover_masked_triangles_only() {
         let mut view = FieldViewState::new();
         view.set_solution(None, Some(holed_field()));
-        assert_eq!(view.contour.window, (0, 2), "window defaults to every increment");
+        assert_eq!(view.image_range, (0, 2), "image range defaults to every image");
         // 5x5 cells x 2 triangles, minus the 2 over the hole.
         assert_eq!(view.triangles.len(), 48);
 

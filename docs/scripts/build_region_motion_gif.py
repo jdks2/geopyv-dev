@@ -1,19 +1,14 @@
 """Build region_motion.gif for docs/tutorials/01_images_and_masks.rst.
 
-Shows how each `option` value ("F"lexible, "R"igid, "S"tatic) actually moves a
-tracked `CircleRegion`, by driving a real `CircleRegion` instance through its
-own `store_flexible`/`store_rigid` methods (the same calls `Mesh`/`Sequence`
-make internally, per `store_region_step` in `src/sequence.rs`) rather than
-hand-drawing shapes. "Defined" ("D") has no working automatic store/update
-path today (see `region_option_d_investigation.md`) — its panel instead
-writes directly to `current_nodes` each frame, which is the only way to drive
-a region's shape from outside input right now, and the tutorial text says so
-explicitly rather than implying an automatic "D" pipeline exists.
+Shows how a region moves under each ``tracking`` value. Inside a Sequence the
+tracking is done by the solve; here the same motions are applied to a real
+``CircleRegion``'s vertices: "flexible" moves every vertex with its own
+displacement (a drift plus a squash and relax), "rigid" turns and moves the
+whole outline as one body, "static" never moves, and "defined" reads back a
+real ``PathRegion(tracking="defined")`` given a polygon for every image.
 
-Every panel is parametrised as a periodic function of frame index so the
-whole gif loops with no seam: the state implied by the "wrap" transition
-(last frame back to frame 0) uses exactly the same per-step increment as
-every other transition.
+Every panel is a periodic function of the image index, so the gif loops with
+no seam.
 """
 import os
 import sys
@@ -32,108 +27,76 @@ RADIUS = 1.0
 LIM = 2.0
 
 
-def _base_region(option):
-    return gp.CircleRegion(centre=[0.0, 0.0], radius=RADIUS, size=0.15, option=option)
+def _base_positions(tracking):
+    region = gp.CircleRegion([0.0, 0.0], radius=RADIUS, vertex_spacing=0.15, tracking=tracking)
+    return np.asarray(region.positions), np.asarray(region.centre)
 
 
 def _flexible_history():
-    """Small drift + a squash-then-relax pulse (scale x down / y up and back),
-    driven entirely through repeated store_flexible() calls."""
-    region = _base_region("F")
-    base_nodes = np.asarray(region.current_nodes)
-    centre0 = np.asarray(region.current_centre)
-
-    def shape_at(i):
+    """Every vertex moved by the displacement at it: a small drift plus a
+    squash-then-relax (x shrinks, y grows and back)."""
+    vertices, centre = _base_positions("flexible")
+    history = []
+    for i in range(N_FRAMES):
         e = 0.5 * (1 - np.cos(2 * np.pi * i / N_FRAMES))       # 0 -> 1 -> 0
         sx, sy = 1 - 0.22 * e, 1 + 0.22 * e
-        trans = np.array([0.5 * np.sin(2 * np.pi * i / N_FRAMES),
-                           0.25 * np.sin(2 * np.pi * i / N_FRAMES)])
-        local = base_nodes - centre0
-        return centre0 + trans + np.column_stack((local[:, 0] * sx, local[:, 1] * sy))
-
-    prev = shape_at(0)
-    history = [prev]
-    for i in range(1, N_FRAMES):
-        cur = shape_at(i)
-        region.store_flexible(cur - prev)
-        # store_* only appends to history_nodes; current_nodes only advances
-        # on update() (matching the real Sequence pipeline, which calls it
-        # once the next reference image is loaded).
-        region.update(f"frame_{i}")
-        history.append(np.asarray(region.current_nodes))
-        prev = cur
+        drift = np.array([0.5, 0.25]) * np.sin(2 * np.pi * i / N_FRAMES)
+        local = vertices - centre
+        history.append(centre + drift + np.column_stack((local[:, 0] * sx, local[:, 1] * sy)))
     return history
 
 
 def _rigid_history():
-    """Constant angular velocity spin + a small circular translation, driven
-    entirely through repeated store_rigid() calls."""
-    region = _base_region("R")
-    dtheta = 2 * np.pi / N_FRAMES
-
-    def centre_at(i):
-        return 0.4 * np.array([np.cos(2 * np.pi * i / N_FRAMES) - 1,
-                                np.sin(2 * np.pi * i / N_FRAMES)])
-
-    history = [np.asarray(region.current_nodes)]
-    prev_centre = centre_at(0)
-    for i in range(1, N_FRAMES):
-        cur_centre = centre_at(i)
-        du, dv = cur_centre - prev_centre
-        region.store_rigid(np.array([du, dv, 0.0, dtheta, -dtheta]))
-        region.update(f"frame_{i}")
-        history.append(np.asarray(region.current_nodes))
-        prev_centre = cur_centre
+    """The whole outline turned and moved as one body: a steady spin about its
+    centre, which itself moves round a small circle."""
+    vertices, centre = _base_positions("rigid")
+    history = []
+    for i in range(N_FRAMES):
+        theta = 2 * np.pi * i / N_FRAMES
+        rotation = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+        moved_centre = centre + 0.4 * np.array([np.cos(theta) - 1, np.sin(theta)])
+        history.append(moved_centre + (vertices - centre) @ rotation.T)
     return history
 
 
 def _static_history():
-    region = _base_region("S")
-    nodes = np.asarray(region.current_nodes)
-    return [nodes for _ in range(N_FRAMES)]
+    vertices, _ = _base_positions("static")
+    return [vertices for _ in range(N_FRAMES)]
 
 
 def _defined_history():
-    """No automatic store/update path exists for "D" today (it's a no-op —
-    see region_option_d_investigation.md); this drives current_nodes directly
-    every frame, the supported way to feed a region external, per-frame node
-    positions. A 3-lobed radial wobble is used so its motion is visibly not
-    reducible to the uniform squash (Flexible) or pure rotation (Rigid)."""
-    region = _base_region("D")
-    base_nodes = np.asarray(region.current_nodes)
-    centre0 = np.asarray(region.current_centre)
-    theta = np.arctan2(base_nodes[:, 1] - centre0[1], base_nodes[:, 0] - centre0[0])
-    r = np.hypot(base_nodes[:, 0] - centre0[0], base_nodes[:, 1] - centre0[1])
-
-    history = []
+    """A polygon given for every image (a three-lobed wobble, not reducible to
+    the flexible squash or the rigid spin), read back from the region."""
+    vertices, centre = _base_positions("static")
+    theta = np.arctan2(vertices[:, 1] - centre[1], vertices[:, 0] - centre[0])
+    r = np.hypot(vertices[:, 0] - centre[0], vertices[:, 1] - centre[1])
+    polygons = []
     for i in range(N_FRAMES):
-        wobble = 0.15 * np.sin(2 * np.pi * i / N_FRAMES + 3 * theta)
-        rr = r + wobble
-        nodes = np.column_stack((centre0[0] + rr * np.cos(theta), centre0[1] + rr * np.sin(theta)))
-        region.current_nodes = nodes
-        history.append(np.asarray(region.current_nodes))
-    return history
+        rr = r + 0.15 * np.sin(2 * np.pi * i / N_FRAMES + 3 * theta)
+        polygons.append(np.column_stack((centre[0] + rr * np.cos(theta), centre[1] + rr * np.sin(theta))))
+    region = gp.PathRegion(np.stack(polygons), tracking="defined")
+    return list(np.asarray(region.positions))
 
 
 def build_region_motion_gif():
     panels = {
-        "flexible (F)": _flexible_history(),
-        "rigid (R)": _rigid_history(),
-        "static (S)": _static_history(),
-        "defined (D)": _defined_history(),
+        'tracking="flexible"': _flexible_history(),
+        'tracking="rigid"': _rigid_history(),
+        'tracking="static"': _static_history(),
+        'tracking="defined"': _defined_history(),
     }
     frames = []
     for i in range(N_FRAMES):
         fig, axes = plt.subplots(2, 2, figsize=(5.2, 5.2), dpi=130)
         for ax, (label, history) in zip(axes.flat, panels.items()):
-            nodes = history[i]
-            centre = nodes.mean(axis=0)
-            xs = np.append(nodes[:, 0], nodes[0, 0])
-            ys = np.append(nodes[:, 1], nodes[0, 1])
+            vertices = history[i]
+            centre = vertices.mean(axis=0)
+            xs = np.append(vertices[:, 0], vertices[0, 0])
+            ys = np.append(vertices[:, 1], vertices[0, 1])
             ax.fill(xs, ys, facecolor="#1f77b4", alpha=0.35, edgecolor="#1f77b4", linewidth=1.8)
-            # Spoke from centre to node 0 — otherwise a near-circular shape
+            # Spoke from centre to vertex 0 — otherwise a near-circular shape
             # makes rotation (rigid) invisible against a squash (flexible).
-            ax.plot([centre[0], nodes[0, 0]], [centre[1], nodes[0, 1]],
+            ax.plot([centre[0], vertices[0, 0]], [centre[1], vertices[0, 1]],
                     color="#d62728", linewidth=1.8)
             ax.plot(*centre, "+", color="black", markersize=7, markeredgewidth=1.5)
             ax.set_xlim(-LIM, LIM); ax.set_ylim(-LIM, LIM)
