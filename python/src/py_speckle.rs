@@ -285,18 +285,21 @@ impl PySand {
 }
 
 /// Clay: dyed sand grains (artificial seeding) on a clay matrix whose own
-/// fine pattern deforms with the clay. The grains keep their shape.
+/// fine pattern deforms with the clay. By default the grains keep their
+/// shape, as real sand grains do.
 ///
 /// Parameters as for ``Sand``, except: ``artificial_seeding_ratio`` is the
 /// share of the image covered by dyed grains (below 0.55);
 /// ``matrix_spread`` (default 0.05) is the strength of the clay's own
 /// pattern; ``matrix_pattern_size`` (default 10 px) its feature size; there
-/// is no ``depth_layers`` or ``rigid_grains``.
+/// is no ``depth_layers``. ``rigid_grains=False`` stretches each grain with
+/// the clay at its centre.
 #[gen_stub_pyclass]
 #[pyclass(name = "Clay", module = "geopyv_dev.speckle.material")]
 #[derive(Clone)]
 pub struct PyClay {
     pub(crate) config: SoilConfig,
+    pub(crate) rigid_grains: bool,
     pub(crate) outline_report: Option<String>,
 }
 
@@ -309,7 +312,8 @@ impl PyClay {
                         matrix_spread=0.05, artificial_seeding_spread=0.09, grain_sizes="uniform",
                         particle_size_distribution=None, d_p=6.0, aspect_ratio=None, aspect_ratio_std=None,
                         outline_report=None, matrix_pattern_size=10.0, lens_blur=0.0, grain_tilt=0.14,
-                        grain_dome=0.17, grain_rim=0.0, grain_texture=0.085, grain_texture_size=0.10))]
+                        grain_dome=0.17, grain_rim=0.0, grain_texture=0.085, grain_texture_size=0.10,
+                        rigid_grains=true))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -331,6 +335,7 @@ impl PyClay {
         grain_rim: f64,
         grain_texture: f64,
         grain_texture_size: f64,
+        rigid_grains: bool,
     ) -> PyResult<Self> {
         let mut config = soil_config(
             py, SoilKind::Clay, matrix_brightness, artificial_seeding_brightness, artificial_seeding_ratio,
@@ -340,7 +345,7 @@ impl PyClay {
         )?;
         config.pattern_size = matrix_pattern_size;
         config.validate().map_err(|e| value_error(e.to_string()))?;
-        Ok(PyClay { config, outline_report })
+        Ok(PyClay { config, rigid_grains, outline_report })
     }
 
     /// Average brightness of the natural sand grains, grey levels 0-255.
@@ -392,6 +397,10 @@ impl PyClay {
     #[getter] fn grain_texture(&self) -> f64 { self.config.grain_texture }
     /// Feature size of that texture, grain diameters. Default 0.10.
     #[getter] fn grain_texture_size(&self) -> f64 { self.config.texture_size }
+
+    /// ``True`` (default): each grain keeps its shape and turns with the
+    /// clay; ``False``: each grain is stretched with the clay at its centre.
+    #[getter] fn rigid_grains(&self) -> bool { self.rigid_grains }
 
     fn __repr__(&self) -> String {
         format!("Clay(matrix_brightness={}, artificial_seeding_brightness={}, artificial_seeding_ratio={}, d_p={})",
@@ -572,7 +581,7 @@ pub(crate) fn soil_properties_object(py: Python<'_>, c: &SoilConfig) -> PyResult
 fn soil_material(py: Python<'_>, c: &SoilConfig, rigid_grains: bool) -> PyResult<PyObject> {
     Ok(match c.kind {
         SoilKind::Sand => Py::new(py, PySand { config: c.clone(), rigid_grains, outline_report: None })?.into_py(py),
-        SoilKind::Clay => Py::new(py, PyClay { config: c.clone(), outline_report: None })?.into_py(py),
+        SoilKind::Clay => Py::new(py, PyClay { config: c.clone(), rigid_grains, outline_report: None })?.into_py(py),
     })
 }
 
@@ -1014,7 +1023,10 @@ impl PySpeckle {
                 .and_then(|sp| sp.with_soil(m.config.clone()))
                 .and_then(|sp| sp.with_texture(if m.rigid_grains { Texture::Rigid } else { Texture::Deformable }))
         } else if let Ok(m) = material.downcast::<PyClay>() {
-            base(10.0, 1).and_then(|sp| sp.with_soil(m.borrow().config.clone()))
+            let m = m.borrow();
+            base(10.0, 1)
+                .and_then(|sp| sp.with_soil(m.config.clone()))
+                .and_then(|sp| sp.with_texture(if m.rigid_grains { Texture::Rigid } else { Texture::Deformable }))
         } else if let Ok(m) = material.downcast::<PySynthetic>() {
             let m = m.borrow();
             base(m.grain_radius, m.n_grains.unwrap_or(1))
@@ -1147,7 +1159,7 @@ impl PySpeckle {
         match self.inner.scale { ScaleType::Lin => None, ScaleType::Log { min } => Some(min) }
     }
 
-    /// Whether the grains keep their shape (``Clay``: always).
+    /// Whether the grains keep their shape (``rigid_grains`` of the material).
     #[getter]
     fn rigid_grains(&self) -> bool { self.inner.texture == Texture::Rigid }
 

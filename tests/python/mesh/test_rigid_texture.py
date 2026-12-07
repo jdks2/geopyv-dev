@@ -206,8 +206,6 @@ def test_speckle_soil_rejects_bad_input():
     with pytest.raises(ValueError, match="artificial_seeding_ratio"):
         material.Sand(180, 120, 1.5)
     with pytest.raises(TypeError):
-        material.Clay(180, 120, 0.2, rigid_grains=False)        # the clay's grains always keep their shape
-    with pytest.raises(TypeError):
         material.Sand(180, 120, 0.2, grain_shape="ellipse")     # a synthetic-only setting
 
 

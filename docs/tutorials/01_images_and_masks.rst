@@ -123,8 +123,8 @@ shows dye (0 none, 1 all). The first three arguments of ``Sand`` and ``Clay`` ar
   seen. All layers move together (plane strain).
 
 In both, grains never cross each other (they may touch), move with the material at their centre
-and turn with it. They keep their shape, except in ``Sand(rigid_grains=False)``, where each grain
-is stretched with the material at its centre. Lens blur and noise can then be added. The same
+and turn with it. They keep their shape, as real sand grains do, unless ``rigid_grains=False``
+(on ``Sand`` or ``Clay``), where each grain is stretched with the material at its centre. Lens blur and noise can then be added. The same
 ``Sand`` or ``Clay`` describes the soil for ``soil_properties=`` on ``Subset``, ``Mesh`` and
 ``Sequence``.
 
@@ -174,6 +174,9 @@ is stretched with the material at its centre. Lens blur and noise can then be ad
      - ``Sand``: number of grain layers (6)
    * - ``matrix_pattern_size``
      - ``Clay``: feature size of the clay's pattern in px (10)
+   * - ``rigid_grains``
+     - ``True`` (default): each grain keeps its shape and turns with the material; ``False``:
+       each grain is stretched with the material at its centre
    * - ``lens_blur``
      - lens blur width in px over the whole image (0, none)
    * - ``grain_tilt``
