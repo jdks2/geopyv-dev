@@ -200,7 +200,7 @@ Calibrating objects
 Not every object in the pipeline should be calibrated:
 
 - **``Subset``, ``Mesh``, and ``Sequence`` are never calibrated.** They are the DIC
-  *solve* layer — reference/target images, node correlation, and propagation all
+  *solve* layer — reference/target images, subset correlation, and propagation all
   happen in pixel space, and nothing about that process depends on physical units.
 - **Regions are never calibrated either.** A boundary or exclusion is a
   pixel-space description that ``Mesh``/``Sequence`` build from; its positions in
@@ -208,15 +208,15 @@ Not every object in the pipeline should be calibrated:
 
 .. code-block:: python
 
-   boundary_nodes = np.array([
+   boundary_vertices = np.array([
        [50.0, 50.0], [50.0, 350.0], [350.0, 350.0], [350.0, 50.0]
    ])
-   boundary = gp.PathRegion(boundary_nodes, region_mask_subsets=False)
+   boundary = gp.PathRegion(boundary_vertices, region_mask_subsets=False)
 
    mesh = gp.Mesh(boundary=boundary, target_number_subsets=80, reference_image=f_img, target_image=g_img,
-                  element_size=(15.0, 70.0), mesh_order=2)
+                  element_size=(15.0, 70.0))
    mesh.solve(local_mask=local_mask, seed_position=[200.0, 200.0],
-              subset_order=2, min_c_zncc=0.75, seed_min_c_zncc=0.9, solver="icgn")
+              min_c_zncc=0.75, seed_min_c_zncc=0.9, solver="icgn")
 
 Regions stay in pixels: a region is a description the mesh is built from, and
 is never changed. The boundary and exclusions in physical units come from a
@@ -239,10 +239,10 @@ For a quick full-field look at calibrated displacement without building a
 
    mesh.contour("displacement_magnitude", calibration=cal)
 
-Only the **plotted value** changes — the background image and the mesh's own node
-layout stay in pixel space. The image is a photograph, and lens distortion means a
-calibrated node position isn't just a rescaled pixel position; overlaying calibrated
-node positions on the pixel-space image would misalign the two. ``calibration=``
+Only the **plotted value** changes — the background image and the subsets'
+positions stay in pixels. The image is a photograph, and lens distortion means a
+calibrated position isn't just a rescaled pixel position; drawing calibrated
+positions over the image would misalign the two. ``calibration=``
 only applies to ``"u"``, ``"v"`` and ``"displacement_magnitude"``; passing it alongside
 ``"c_zncc"``, ``"iterations"``, or ``"update_norms"`` raises a ``ValueError``, since those
 aren't spatial quantities.
@@ -266,6 +266,10 @@ With ``calibration`` supplied:
   the first step.
 - Each step's displacement and deformation gradient are converted to object space.
 - ``field.calibration`` holds the camera model used, and plot labels show its units.
+- Plots still draw over the image in pixels: each particle is drawn where it is
+  on the image, and only the plotted values (displacements, strains, rates) are in
+  calibrated units. ``field.displacements``, ``field.boundary_positions`` and the
+  other getters are in calibrated units.
 - ``field.depth`` should be set to the specimen thickness in the camera model's
   ``units`` so that volumetric strains are computed correctly.
 
@@ -314,3 +318,24 @@ matrices from another source (e.g. a previous OpenCV calibration):
 
    # Round-trip check
    recovered = camera.object_to_image(objpnts)
+
+Calibrating in the GUI
+------------------------
+
+.. note::
+   A short screen recording of this workflow will be added here.
+
+1. Switch to the **Calibration** tab, click **New** and **Import board images…**
+   (they are copied into the project's ``Images/Calibration/`` folder).
+2. Enter the board: **Columns**, **Rows**, **Square length**, **Marker length**
+   and their **Units** (default mm), and optionally the **Object-plane image**,
+   **Threshold** and **Minimum corners** of ``solve`` above. Click **Solve**;
+   detection and the camera fit run in OpenCV, so this needs
+   ``pip install "geopyv_dev[calibration]"``.
+3. View the result as **Inspect**, **Coverage**, **Lens distortion** or
+   **Reprojection error** (``u``, ``v`` or magnitude).
+4. **Import** instead loads a calibration saved from a script
+   (``cal.save(...)``), with or without OpenCV.
+5. The **Units** choice in the Meshes, Sequences, Particles and Fields tabs then
+   offers this calibration: values and labels change to its units, and plots are
+   still drawn over the image in pixels.

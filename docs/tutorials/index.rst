@@ -14,7 +14,7 @@ images through to full strain-path tracking across an image sequence.
    * - :doc:`01_images_and_masks`
      - ``Image``, ``Mask``, ``CircleRegion``, ``PathRegion``
    * - :doc:`02_subset`
-     - Single-point correlation, warp parameters, ICGN/FAGN
+     - Single-point correlation, displacement and its gradients, ICGN/FAGN
    * - :doc:`03_mesh`
      - Full-field DIC, reliability-guided propagation
    * - :doc:`04_sequence`

@@ -1175,7 +1175,7 @@ impl MainWindow {
     fn action_import(&mut self, project: &mut Project) {
         let Some(paths) = rfd::FileDialog::new()
             .set_title("Import images")
-            .add_filter("Images", &["jpg", "jpeg", "png", "tif", "tiff"])
+            .add_filter("Images", &["png", "tif", "tiff", "bmp", "jpg", "jpeg"])
             .pick_files()
         else {
             return;

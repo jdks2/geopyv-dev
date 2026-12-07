@@ -61,13 +61,8 @@ class Sand:
     """
     def __init__(self, matrix_brightness, artificial_seeding_brightness, artificial_seeding_ratio, *, matrix_spread=..., artificial_seeding_spread=..., grain_sizes=..., particle_size_distribution=..., d_p=..., aspect_ratio=..., aspect_ratio_std=..., outline_report=..., depth_layers=..., lens_blur=..., grain_tilt=..., grain_dome=..., grain_rim=..., grain_texture=..., grain_texture_size=..., rigid_grains=...) -> None: ...
     @property
-    def artificial_seeding_ratio(self) -> float:
-        """Chance that a grain is dyed, 0 to 1.
-        """
-        ...
-    @property
-    def grain_dome(self) -> float:
-        """Spread of each grain's brightness from edge to centre, a fraction of its brightness (0: off).
+    def artificial_seeding_brightness(self) -> float:
+        """Average brightness of the dyed grains.
         """
         ...
     @property
@@ -76,19 +71,8 @@ class Sand:
         """
         ...
     @property
-    def grain_texture_size(self) -> float:
-        """Feature size of that texture, grain diameters. Default 0.10.
-        """
-        ...
-    @property
-    def matrix_spread(self) -> float:
-        """Grain-to-grain spread of the natural grains, a fraction of
-        ``matrix_brightness``. Default 0.15.
-        """
-        ...
-    @property
-    def grain_texture(self) -> float:
-        """Strength of each grain's patchy texture, a fraction of its brightness (0: off).
+    def grain_dome(self) -> float:
+        """Spread of each grain's brightness from edge to centre, a fraction of its brightness (0: off).
         """
         ...
     @property
@@ -97,45 +81,8 @@ class Sand:
         """
         ...
     @property
-    def aspect_ratio_std(self) -> float:
-        """Its standard deviation over the grains (``"distribution"`` only).
-        """
-        ...
-    @property
-    def artificial_seeding_brightness(self) -> float:
-        """Average brightness of the dyed grains.
-        """
-        ...
-    @property
-    def particle_size_distribution(self) -> typing.Optional[list[list[float]]]:
-        """Cumulative size curve: particle size (any length unit; EQPC) and %
-        by mass passing, sizes increasing. A full curve or a few points such
-        as x10, x50 and x90 (extended log-normally past its ends).
-        """
-        ...
-    @property
-    def artificial_seeding_spread(self) -> float:
-        """Grain-to-grain spread of the dyed grains, a fraction of
-        ``artificial_seeding_brightness``. Default 0.09.
-        """
-        ...
-    @property
-    def grain_tilt(self) -> float:
-        """Brightness rise towards one side of each grain, a fraction of its brightness (0: off).
-        """
-        ...
-    @property
-    def rigid_grains(self) -> bool:
-        """``True`` (default): each grain keeps its shape and turns with the
-        material; ``False``: each grain is stretched with the material at its
-        centre.
-        """
-        ...
-    @property
-    def outline_report(self) -> typing.Optional[str]:
-        """Path to a QicPic particle report (.docx): the sand's own outline
-        statistics (and aspect ratio unless given). Without it, those of
-        Leighton Buzzard sand.
+    def grain_texture(self) -> float:
+        """Strength of each grain's patchy texture, a fraction of its brightness (0: off).
         """
         ...
     @property
@@ -146,9 +93,15 @@ class Sand:
         """
         ...
     @property
-    def aspect_ratio(self) -> float:
-        """Narrowest / widest width, <= 1 (the mean with ``"distribution"``).
-        Default 1, or the ``outline_report``'s.
+    def grain_texture_size(self) -> float:
+        """Feature size of that texture, grain diameters. Default 0.10.
+        """
+        ...
+    @property
+    def rigid_grains(self) -> bool:
+        """``True`` (default): each grain keeps its shape and turns with the
+        material; ``False``: each grain is stretched with the material at its
+        centre.
         """
         ...
     @property
@@ -162,6 +115,35 @@ class Sand:
         """
         ...
     @property
+    def outline_report(self) -> typing.Optional[str]:
+        """Path to a QicPic particle report (.docx): the sand's own outline
+        statistics (and aspect ratio unless given). Without it, those of
+        Leighton Buzzard sand.
+        """
+        ...
+    @property
+    def grain_tilt(self) -> float:
+        """Brightness rise towards one side of each grain, a fraction of its brightness (0: off).
+        """
+        ...
+    @property
+    def aspect_ratio_std(self) -> float:
+        """Its standard deviation over the grains (``"distribution"`` only).
+        """
+        ...
+    @property
+    def artificial_seeding_spread(self) -> float:
+        """Grain-to-grain spread of the dyed grains, a fraction of
+        ``artificial_seeding_brightness``. Default 0.09.
+        """
+        ...
+    @property
+    def aspect_ratio(self) -> float:
+        """Narrowest / widest width, <= 1 (the mean with ``"distribution"``).
+        Default 1, or the ``outline_report``'s.
+        """
+        ...
+    @property
     def depth_layers(self) -> int:
         """Number of grain layers; deeper grains show through gaps. Default 6.
         """
@@ -169,6 +151,24 @@ class Sand:
     @property
     def d_p(self) -> float:
         """Median particle diameter (x50) / pixel size. Default 6.
+        """
+        ...
+    @property
+    def artificial_seeding_ratio(self) -> float:
+        """Chance that a grain is dyed, 0 to 1.
+        """
+        ...
+    @property
+    def particle_size_distribution(self) -> typing.Optional[list[list[float]]]:
+        """Cumulative size curve: particle size (any length unit; EQPC) and %
+        by mass passing, sizes increasing. A full curve or a few points such
+        as x10, x50 and x90 (extended log-normally past its ends).
+        """
+        ...
+    @property
+    def matrix_spread(self) -> float:
+        """Grain-to-grain spread of the natural grains, a fraction of
+        ``matrix_brightness``. Default 0.15.
         """
         ...
 
@@ -185,41 +185,31 @@ class Clay:
     """
     def __init__(self, matrix_brightness, artificial_seeding_brightness, artificial_seeding_ratio, *, matrix_spread=..., artificial_seeding_spread=..., grain_sizes=..., particle_size_distribution=..., d_p=..., aspect_ratio=..., aspect_ratio_std=..., outline_report=..., matrix_pattern_size=..., lens_blur=..., grain_tilt=..., grain_dome=..., grain_rim=..., grain_texture=..., grain_texture_size=...) -> None: ...
     @property
-    def artificial_seeding_spread(self) -> float:
-        """Grain-to-grain spread of the dyed grains, a fraction of
-        ``artificial_seeding_brightness``. Default 0.09.
-        """
-        ...
-    @property
-    def grain_tilt(self) -> float:
-        """Brightness rise towards one side of each grain, a fraction of its brightness (0: off).
-        """
-        ...
-    @property
-    def grain_texture_size(self) -> float:
-        """Feature size of that texture, grain diameters. Default 0.10.
-        """
-        ...
-    @property
-    def matrix_pattern_size(self) -> float:
-        """Feature size of the clay's own pattern, px. Default 10.
-        """
-        ...
-    @property
     def matrix_spread(self) -> float:
         """Strength of the clay's own fine pattern. Default 0.05.
         """
         ...
     @property
-    def grain_dome(self) -> float:
-        """Spread of each grain's brightness from edge to centre, a fraction of its brightness (0: off).
+    def particle_size_distribution(self) -> typing.Optional[list[list[float]]]:
+        """Cumulative size curve: particle size (any length unit; EQPC) and %
+        by mass passing, sizes increasing. A full curve or a few points such
+        as x10, x50 and x90 (extended log-normally past its ends).
         """
         ...
     @property
-    def outline_report(self) -> typing.Optional[str]:
-        """Path to a QicPic particle report (.docx): the sand's own outline
-        statistics (and aspect ratio unless given). Without it, those of
-        Leighton Buzzard sand.
+    def grain_texture(self) -> float:
+        """Strength of each grain's patchy texture, a fraction of its brightness (0: off).
+        """
+        ...
+    @property
+    def artificial_seeding_brightness(self) -> float:
+        """Average brightness of the dyed grains.
+        """
+        ...
+    @property
+    def artificial_seeding_spread(self) -> float:
+        """Grain-to-grain spread of the dyed grains, a fraction of
+        ``artificial_seeding_brightness``. Default 0.09.
         """
         ...
     @property
@@ -235,21 +225,19 @@ class Clay:
         """
         ...
     @property
+    def grain_texture_size(self) -> float:
+        """Feature size of that texture, grain diameters. Default 0.10.
+        """
+        ...
+    @property
+    def matrix_pattern_size(self) -> float:
+        """Feature size of the clay's own pattern, px. Default 10.
+        """
+        ...
+    @property
     def aspect_ratio(self) -> float:
         """Narrowest / widest width, <= 1 (the mean with ``"distribution"``).
         Default 1, or the ``outline_report``'s.
-        """
-        ...
-    @property
-    def d_p(self) -> float:
-        """Median particle diameter (x50) / pixel size. Default 6.
-        """
-        ...
-    @property
-    def particle_size_distribution(self) -> typing.Optional[list[list[float]]]:
-        """Cumulative size curve: particle size (any length unit; EQPC) and %
-        by mass passing, sizes increasing. A full curve or a few points such
-        as x10, x50 and x90 (extended log-normally past its ends).
         """
         ...
     @property
@@ -258,8 +246,8 @@ class Clay:
         """
         ...
     @property
-    def grain_texture(self) -> float:
-        """Strength of each grain's patchy texture, a fraction of its brightness (0: off).
+    def grain_tilt(self) -> float:
+        """Brightness rise towards one side of each grain, a fraction of its brightness (0: off).
         """
         ...
     @property
@@ -273,6 +261,13 @@ class Clay:
         """
         ...
     @property
+    def outline_report(self) -> typing.Optional[str]:
+        """Path to a QicPic particle report (.docx): the sand's own outline
+        statistics (and aspect ratio unless given). Without it, those of
+        Leighton Buzzard sand.
+        """
+        ...
+    @property
     def aspect_ratio_std(self) -> float:
         """Its standard deviation over the grains (``"distribution"`` only).
         """
@@ -283,8 +278,13 @@ class Clay:
         """
         ...
     @property
-    def artificial_seeding_brightness(self) -> float:
-        """Average brightness of the dyed grains.
+    def grain_dome(self) -> float:
+        """Spread of each grain's brightness from edge to centre, a fraction of its brightness (0: off).
+        """
+        ...
+    @property
+    def d_p(self) -> float:
+        """Median particle diameter (x50) / pixel size. Default 6.
         """
         ...
 
@@ -325,14 +325,18 @@ class Synthetic:
     """
     def __init__(self, grain_radius, n_grains=..., *, coverage=..., rigid_grains=..., grain_shape=..., aspect_ratio=..., grain_rotation=..., grain_overlap=...) -> None: ...
     @property
-    def coverage(self) -> typing.Optional[float]:
-        """Place grains so that none overlap, adding them at random until this
-        share of the image is covered.
+    def n_grains(self) -> typing.Optional[int]:
+        """Number of grains, placed at random (they may overlap). Give this or
+        ``coverage``.
         """
         ...
     @property
-    def grain_shape(self) -> str:
-        """Default ``"round"``.
+    def rigid_grains(self) -> bool:
+        """``True`` (default): each grain keeps its shape and only its centre
+        moves (it turns with the material when not round). ``False``: each
+        grain is drawn through the deformation at its centre, so a uniform
+        deformation gives exactly the warped reference image (round,
+        overlapping grains only).
         """
         ...
     @property
@@ -348,24 +352,20 @@ class Synthetic:
         """
         ...
     @property
-    def rigid_grains(self) -> bool:
-        """``True`` (default): each grain keeps its shape and only its centre
-        moves (it turns with the material when not round). ``False``: each
-        grain is drawn through the deformation at its centre, so a uniform
-        deformation gives exactly the warped reference image (round,
-        overlapping grains only).
+    def coverage(self) -> typing.Optional[float]:
+        """Place grains so that none overlap, adding them at random until this
+        share of the image is covered.
+        """
+        ...
+    @property
+    def grain_shape(self) -> str:
+        """Default ``"round"``.
         """
         ...
     @property
     def grain_rotation(self) -> str:
         """Whether a non-round grain turns with the material at its centre.
         Default ``"material"``.
-        """
-        ...
-    @property
-    def n_grains(self) -> typing.Optional[int]:
-        """Number of grains, placed at random (they may overlap). Give this or
-        ``coverage``.
         """
         ...
     @property

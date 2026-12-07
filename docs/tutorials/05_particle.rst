@@ -45,7 +45,7 @@ Constructing a ``Particle``
 
    particle = gp.Particle(
        sequence,                        # a solved Sequence or Mesh
-       [500.0, 500.0],                  # initial position [x, y], px — need not be a mesh node
+       [500.0, 500.0],                  # initial position [x, y], px — need not be at a subset
        description="lagrangian",        # or "eulerian"
    )
 
@@ -115,7 +115,8 @@ Plots name what they show with a **quantity**: ``"u"``, ``"v"``,
 ``"displacement_magnitude"``, ``"eps_xx"``, ``"eps_yy"``, ``"eps_xy"``,
 ``"eps_vol"``, ``"eps_1"``, ``"eps_2"``, ``"gamma_max"``,
 ``"theta_principal"`` or ``"rotation"`` (the material's rigid rotation, in
-degrees, anticlockwise), optionally followed by
+degrees: positive from x towards y, which on an image, whose y axis points down,
+is clockwise), optionally followed by
 
 - ``_accumulated``: add up the size of every step instead of taking the net
   change (a particle sheared forwards then back has a net shear of zero but an
@@ -154,6 +155,23 @@ Save and reload
    particle.save("data/particle.pyv")
    particle_loaded = gp.load("data/particle.pyv")
 
+Following a particle in the GUI
+---------------------------------
+
+.. note::
+   A short screen recording of this workflow will be added here.
+
+1. Switch to the **Particles** tab and click **New**.
+2. Pick the solved **Sequence**, then under **Coordinate** click **Place point ▶**
+   and click the particle's starting position on the image.
+3. Choose the **Description** (Lagrangian / Eulerian), the **Strain method**
+   (Overlapping subsets / Element subsets) and the **Units** (pixels or a
+   calibration), and click **Run**.
+4. Once solved, the plot panel offers **History** (several quantities at once,
+   against time or image number), **Trace** (the path, coloured by a quantity or by
+   time) and **Inspect**, with the strain measure, the ``_accumulated`` / ``_rate``
+   options and the image range of ``history`` and ``trace`` above.
+
 Key takeaways
 --------------
 
@@ -161,7 +179,7 @@ Key takeaways
   mid-sequence — it turns per-pair, possibly-different-reference
   displacements into one continuous strain path.
 - ``"lagrangian"`` follows the material point; ``"eulerian"`` re-samples the
-  same fixed location every frame.
+  same fixed location in every image.
 - A particle stores only the measured steps; ``strain(measure, frame)`` works
   out true, small, Green–Lagrange or Hencky strain, Cartesian or principal, on
   request.

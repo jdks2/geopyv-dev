@@ -3,7 +3,7 @@
 
 Before measuring deformation, you need two things:
 
-- An **``Image``** — a greyscale photograph with pre-computed interpolation data.
+- An **``Image``** — a greyscale photograph with pre-computed interpolation coefficients.
 - A **``Mask``** — defining which pixels to include in a subset or which region to analyse.
 
 Before that, let's think about the surface we want to track.
@@ -237,9 +237,9 @@ What a deforming image series looks like
    :width: 460px
    :align: center
 
-Four of the warp components an ``Image`` series might carry: a rigid translation
-(**u**), a **rotation**, an isolated **dv/dy** term, and a full **shear**
-combining ``dv/dx`` and ``du/dy`` together. The last of these — pure shear — is the
+Four simple motions an image series might carry: a rigid translation
+(**u**), a **rotation**, a vertical stretch alone (displacement gradient **dv/dy**),
+and a **shear** combining ``dv/dx`` and ``du/dy``. The last of these — pure shear — is the
 deformation used to build the example series below.
 
 The rest of these tutorials use one shared example: **five images of increasing
@@ -272,8 +272,7 @@ DIC solves are iterative: the same reference/target image pair gets re-sampled a
 sub-pixel positions thousands of times over the course of solving one mesh, and
 millions of times over a full sequence. Re-deriving an interpolant from raw pixels on
 every lookup would make that hopelessly slow, so ``Image`` does the expensive part —
-**once, up front, at load time** — and every subsequent lookup is then a cheap matrix
-multiply.
+**once, up front, at load time** — and every subsequent lookup is then a cheap sum.
 
 Image preprocessing
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -283,11 +282,15 @@ Loading an ``Image`` does three things:
 1. Converts to greyscale.
 2. Applies a mild **Gaussian blur** (σ = 1.1) — this suppresses pixel-level aliasing
    that would otherwise leak into the sub-pixel interpolation.
-3. Pre-computes the **bi-quintic B-spline coefficient matrix** (``qcqt``) — the DIC
-   solver needs intensities at arbitrary sub-pixel positions (e.g. x = 127.43); this
-   matrix lets any such lookup be evaluated as a small matrix multiply instead of
-   re-fitting a spline every time. The block for pixel (i, j) lives at
-   ``qcqt[i*6 : i*6+6, j*6 : j*6+6]``.
+3. Pre-computes the **bi-quintic B-spline coefficients** of the image (with a
+   ``border`` of padding round it, 20 px by default). The DIC solver needs
+   intensities, and their gradients, at arbitrary sub-pixel positions (e.g.
+   x = 127.43); with the coefficients ready, each lookup is a small sum over the
+   neighbouring 6 × 6 coefficients instead of a fresh spline fit. They stay
+   internal: nothing in Python reads them.
+
+``gp.Image(path, blur=True, border=20)``: ``blur=False`` skips step 2, and
+``border`` sets the padding (at least 3).
 
 .. code-block:: python
 
@@ -358,14 +361,19 @@ different types, both accessed through the same class via ``mask_type``:
      - ``reference_image``, ``boundary``, ``exclusions``
 
 .. tip::
-   Use ``"local"`` for ``Subset`` and ``Mesh`` (the default). Use ``"global"`` only when
-   you need pixel-level masking of the image itself.
+   Every ``Subset``, ``Mesh`` and ``Sequence`` needs a ``"local"`` mask. A
+   ``"global"`` mask is only ever passed to a single ``Subset``
+   (``global_mask=``); a ``Mesh`` builds its own from its regions.
 
 .. code-block:: python
 
-   # Local: reused as the template shape at every subset centre.
+   # Local: the same shape is used round every subset centre.
    mask_c = gp.Mask(mask_type="local", shape="circle", size=25)
    mask_s = gp.Mask(mask_type="local", shape="square", size=25)
+
+   print(mask_c.pixel_count)          # 1961 pixels in a circle of radius 25
+   print(mask_c.pixel_offsets[:3])    # each pixel's [x, y] offset from the centre
+   print(mask_c.binary.shape)         # (51, 51): 1 = used, 0 = not
 
 Local vs global — the difference
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -379,7 +387,7 @@ Local vs global — the difference
    :align: center
 
 A **local** mask is a small *shape* — just pixel offsets relative to wherever a
-subset ends up centred; the same ``Mask`` object is reused at every subset/node in a
+subset ends up centred; the same ``Mask`` object is reused at every subset in a
 mesh. A **global** mask is a *pre-computed binary image* the size of the whole
 photograph — every pixel is resolved once, up front, against a boundary polygon and
 any exclusions, rather than re-evaluated per subset.
@@ -520,14 +528,18 @@ Loading an image in the GUI
 .. note::
    A short screen recording of this workflow will be added here.
 
-``geopyv-gui`` (``cargo run -p geopyv-gui``) opens with the **Images** tab active:
+Run ``geopyv-gui`` (installed with the package; see :doc:`../gui`). It opens
+with the **Images** tab active:
 
 1. Click **Import** at the bottom of the left-hand file list.
-2. Pick one or more image files (``.jpg``/``.jpeg``/``.png``/``.tif``/``.tiff``) from
-   the native file dialog — they're copied into the project's image directory and
-   appear in the list.
+2. Pick one or more image files (``.png``/``.tif``/``.tiff``/``.bmp``, or the
+   lossy ``.jpg``/``.jpeg``) from the file dialog — they're copied into
+   the project's image directory and appear in the list.
 3. Click an entry in the list to select it — it's shown immediately in the central
    viewer.
+4. **Blur** and **Border** on the Images tab set how every image is loaded for
+   solving, as ``blur=`` and ``border=`` above; they are saved with the project
+   and apply to every Subset, Mesh and Sequence solved in it.
 
 Summary
 --------
@@ -540,7 +552,7 @@ Summary
    * - ``Image``
      - Always — wraps every photograph
    * - ``Mask(mask_type="local")``
-     - Passed to ``Subset``, ``Mesh``, ``Sequence`` as the subset template
+     - Passed to ``Subset``, ``Mesh``, ``Sequence`` as each subset's shape
    * - ``Mask(mask_type="global")``
      - When you need pixel-level masking of the image
    * - ``CircleRegion``

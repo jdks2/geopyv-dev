@@ -64,19 +64,20 @@ class Image:
         """
         ...
     @property
-    def blur(self) -> bool:
-        """Whether the Gaussian load blur was applied.
+    def path(self) -> typing.Optional[str]:
+        """File the image was loaded from, or ``None`` if built from pixel values.
         """
         ...
     @property
-    def path(self) -> typing.Optional[str]:
-        """File the image was loaded from, or ``None`` if built from pixel values.
+    def blur(self) -> bool:
+        """Whether the Gaussian load blur was applied.
         """
         ...
 
 
 class Mask:
-    """Subset mask.
+    """The pixels a subset uses (``"local"``: its shape round its centre) or
+    the pixels of an image in use (``"global"``: a boundary minus exclusions).
 
     Parameters
     ----------
@@ -87,8 +88,8 @@ class Mask:
         shape : str
             ``"circle"``, ``"square"``, or ``"semicircle"`` (half of a
             circle, keeping only the bottom half -- ``y_offset >= 0`` --
-            relative to each subset's own centre; a fixed-template
-            demonstration that changing the template shape alone can improve
+            relative to each subset's own centre; a fixed-mask
+            demonstration that changing the mask shape alone can improve
             performance at a discontinuity).
         size : int, optional
             Radius (circle/semicircle) or half-side-length (square) in
@@ -108,47 +109,6 @@ class Mask:
     >>> global_mask = Mask(mask_type="global", reference_image=image, boundary=boundary)
     """
     def __init__(self, mask_type, shape=..., size=..., reference_image=..., boundary=..., exclusions=...) -> None: ...
-    def mask(self, centre: typing.Sequence[float], mask: numpy.typing.NDArray[numpy.uint8]) -> None:
-        """Apply a binary image mask to a local mask, updating ``coords`` and ``m_n_px``.
-
-        Parameters
-        ----------
-        centre : array-like [x, y]
-            Centre coordinates (integer pixel).
-        mask : np.ndarray (H, W), dtype uint8
-            Binary image mask: 0 = inactive, 1 = active.
-        """
-        ...
-    @property
-    def m_n_px(self) -> typing.Optional[int]:
-        """Pixels remaining after the most recent :meth:`mask` call (local only).
-        """
-        ...
-    @property
-    def n_px(self) -> typing.Optional[int]:
-        """Number of active pixels (unmasked) for local masks; ``None`` for global.
-        """
-        ...
-    @property
-    def dimension(self) -> typing.Optional[str]:
-        """``"radius"`` (circle) or ``"length"`` (square) for local masks; ``None`` for global.
-        """
-        ...
-    @property
-    def mask_type(self) -> str:
-        """``"local"`` or ``"global"``.
-        """
-        ...
-    @property
-    def subset_mask(self) -> typing.Optional[numpy.typing.NDArray[numpy.int32]]:
-        """Binary subset mask ``((2*size+1), (2*size+1))`` for local masks; ``None`` for global.
-        """
-        ...
-    @property
-    def binary(self) -> typing.Optional[numpy.typing.NDArray[numpy.uint8]]:
-        """Binary image mask ``(H, W)`` for global masks; ``None`` for local.
-        """
-        ...
     @property
     def shape(self) -> typing.Optional[str]:
         """``"circle"``, ``"square"``, or ``"semicircle"`` for local masks; ``None`` for global.
@@ -160,8 +120,26 @@ class Mask:
         """
         ...
     @property
-    def coords(self) -> typing.Optional[numpy.typing.NDArray[numpy.float64]]:
-        """Pixel offset coordinates ``(n_px, 2)`` for local masks; ``None`` for global.
+    def mask_type(self) -> str:
+        """``"local"`` or ``"global"``.
+        """
+        ...
+    @property
+    def pixel_offsets(self) -> typing.Optional[numpy.typing.NDArray[numpy.float64]]:
+        """Each pixel's offset ``[x, y]`` from the subset centre,
+        ``(pixel_count, 2)``, for local masks; ``None`` for global.
+        """
+        ...
+    @property
+    def pixel_count(self) -> typing.Optional[int]:
+        """Number of pixels in a local mask; ``None`` for global.
+        """
+        ...
+    @property
+    def binary(self) -> numpy.typing.NDArray[numpy.uint8]:
+        """The mask as 0/1 pixels (1 = used): a local mask's
+        ``(2*size+1, 2*size+1)`` square round the subset centre, or a global
+        mask's whole image ``(H, W)``.
         """
         ...
 
@@ -192,8 +170,14 @@ class CircleRegion:
     """
     def __init__(self, centre, radius=..., *, vertex_spacing=..., tracking=..., region_mask_subsets=..., tracking_local_mask=...) -> None: ...
     @property
-    def tracking(self) -> str:
-        """``"flexible"``, ``"rigid"``, ``"static"`` or ``"defined"``.
+    def vertex_spacing(self) -> typing.Optional[float]:
+        """Distance between the polygon's vertices in px (at least 6
+        vertices). Default 20.
+        """
+        ...
+    @property
+    def centre(self) -> list[float]:
+        """Centre ``[x, y]`` in the first image.
         """
         ...
     @property
@@ -203,8 +187,8 @@ class CircleRegion:
         """
         ...
     @property
-    def centre(self) -> list[float]:
-        """Centre ``[x, y]`` in the first image.
+    def tracking_local_mask(self) -> Mask:
+        """The local Mask of the subset that registers a rigid region.
         """
         ...
     @property
@@ -213,14 +197,8 @@ class CircleRegion:
         """
         ...
     @property
-    def tracking_local_mask(self) -> Mask:
-        """The local Mask of the subset that registers a rigid region.
-        """
-        ...
-    @property
-    def vertex_spacing(self) -> typing.Optional[float]:
-        """Distance between the polygon's vertices in px (at least 6
-        vertices). Default 20.
+    def tracking(self) -> str:
+        """``"flexible"``, ``"rigid"``, ``"static"`` or ``"defined"``.
         """
         ...
     @property
@@ -253,16 +231,6 @@ class PathRegion:
     """
     def __init__(self, positions, *, centre=..., tracking=..., region_mask_subsets=..., tracking_local_mask=...) -> None: ...
     @property
-    def tracking(self) -> str:
-        """``"flexible"``, ``"rigid"``, ``"static"`` or ``"defined"``.
-        """
-        ...
-    @property
-    def centre(self) -> list[float]:
-        """Centre ``[x, y]`` in the first image.
-        """
-        ...
-    @property
     def tracking_local_mask(self) -> Mask:
         """The local Mask of the subset that registers a rigid region.
         """
@@ -271,6 +239,16 @@ class PathRegion:
     def region_mask_subsets(self) -> bool:
         """Whether the region's pixels are masked out of the subsets
         (outside a boundary, inside an exclusion).
+        """
+        ...
+    @property
+    def tracking(self) -> str:
+        """``"flexible"``, ``"rigid"``, ``"static"`` or ``"defined"``.
+        """
+        ...
+    @property
+    def centre(self) -> list[float]:
+        """Centre ``[x, y]`` in the first image.
         """
         ...
     @property
@@ -1317,22 +1295,6 @@ class Speckle:
         """
         ...
     @property
-    def progression_spacing(self) -> str:
-        """How it grows from 0 to 1: evenly (default), or log-spaced from
-        ``log_spacing_min`` (default 1e-5).
-        """
-        ...
-    @property
-    def image_dir(self) -> str:
-        """Folder the images are written to (created if needed).
-        """
-        ...
-    @property
-    def log_spacing_min(self) -> typing.Optional[float]:
-        """The log spacing's smallest step, or ``None`` with linear spacing.
-        """
-        ...
-    @property
     def rigid_grains(self) -> bool:
         """Whether the grains keep their shape (``Clay``: always).
         """
@@ -1343,30 +1305,20 @@ class Speckle:
         """
         ...
     @property
-    def deformation(self) -> typing.Any:
-        """The deformation, as a ``Uniform``, ``Rotation``, ``ShearBand`` or
-        ``CircularShear`` (with its origin).
-        """
-        ...
-    @property
     def extension(self) -> str:
         """``".png"`` (default), ``".tif"``, ``".tiff"``, ``".bmp"``, ``".jpg"``
         or ``".jpeg"`` (lossy; warns).
         """
         ...
     @property
-    def image_size(self) -> tuple[int, int]:
-        """``(width, height)``, px. Default ``(1001, 1001)``.
+    def deformation(self) -> typing.Any:
+        """The deformation, as a ``Uniform``, ``Rotation``, ``ShearBand`` or
+        ``CircularShear`` (with its origin).
         """
         ...
     @property
     def position_noise(self) -> float:
         """Standard deviation of random grain-position noise, px. Default 0.
-        """
-        ...
-    @property
-    def prefix(self) -> str:
-        """File name start: images are ``<prefix>_<i><extension>``.
         """
         ...
     @property
@@ -1381,6 +1333,21 @@ class Speckle:
         """
         ...
     @property
+    def image_dir(self) -> str:
+        """Folder the images are written to (created if needed).
+        """
+        ...
+    @property
+    def image_size(self) -> tuple[int, int]:
+        """``(width, height)``, px. Default ``(1001, 1001)``.
+        """
+        ...
+    @property
+    def prefix(self) -> str:
+        """File name start: images are ``<prefix>_<i><extension>``.
+        """
+        ...
+    @property
     def solved(self) -> bool:
         """Whether :meth:`solve` has run (or a solved object was loaded).
         """
@@ -1390,6 +1357,17 @@ class Speckle:
         """What grows across the images: the deformation (default; noise is
         at its full level in every image), or the noise (the full
         deformation in every image after the reference).
+        """
+        ...
+    @property
+    def progression_spacing(self) -> str:
+        """How it grows from 0 to 1: evenly (default), or log-spaced from
+        ``log_spacing_min`` (default 1e-5).
+        """
+        ...
+    @property
+    def log_spacing_min(self) -> typing.Optional[float]:
+        """The log spacing's smallest step, or ``None`` with linear spacing.
         """
         ...
 
@@ -1547,8 +1525,8 @@ class CameraModel:
         """
         ...
     @property
-    def units(self) -> str:
-        """Unit of object coordinates.
+    def intrinsic_matrix(self) -> numpy.typing.NDArray[numpy.float64]:
+        """The ``(3, 3)`` camera matrix (px).
         """
         ...
     @property
@@ -1557,8 +1535,8 @@ class CameraModel:
         """
         ...
     @property
-    def intrinsic_matrix(self) -> numpy.typing.NDArray[numpy.float64]:
-        """The ``(3, 3)`` camera matrix (px).
+    def units(self) -> str:
+        """Unit of object coordinates.
         """
         ...
     @property

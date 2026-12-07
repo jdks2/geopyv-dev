@@ -5,7 +5,6 @@ use numpy::{IntoPyArray, PyArray2};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::*;
-use numpy::PyArrayMethods;
 
 use geopyv_dev::{
     geometry::meshing::region_mask,
@@ -27,7 +26,8 @@ pub(crate) enum MaskInner {
 // PyMask
 // ---------------------------------------------------------------------------
 
-/// Subset mask.
+/// The pixels a subset uses (``"local"``: its shape round its centre) or
+/// the pixels of an image in use (``"global"``: a boundary minus exclusions).
 ///
 /// Parameters
 /// ----------
@@ -38,8 +38,8 @@ pub(crate) enum MaskInner {
 ///     shape : str
 ///         ``"circle"``, ``"square"``, or ``"semicircle"`` (half of a
 ///         circle, keeping only the bottom half -- ``y_offset >= 0`` --
-///         relative to each subset's own centre; a fixed-template
-///         demonstration that changing the template shape alone can improve
+///         relative to each subset's own centre; a fixed-mask
+///         demonstration that changing the mask shape alone can improve
 ///         performance at a discontinuity).
 ///     size : int, optional
 ///         Radius (circle/semicircle) or half-side-length (square) in
@@ -184,15 +184,6 @@ impl PyMask {
         }
     }
 
-    /// ``"radius"`` (circle) or ``"length"`` (square) for local masks; ``None`` for global.
-    #[getter]
-    fn dimension(&self) -> Option<&str> {
-        match &self.inner {
-            MaskInner::Local(lm) => Some(&lm.dimension),
-            MaskInner::Global { .. } => None,
-        }
-    }
-
     /// Radius / half-side-length in pixels for local masks; ``None`` for global.
     #[getter]
     fn size(&self) -> Option<usize> {
@@ -202,79 +193,43 @@ impl PyMask {
         }
     }
 
-    /// Number of active pixels (unmasked) for local masks; ``None`` for global.
+    /// Number of pixels in a local mask; ``None`` for global.
     #[getter]
-    fn n_px(&self) -> Option<usize> {
+    fn pixel_count(&self) -> Option<usize> {
         match &self.inner {
             MaskInner::Local(lm) => Some(lm.n_px),
             MaskInner::Global { .. } => None,
         }
     }
 
-    /// Pixel offset coordinates ``(n_px, 2)`` for local masks; ``None`` for global.
+    /// Each pixel's offset ``[x, y]`` from the subset centre,
+    /// ``(pixel_count, 2)``, for local masks; ``None`` for global.
     #[getter]
-    fn coords<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<f64>>> {
+    fn pixel_offsets<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<f64>>> {
         match &self.inner {
             MaskInner::Local(lm) => Some(lm.coords.clone().into_pyarray_bound(py)),
             MaskInner::Global { .. } => None,
         }
     }
 
-    /// Binary subset mask ``((2*size+1), (2*size+1))`` for local masks; ``None`` for global.
-    #[getter]
-    fn subset_mask<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<i32>>> {
-        match &self.inner {
-            MaskInner::Local(lm) => Some(lm.subset_mask.clone().into_pyarray_bound(py)),
-            MaskInner::Global { .. } => None,
-        }
-    }
-
-    /// Pixels remaining after the most recent :meth:`mask` call (local only).
-    #[getter]
-    fn m_n_px(&self) -> Option<usize> {
-        match &self.inner {
-            MaskInner::Local(lm) => lm.m_n_px,
-            MaskInner::Global { .. } => None,
-        }
-    }
-
     // -----------------------------------------------------------------------
-    // Global-mask getters (None for local masks)
+    // Both kinds
     // -----------------------------------------------------------------------
 
-    /// Binary image mask ``(H, W)`` for global masks; ``None`` for local.
+    /// The mask as 0/1 pixels (1 = used): a local mask's
+    /// ``(2*size+1, 2*size+1)`` square round the subset centre, or a global
+    /// mask's whole image ``(H, W)``.
     #[getter]
-    fn binary<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<u8>>> {
+    fn binary<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<u8>> {
         match &self.inner {
-            MaskInner::Global { binary } => Some(binary.clone().into_pyarray_bound(py)),
-            MaskInner::Local(_) => None,
+            MaskInner::Global { binary } => binary.clone().into_pyarray_bound(py),
+            MaskInner::Local(lm) => lm.subset_mask.mapv(|v| v as u8).into_pyarray_bound(py),
         }
     }
 
     // -----------------------------------------------------------------------
     // Methods
     // -----------------------------------------------------------------------
-
-    /// Apply a binary image mask to a local mask, updating ``coords`` and ``m_n_px``.
-    ///
-    /// Parameters
-    /// ----------
-    /// centre : array-like [x, y]
-    ///     Centre coordinates (integer pixel).
-    /// mask : np.ndarray (H, W), dtype uint8
-    ///     Binary image mask: 0 = inactive, 1 = active.
-    fn mask(&mut self, centre: [f64; 2], mask: Bound<'_, numpy::PyArray2<u8>>) -> PyResult<()> {
-        let mask = mask.try_readonly()?;
-        match &mut self.inner {
-            MaskInner::Local(lm) => {
-                lm.mask_update(centre, mask.as_array());
-                Ok(())
-            }
-            MaskInner::Global { .. } => Err(PyTypeError::new_err(
-                "mask() can only be called on local masks",
-            )),
-        }
-    }
 
     fn __repr__(&self) -> String {
         match &self.inner {

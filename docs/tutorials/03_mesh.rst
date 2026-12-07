@@ -80,7 +80,7 @@ Constructing a ``Mesh``
        target_image=g_img,
        element_size=(15.0, 70.0),         # (min, max) element edge length, px
        exclusions=[exclusion],            # optional holes in the mesh
-       mesh_order=2,                      # 1 = linear triangles; 2 = quadratic
+       mesh_order=1,                      # 1 = straight-sided triangles (default); 2 = curved
        time=0.4,                          # optional: seconds between the two images
    )
    print(f"{mesh.positions.shape[0]} subsets, {mesh.elements.shape[0]} elements")
@@ -133,32 +133,37 @@ How each subset may deform is a separate choice, ``subset_order`` in ``solve``
 Solve
 ------
 
-The solver does **not** correlate all subsets independently or in a simple sweep:
+The solver does **not** correlate all subsets independently. It grows the solution
+outward from a seed, always from where it is most confident, solving many subsets
+at once:
 
-1. **Seed subset** — the subset nearest ``seed_position`` is solved first, from the
-   caller's ``seed_displacement`` / ``seed_displacement_gradient`` (default zero),
-   against the stricter ``seed_min_c_zncc``.
-2. **Seed's neighbours** are solved next, each started from its own trusted
-   neighbourhood, and pushed onto a max-heap keyed by C_ZNCC.
-3. **Main loop:** pop the *best-scoring* unpropagated subset from the heap (not FIFO —
-   propagation always expands from wherever the solver is currently most confident),
-   solve its still-unsolved neighbours, and push those onto the heap. Each neighbour's
-   starting guess comes from a local least-squares affine (or quadratic, for
-   ``mesh_order=2``) field fit over its ≥3 trusted neighbours, or a Taylor projection
-   from its single best neighbour if it has only 1–2. If that first attempt falls
-   below ``min_c_zncc``, one retry is made from zero, keeping whichever result
-   scored higher.
-4. Repeat until the heap is empty — every reachable subset has a result.
+1. **Seed subset.** The subset nearest ``seed_position`` is solved first, from
+   ``seed_displacement`` / ``seed_displacement_gradient`` (default zero), against
+   the stricter ``seed_min_c_zncc``. It goes into a queue ordered by C_ZNCC.
+2. **A round.** The best subset in the queue is taken, together with every other
+   queued subset whose C_ZNCC is within 2 % of it (up to four per thread).
+3. **Their neighbours.** All still-unsolved neighbours of those subsets are solved
+   in parallel, in groups that share no element edge, so no subset is started
+   from a neighbour solved in the same group. Each starts from its solved
+   neighbours: with three or more, a least-squares fit of how their displacement
+   varies (a quadratic fit at ``subset_order=2`` with six or more); with one or
+   two, the best one's displacement and gradient projected across. Each is solved
+   once from that start.
+4. The newly solved subsets join the queue, and rounds repeat until the queue is
+   empty: every reachable subset has a result.
+
+``max_threads`` caps the number of threads (default: all). Solving again with
+the same settings gives the same result, and it agrees closely with solving
+strictly one best subset at a time.
 
 .. image:: /_static/img/mesh_solve_flow.png
-   :alt: Flow diagram of Mesh::solve. Seed subset solve, then seed neighbours solve,
-         feeding a loop that pops the best-C_ZNCC unpropagated subset from a max-heap
-         and solves its unsolved neighbours (least-squares field fit from trusted
-         neighbours, or Taylor projection, with a retry from zero on failure),
-         pushing newly solved neighbours back onto the heap until it empties. Then
-         a corrections pass, a quality gate that can fail the mesh, a compatibility
-         (Jacobian) check that can also fail it, and finally the assembled
-         MeshSolution.
+   :alt: Flow diagram of Mesh.solve. Seed subset solve, then a loop: take the best
+         queued subset and every other within 2 % of its C_ZNCC, solve their unsolved
+         neighbours in parallel (started from a least-squares fit of their solved
+         neighbours, or projected from the best one), and queue the newly solved
+         subsets, until the queue is empty. Then a corrections pass, a quality gate
+         that can fail the mesh, adaptive masking when asked for, a compatibility
+         (Jacobian) check that can also fail it, and the solved mesh.
    :width: 560px
    :align: center
 
@@ -168,7 +173,7 @@ The solver does **not** correlate all subsets independently or in a simple sweep
        local_mask,
        seed_position,
        seed_displacement=[0.0, 0.0],  # starting guess for the seed subset's [u, v]
-       subset_order=2,
+       subset_order=1,                # 0, 1 (default) or 2; see 02_subset
        min_c_zncc=0.75,
        seed_min_c_zncc=0.9,
        solver="icgn",
@@ -195,7 +200,7 @@ mesh, in two lanes, *before* deciding whether the solve as a whole succeeded:
   spatial discontinuity.
 
 After corrections, two checks can still fail the whole mesh (raise an error rather
-than return a partial result): every subset must reach ``min_c_zncc`` (unless a
+than return a partial result): every subset must converge and reach ``min_c_zncc`` (unless a
 ``Sequence`` was solved with ``accept_low_correlation=True`` — see
 :doc:`04_sequence`), and every element's deformation-gradient Jacobian determinant
 must stay positive (no folded-over elements).
@@ -315,22 +320,13 @@ A ``Sequence`` always uses its first two images as the still pair (see
    ``subset_order=2`` gives a warning and uses 1. ``mesh.displacement_second_gradients`` then
    holds the bend terms, zero wherever a subset stayed at order 1.
 
-**What it did.** ``mesh._seams`` holds the record: the plain results and subset
-positions, which subsets were flagged and sent on, each subset's action (``"nothing"``,
-``"order2"``, ``"cut"``, ``"cutorder2"``, ``"cut2"``) and its scores. The plots:
+**What it did.** Two plots show the record:
 
 .. code-block:: python
 
    mesh.inspect(seams="actions", sent=True)  # what was done where, cut lines, moves
    mesh.inspect(seams="scores")              # edge vs bending score, alarm and margin lines
    mesh.inspect(subset_index=i)              # one subset: its cut line(s) and masked side
-   mesh.contour("_noise")                    # each subset's noise level (px)
-   mesh.contour("_still_mismatch")           # frame 0-1 neighbour mismatch (px; still pair only)
-   mesh.contour("_correction")               # how far the correction moved u (px)
-
-The three underscored quantities are development diagnostics, not part of the
-public API. ``_still_mismatch`` is the check that the still frame really was still: it should
-look like noise everywhere.
 
 Building, solving, and inspecting a mesh in the GUI
 --------------------------------------------------------
@@ -347,7 +343,7 @@ Building, solving, and inspecting a mesh in the GUI
    bounds and the mesh order.
 4. In **Solver**, choose the solver, subset order, max update norm, max iterations
    and min C_ZNCC. **Subset adaptivity** turns on adaptive masking (the order is
-   then fixed at 1); **Still pair** picks a still frame from the image list, or
+   then fixed at 1); **Still pair** picks a still image from the image list, or
    leaves the noise to be estimated near the seed. **Rigid grains** is the
    ``rigid_grains`` option. Hover over any label for what it sets.
 5. In **Define Region**, pick a drawing mode (Rectangular / Circular / Free), then

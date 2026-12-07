@@ -16,8 +16,8 @@ pub fn tip(label: &str) -> &'static str {
         }
         "Solver:" => "solver: inverse compositional (icgn, default) or forward additive (fagn) Gauss-Newton",
         "Subset order:" => {
-            "subset_order: how each subset may deform. 0 = translation only, 1 = also \
-             stretch, shear and rotate (default), 2 = also bend"
+            "subset_order: how each subset may deform. 1 = translate, stretch, shear and \
+             rotate (default), 2 = also bend. (Python also offers 0, translation only)"
         }
         "Max update norm:" => "max_update_norm: a subset has converged when an update is smaller than this. Default 1e-5",
         "Max iterations:" => "max_iterations: iteration limit per subset. Default 50",

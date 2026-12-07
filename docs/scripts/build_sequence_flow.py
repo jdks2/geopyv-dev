@@ -27,13 +27,14 @@ def build():
     cx = 5.2
 
     box(ax, (cx, 24), 7.2, 1.1, "Start: reference = image 0, target = image 1")
-    b_mesh = box(ax, (cx, 21.7), 7.6, 2.3,
+    b_mesh = box(ax, (cx, 21.65), 7.6, 2.9,
                  "Mesh.solve(reference, target)\n"
-                 "(the reliability-guided solve of 03_mesh.rst;\n"
-                 "warm_start=\"temporal\": subsets start from their history)\n"
-                 "same mesh while the reference is unchanged;\n"
-                 "at a reference update a fresh mesh over the tracked\n"
-                 "region (or the subsets carried forward)",
+                 "warm_start=\"temporal\": every subset starts from its own history,\n"
+                 "all solved at once; any that fail are solved from those that didn't\n"
+                 "(\"spatial\", the first pair, or after a reference update:\n"
+                 "the layered reliability-guided solve of 03_mesh.rst)\n"
+                 "same mesh while the reference is unchanged; at a reference update\n"
+                 "a fresh mesh over the tracked region (or the subsets carried forward)",
                  color=LOOP_COLOR)
     d_ok = diamond(ax, (cx, 18.6), 5.4, 1.7, "Pair solved?\n(\"residual\": and its residual\nwithin 1.5× the still pair's)")
 
@@ -64,8 +65,8 @@ def build():
                       color=LOOP_COLOR)
 
     # main spine: init -> mesh -> ok?
-    arrow(ax, (cx, 23.45), (cx, 22.85))
-    arrow(ax, (cx, 20.55), (cx, 19.45))
+    arrow(ax, (cx, 23.45), (cx, 23.12))
+    arrow(ax, (cx, 20.2), (cx, 19.45))
 
     # yes -> sequential branch
     arrow(ax, (d_ok[0] - d_ok[2] / 2, 18.6), (d_seq[0], 16.75), text="yes", text_dx=0.15)

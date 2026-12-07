@@ -14,18 +14,18 @@ Construct
 .. autoclass:: Speckle
    :no-members:
 
+.. autoproperty:: Speckle.extension
+.. autoproperty:: Speckle.n_images
+.. autoproperty:: Speckle.image_dir
+.. autoproperty:: Speckle.progression_spacing
 .. autoproperty:: Speckle.log_spacing_min
 .. autoproperty:: Speckle.material
-.. autoproperty:: Speckle.extension
-.. autoproperty:: Speckle.progression_spacing
+.. autoproperty:: Speckle.prefix
 .. autoproperty:: Speckle.image_size
 .. autoproperty:: Speckle.progression
-.. autoproperty:: Speckle.position_noise
-.. autoproperty:: Speckle.n_images
-.. autoproperty:: Speckle.deformation
-.. autoproperty:: Speckle.image_dir
 .. autoproperty:: Speckle.intensity_noise
-.. autoproperty:: Speckle.prefix
+.. autoproperty:: Speckle.deformation
+.. autoproperty:: Speckle.position_noise
 
 Solve
 ~~~~~
@@ -39,8 +39,8 @@ Results
 .. automethod:: Speckle.displacement
 .. automethod:: Speckle.displacement_gradient
 .. automethod:: Speckle.grains_at
-.. autoproperty:: Speckle.solved
 .. autoproperty:: Speckle.rigid_grains
+.. autoproperty:: Speckle.solved
 
 Sand
 ----
@@ -53,25 +53,25 @@ Construct
 .. autoclass:: Sand
    :no-members:
 
-.. autoproperty:: Sand.grain_dome
 .. autoproperty:: Sand.aspect_ratio
-.. autoproperty:: Sand.matrix_spread
-.. autoproperty:: Sand.grain_texture
-.. autoproperty:: Sand.grain_rim
-.. autoproperty:: Sand.depth_layers
-.. autoproperty:: Sand.aspect_ratio_std
-.. autoproperty:: Sand.rigid_grains
-.. autoproperty:: Sand.artificial_seeding_brightness
-.. autoproperty:: Sand.particle_size_distribution
-.. autoproperty:: Sand.grain_texture_size
-.. autoproperty:: Sand.grain_sizes
-.. autoproperty:: Sand.matrix_brightness
 .. autoproperty:: Sand.artificial_seeding_ratio
-.. autoproperty:: Sand.lens_blur
+.. autoproperty:: Sand.artificial_seeding_brightness
+.. autoproperty:: Sand.grain_rim
+.. autoproperty:: Sand.grain_texture_size
+.. autoproperty:: Sand.rigid_grains
+.. autoproperty:: Sand.grain_sizes
 .. autoproperty:: Sand.artificial_seeding_spread
 .. autoproperty:: Sand.grain_tilt
+.. autoproperty:: Sand.lens_blur
 .. autoproperty:: Sand.d_p
 .. autoproperty:: Sand.outline_report
+.. autoproperty:: Sand.matrix_brightness
+.. autoproperty:: Sand.aspect_ratio_std
+.. autoproperty:: Sand.matrix_spread
+.. autoproperty:: Sand.particle_size_distribution
+.. autoproperty:: Sand.grain_dome
+.. autoproperty:: Sand.grain_texture
+.. autoproperty:: Sand.depth_layers
 
 Clay
 ----
@@ -84,24 +84,24 @@ Construct
 .. autoclass:: Clay
    :no-members:
 
-.. autoproperty:: Clay.grain_rim
-.. autoproperty:: Clay.artificial_seeding_ratio
-.. autoproperty:: Clay.aspect_ratio
-.. autoproperty:: Clay.grain_texture_size
-.. autoproperty:: Clay.matrix_spread
-.. autoproperty:: Clay.grain_tilt
+.. autoproperty:: Clay.outline_report
+.. autoproperty:: Clay.particle_size_distribution
 .. autoproperty:: Clay.artificial_seeding_brightness
 .. autoproperty:: Clay.d_p
-.. autoproperty:: Clay.matrix_brightness
+.. autoproperty:: Clay.matrix_spread
 .. autoproperty:: Clay.grain_sizes
-.. autoproperty:: Clay.aspect_ratio_std
-.. autoproperty:: Clay.artificial_seeding_spread
-.. autoproperty:: Clay.outline_report
-.. autoproperty:: Clay.lens_blur
 .. autoproperty:: Clay.grain_dome
-.. autoproperty:: Clay.grain_texture
-.. autoproperty:: Clay.particle_size_distribution
 .. autoproperty:: Clay.matrix_pattern_size
+.. autoproperty:: Clay.artificial_seeding_spread
+.. autoproperty:: Clay.aspect_ratio
+.. autoproperty:: Clay.matrix_brightness
+.. autoproperty:: Clay.artificial_seeding_ratio
+.. autoproperty:: Clay.grain_texture
+.. autoproperty:: Clay.lens_blur
+.. autoproperty:: Clay.grain_tilt
+.. autoproperty:: Clay.aspect_ratio_std
+.. autoproperty:: Clay.grain_texture_size
+.. autoproperty:: Clay.grain_rim
 
 Synthetic
 ---------
@@ -114,13 +114,13 @@ Construct
 .. autoclass:: Synthetic
    :no-members:
 
-.. autoproperty:: Synthetic.grain_shape
-.. autoproperty:: Synthetic.grain_rotation
-.. autoproperty:: Synthetic.grain_overlap
-.. autoproperty:: Synthetic.aspect_ratio
-.. autoproperty:: Synthetic.grain_radius
 .. autoproperty:: Synthetic.rigid_grains
+.. autoproperty:: Synthetic.grain_shape
+.. autoproperty:: Synthetic.grain_overlap
 .. autoproperty:: Synthetic.n_grains
+.. autoproperty:: Synthetic.aspect_ratio
+.. autoproperty:: Synthetic.grain_rotation
+.. autoproperty:: Synthetic.grain_radius
 
 Plots
 ~~~~~
@@ -138,10 +138,10 @@ Construct
 .. autoclass:: Uniform
    :no-members:
 
-.. autoproperty:: Uniform.displacement
 .. autoproperty:: Uniform.displacement_second_gradient
-.. autoproperty:: Uniform.origin
+.. autoproperty:: Uniform.displacement
 .. autoproperty:: Uniform.displacement_gradient
+.. autoproperty:: Uniform.origin
 
 Rotation
 --------
@@ -168,11 +168,11 @@ Construct
 .. autoclass:: ShearBand
    :no-members:
 
+.. autoproperty:: ShearBand.width
+.. autoproperty:: ShearBand.corner_length
 .. autoproperty:: ShearBand.profile
 .. autoproperty:: ShearBand.nominal_shear_strain
-.. autoproperty:: ShearBand.corner_length
 .. autoproperty:: ShearBand.origin
-.. autoproperty:: ShearBand.width
 
 CircularShear
 -------------
@@ -185,8 +185,8 @@ Construct
 .. autoclass:: CircularShear
    :no-members:
 
-.. autoproperty:: CircularShear.angle
-.. autoproperty:: CircularShear.corner_length
-.. autoproperty:: CircularShear.outer_radius
-.. autoproperty:: CircularShear.origin
 .. autoproperty:: CircularShear.inner_radius
+.. autoproperty:: CircularShear.outer_radius
+.. autoproperty:: CircularShear.angle
+.. autoproperty:: CircularShear.origin
+.. autoproperty:: CircularShear.corner_length

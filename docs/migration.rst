@@ -161,6 +161,11 @@ Images, masks and regions
      - ``reference_image``, ``target_image``, ``reference_image_path``, ``target_image_path``
    * - ``Mask(mask_type="global", f_img=)``
      - ``Mask(mask_type="global", reference_image=)``
+   * - ``Mask.n_px``, ``Mask.coords``, ``Mask.subset_mask``
+     - ``Mask.pixel_count``, ``Mask.pixel_offsets``, ``Mask.binary`` (0.3.1; ``binary``
+       is now a local mask's square too, not only a global mask's image)
+   * - ``Mask.dimension``, ``Mask.m_n_px``, ``Mask.mask()``
+     - removed in 0.3.1 (``shape`` says circle or square; subsets apply masks themselves)
    * - template (``template_shape``, ``template_size``, ``template_mask``)
      - ``local_mask`` (a ``Mask`` with ``.shape`` and ``.size``)
    * - ``template_sizes``, ``template_n_px``

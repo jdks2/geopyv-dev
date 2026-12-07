@@ -15,7 +15,7 @@ Setup
 ------
 
 Continuing with the canonical shear series (:doc:`01_images_and_masks`) — now
-using the full 5-frame series rather than just the first/last frame:
+using the full 5-image series rather than just the first and last image:
 
 .. code-block:: python
 
@@ -39,7 +39,6 @@ Constructing a ``Sequence``
        boundary=boundary,
        target_number_subsets=80,
        element_size=(15.0, 70.0),
-       mesh_order=2,
        time=0.1,                        # images taken at 10 Hz — see below
    )
 
@@ -106,7 +105,7 @@ deformed *so far*. Push it far enough and elements skew, and eventually fold ove
 .. image:: /_static/gifs/sequence_distortion.gif
    :alt: The same fixed triangulation, generated once from a shear-band image
          series, replayed at each image's accumulated subset positions. The interior
-         mesh visibly skews into a parallelogram-like shear band across frames,
+         mesh visibly skews into a parallelogram-like shear band across the images,
          and the worst element angle drops, even though every underlying
          correlation stayed above 0.998 C_ZNCC — this is a geometry problem, not
          a correlation one.
@@ -235,7 +234,7 @@ Solving
    sequence.solve(
        local_mask,
        seed_position,
-       subset_order=2,
+       subset_order=1,
        min_c_zncc=0.75,
        seed_min_c_zncc=0.9,
        solver="icgn",
@@ -319,10 +318,36 @@ Adaptive masking
 masking (:doc:`03_mesh`) to every pair. The **first two images are taken as a still
 pair**: recording should start before anything moves (small rigid camera movement
 is fine). That first pair is solved plainly and only supplies the camera noise; every
-later pair is screened against it, including after a reference update. Each pair's
-``mesh_at(i)._seams`` holds its record, and ``sequence.contour(...)`` /
-``sequence.inspect(...)`` take the same adaptive quantities and options as a
-``Mesh``. In the GUI, **Subset adaptivity** in the Solver section does the same.
+later pair is screened against it, including after a reference update.
+``sequence.inspect(...)`` takes the same ``seams=`` options as a ``Mesh``, and
+``sequence.mesh_at(i).inspect(seams="actions")`` shows what was done in pair *i*. In the GUI, **Subset adaptivity** in the Solver section does the same.
+
+Solving a sequence in the GUI
+-------------------------------
+
+.. note::
+   A short screen recording of this workflow will be added here.
+
+1. Switch to the **Sequences** tab and click **New**.
+2. Under **Sequence**, give the first and last image (**Start (1-based)**,
+   **End (1-based)**, counting the project's images from 1), and the time between
+   images in **Timing**, as for a mesh.
+3. **Mesh Generation**, **Local mask** and **Solver** are those of the Meshes tab
+   (:doc:`03_mesh`), including **Subset adaptivity**; a sequence uses its first two
+   images as the still pair, so there is no still-pair choice.
+4. **Sequence Options** holds the arguments above: **Reference updating**
+   (Correlation / Every / Residual, with **Camera noise** for Residual), **Warm
+   start** (Temporal / Spatial), **Reference update subset regeneration** and
+   **Accept low correlation**.
+5. In **Define Region**, draw the boundary, any exclusions and the seed on the
+   first image as in the Meshes tab. Each drawn region has a **tracking** choice
+   (flexible, rigid or static; default flexible), and drawn exclusions mask their
+   pixels out of the subsets.
+6. Click **Run**. Once solved, step through the pairs with the arrow buttons, or
+   play them at **Speed**; **Plot Type** picks ``u``, ``v``,
+   ``displacement_magnitude``, ``c_zncc`` or ``update_norms``, **Frame** draws over
+   the reference or the target image, and **Units** picks pixels or a calibration.
+   **Export PNG** and **Export CSV** save the current view.
 
 Key takeaways
 --------------

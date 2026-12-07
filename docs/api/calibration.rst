@@ -60,8 +60,8 @@ Construct
 .. autoclass:: CameraModel
    :no-members:
 
-.. autoproperty:: CameraModel.units
 .. autoproperty:: CameraModel.intrinsic_matrix
+.. autoproperty:: CameraModel.units
 .. autoproperty:: CameraModel.distortion_coefficients
 .. autoproperty:: CameraModel.surface
 

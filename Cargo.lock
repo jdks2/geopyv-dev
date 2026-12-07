@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "geopyv-dev"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bincode",
  "image",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "geopyv-dev-python"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "geopyv-dev",
  "geopyv-gui",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "geopyv-gui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "dirs",
  "eframe",

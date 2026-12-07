@@ -14,10 +14,10 @@ Construct
 .. autoclass:: Image
    :no-members:
 
-.. autoproperty:: Image.path
 .. autoproperty:: Image.border
 .. autoproperty:: Image.blur
 .. autoproperty:: Image.pixel_intensities
+.. autoproperty:: Image.path
 
 Mask
 ----
@@ -30,17 +30,13 @@ Construct
 .. autoclass:: Mask
    :no-members:
 
-.. autoproperty:: Mask.mask_type
 .. autoproperty:: Mask.size
 .. autoproperty:: Mask.shape
+.. autoproperty:: Mask.mask_type
 
 Results
 ~~~~~~~
 
-.. automethod:: Mask.mask
-.. autoproperty:: Mask.n_px
-.. autoproperty:: Mask.coords
+.. autoproperty:: Mask.pixel_offsets
 .. autoproperty:: Mask.binary
-.. autoproperty:: Mask.dimension
-.. autoproperty:: Mask.subset_mask
-.. autoproperty:: Mask.m_n_px
+.. autoproperty:: Mask.pixel_count

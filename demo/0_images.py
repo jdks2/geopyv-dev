@@ -89,8 +89,8 @@ print("shape is used at every point measured. shape is \"circle\" (size = radius
 print('or "square" (size = half-width), in px.')
 mask_c = gp.Mask(mask_type="local", shape="circle", size=30)
 mask_s = gp.Mask(mask_type="local", shape="square", size=30)
-print(f"  {mask_c}: {mask_c.n_px} pixels")
-print(f"  {mask_s}: {mask_s.n_px} pixels")
+print(f"  {mask_c}: {mask_c.pixel_count} pixels")
+print(f"  {mask_s}: {mask_s.pixel_count} pixels")
 
 # ---------------------------------------------------------------------------
 # 4. Regions: the boundary and exclusions

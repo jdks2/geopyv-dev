@@ -2,12 +2,12 @@
 =====================================
 
 .. image:: /_static/gifs/intro_hero.gif
-   :alt: Looping animation — a speckle pattern; a subset fixed on a node of the
-         real DIC mesh, its template morphing from a square to a circle and
+   :alt: Looping animation — a speckle pattern; a subset fixed at one subset position of the
+         real DIC mesh, its local mask morphing from a square to a circle and
          shrinking; the camera zooming out as the surrounding mesh grows outward
-         from that same node along its real triangulation; the mesh deforming
+         from that same subset along its real triangulation; the mesh deforming
          under shear with a u-displacement contour drawn over the still-visible
-         deforming speckle pattern, a red particle already tracing that node's
+         deforming speckle pattern, a red particle already tracing that subset's
          path as the contour deflects; the deformation handing off from shear to
          rotation while the mesh fades; a slide across to the particle's strain
          history and a subset-inspect crop; and a fade back to the speckle pattern.
@@ -80,7 +80,7 @@ Tutorial map
      - ``Field`` — full-field strain-path tracking
    * - **07**
      - ``Validation`` — proving accuracy
-   * - **06** 
+   * - **08**
      - ``Calibration`` — from image to reality
 
 .. note::
@@ -120,9 +120,10 @@ for ``matplotlib``.
 .. code-block:: python
 
    import matplotlib.pyplot as plt
+   import numpy as np
    import geopyv_dev as gp
 
-   mesh = gp.load() # Point to a mesh you've run! 
+   mesh = gp.load("data/mesh.pyv")  # a mesh you've solved and saved
 
    fig, (ax1, ax2) = plt.subplots(1, 2)
    mesh.contour(

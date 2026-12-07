@@ -14,11 +14,11 @@ Construct
 .. autoclass:: PathRegion
    :no-members:
 
-.. autoproperty:: PathRegion.centre
-.. autoproperty:: PathRegion.tracking
-.. autoproperty:: PathRegion.tracking_local_mask
-.. autoproperty:: PathRegion.region_mask_subsets
 .. autoproperty:: PathRegion.positions
+.. autoproperty:: PathRegion.region_mask_subsets
+.. autoproperty:: PathRegion.tracking_local_mask
+.. autoproperty:: PathRegion.tracking
+.. autoproperty:: PathRegion.centre
 
 CircleRegion
 ------------
@@ -31,12 +31,12 @@ Construct
 .. autoclass:: CircleRegion
    :no-members:
 
-.. autoproperty:: CircleRegion.radius
-.. autoproperty:: CircleRegion.vertex_spacing
-.. autoproperty:: CircleRegion.tracking
-.. autoproperty:: CircleRegion.tracking_local_mask
-.. autoproperty:: CircleRegion.centre
 .. autoproperty:: CircleRegion.region_mask_subsets
+.. autoproperty:: CircleRegion.centre
+.. autoproperty:: CircleRegion.tracking_local_mask
+.. autoproperty:: CircleRegion.vertex_spacing
+.. autoproperty:: CircleRegion.radius
+.. autoproperty:: CircleRegion.tracking
 
 Results
 ~~~~~~~

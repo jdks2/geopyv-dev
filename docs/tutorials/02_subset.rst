@@ -2,14 +2,14 @@
 ========================================
 
 A ``Subset`` is a small patch of pixels centred on a point in the
-reference image providing a sample of deformation. Defined by a coordinate
-and a local mask (or template), the PIV/DIC solver finds the **warp parameters**
-that best deform this patch to match the same region in the target image,
-spotting the difference between the two.
+reference image providing a sample of deformation. Defined by a position
+and a local mask, the PIV/DIC solver finds the **displacement and displacement
+gradient** that best deform this patch to match the same region in the target
+image, spotting the difference between the two.
 
 .. image:: /_static/img/c2_subset.png
-   :alt: A 2x3 grid of subset template crops from a speckle image — top row
-         circular templates, bottom row square templates, each column a
+   :alt: A 2x3 grid of subsets cropped from a speckle image — top row
+         circular local masks, bottom row square ones, each column a
          larger size than the last.
    :width: 480px
    :align: center
@@ -17,28 +17,28 @@ spotting the difference between the two.
 Setup
 ------
 
-A ``Subset`` is defined by four things:
+A ``Subset`` is defined by:
 
 .. list-table::
    :header-rows: 1
 
    * - Input
      - Meaning
-   * - Coordinate
-     - The ``[x, y]`` centre of the subset in the reference image
-   * - Local mask (template)
-     - A ``Mask(mask_type="local", ...)`` object defining the patch shape —
-       ``"circle"`` or ``"square"`` (see :doc:`01_images_and_masks`)
-   * - Size
-     - The patch's radius (circle) or half-width (square), set on the
-       ``local_mask`` itself
-   * - Order
-     - ``subset_order`` — 0 (translation), 1 (affine), or 2 (quadratic); how
-       complex a warp the solver is allowed to fit (see *The warp function*,
-       below). Default ``1``.
+   * - ``position``
+     - The ``[x, y]`` centre of the subset in the reference image, px
+   * - ``local_mask``
+     - A ``Mask(mask_type="local", ...)`` giving the patch's shape
+       (``"circle"`` or ``"square"``) and ``size`` (radius, or half the side);
+       see :doc:`01_images_and_masks`
+   * - ``reference_image``, ``target_image``
+     - The two ``Image``\ s: the subset is defined in the first and found in the second
+   * - ``subset_order``
+     - 0 (translation), 1 (also stretch, shear and rotation) or 2 (also bending);
+       how complex a deformation the solver may fit (see *Displacement and its
+       gradients*, below). Default ``1``.
 
 .. image:: /_static/gifs/subset_shape_order.gif
-   :alt: A circle and a square subset template growing and shrinking, then fixed
+   :alt: A circle and a square subset growing and shrinking, then fixed
          in place and wiggling to show 0th-order (rigid), 1st-order (affine —
          ellipse/parallelogram), and 2nd-order (curved, banana-bend) deformation.
    :width: 480px
@@ -55,10 +55,12 @@ Using the shear series generated in :doc:`01_images_and_masks`:
    g_img = gp.Image(path="images/shear/shear_4.jpg")
 
    local_mask = gp.Mask(mask_type="local", shape="circle", size=25)
-   coord = [500.0, 500.0]
+   position = [500.0, 500.0]
 
-Nothing has been solved yet — Setup only gathers the ingredients above; a
-``Subset`` isn't actually created until *Solve*, below.
+   subset = gp.Subset(position, local_mask, f_img, g_img, subset_order=1)
+
+Nothing has been solved yet: the subset holds its reference pixels, ready for
+``solve()`` (below).
 
 Image quality: is this a good place to put a subset?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -77,7 +79,7 @@ the wrong answer).
    :width: 720px
    :align: center
 
-Two metrics are available on every ``Subset``, before solving:
+Every ``Subset`` has, before solving:
 
 .. list-table::
    :header-rows: 1
@@ -85,13 +87,16 @@ Two metrics are available on every ``Subset``, before solving:
    * - Attribute
      - Meaning
      - Guidance
-   * - ``sigma_intensity``
-     - Standard deviation of pixel intensity within the template
+   * - ``pixel_intensity_std``
+     - Standard deviation of the pixel intensities inside the local mask
      - Healthy texture is typically **> 15–20**; near 0 means a flat patch
-   * - ``sssig``
-     - Sum of squared intensity gradients (SSSIG)
-     - Healthy texture is typically **> 1e5**; low values mean weak/no gradient
-       for the solver to key on
+   * - ``pixel_count``
+     - Number of pixels the subset uses
+     - Fewer than the full mask where a region masks some out
+
+``subset.inspect()`` also shows the sum of squared intensity gradients (SSSIG):
+healthy texture is typically **> 1e5**; low values leave the solver little
+gradient to key on.
 
 .. code-block:: python
 
@@ -108,41 +113,41 @@ Two metrics are available on every ``Subset``, before solving:
 
    for name, sub in [("good", good_sub), ("poor", poor_sub)]:
        print(f"{name}: pixel_intensity_std={sub.pixel_intensity_std:.2f}")
-       sub.inspect()   # shows the template crop with these values annotated
+       sub.inspect()   # shows the subset's pixels with these values annotated
 
-Both metrics are cheap to compute from the reference image alone — check them
+They are cheap to compute from the reference image alone — check them
 before committing to a solve, especially for subsets placed automatically (e.g.
 by a ``Mesh``) rather than hand-picked.
 
-The warp function
--------------------
+Displacement and its gradients
+---------------------------------
 
-The DIC solver describes how a subset deforms using a **warp vector** ``p``. For
-**order 0** (translation only, 2 parameters)::
+The solver describes how a subset deforms by its **displacement** at the centre
+and how that displacement changes across the subset. With Δx = x − x₀ and
+Δy = y − y₀ the offsets from the centre (x₀, y₀):
 
-   u(x,y) = p[0]
-   v(x,y) = p[1]
+- **Order 0** (translation only): ``u(x, y) = u₀``, ``v(x, y) = v₀``.
+- **Order 1** (default) adds the **displacement gradient**::
 
-For **order 1** (affine, 6 parameters)::
+     u(x,y) = u₀ + du/dx·Δx + du/dy·Δy
+     v(x,y) = v₀ + dv/dx·Δx + dv/dy·Δy
 
-   u(x,y) = p[0] + p[2]·Δx + p[4]·Δy
-   v(x,y) = p[1] + p[3]·Δx + p[5]·Δy
+- **Order 2** adds the **second gradient** (d²u/dx², d²u/dxdy, d²u/dy² and the
+  same for v), so the subset can bend.
 
-where Δx = x − x₀, Δy = y − y₀ (offsets from the subset centre x₀, y₀). So
-``p[0]`` = u-displacement, ``p[1]`` = v-displacement, ``p[2]`` = du/dx,
-``p[3]`` = dv/dx, ``p[4]`` = du/dy, ``p[5]`` = dv/dy.
+After solving, ``subset.displacement`` is ``[u₀, v₀]``,
+``subset.displacement_gradient`` is the 2×2 array ``[[du/dx, du/dy], [dv/dx,
+dv/dy]]`` (``[i][j] = du_i/dx_j``) and ``subset.displacement_second_gradient`` holds
+the order-2 terms (zero below order 2).
 
-For **order 2** (quadratic, 12 parameters), six second-order terms
-(``p[6..11]``) are added. Most analyses use order 1 for ``Subset`` and order 2
-for ``Mesh``/``Sequence``; order 0 is mainly useful as a deliberately
-under-specified baseline, e.g. for warp-adequacy diagnostics that compare a
-solve's residual against the modes a lower order couldn't fit.
+Order 1 is the default and the usual choice; subset adaptivity (below) needs it,
+and adds order 2 only where a subset bends. Order 2 everywhere suits smoothly
+curving deformation across each subset. Order 0 fits translation only.
 
 Solve
 ------
 
-``solve()`` takes five inputs, all optional except the choice is yours to make
-explicit:
+``solve()`` takes only settings, all optional:
 
 .. list-table::
    :header-rows: 1
@@ -169,16 +174,16 @@ explicit:
    * - ``min_c_zncc``
      - Minimum ``C_ZNCC`` for the result to be accepted as a match
      - ``0.75``
+   * - ``subset_adaptivity``
+     - Look for a band edge or bend across the subset and correct for it (below)
+     - ``False``
+   * - ``rigid_grains``
+     - The speckles are rigid grains that keep their shape, not painted speckle;
+       the reference is corrected for the mismatch this leaves
+     - ``False``
 
 .. code-block:: python
 
-   subset = gp.Subset(
-       position        = position,      # centre of the subset in the reference image
-       local_mask      = local_mask,    # a local Mask object defining the patch shape
-       reference_image = f_img,
-       target_image    = g_img,
-       subset_order    = 1,             # 1 (affine) or 2 (quadratic)
-   )
    subset.solve(
        initial_displacement = None,     # starting guess [u, v]; None -> zero
        solver               = "icgn",   # "icgn" or "fagn"
@@ -194,7 +199,7 @@ explicit:
    print(f"iters  : {subset.iterations}")
    print(f"converged : {subset.converged}")
 
-``solve()`` is non-destructive to the images — you can create many subsets from the same pair.
+``solve()`` leaves the images unchanged, so many subsets can share the same pair.
 
 Results
 --------
@@ -235,7 +240,7 @@ criterion was satisfied. Both dashed reference lines are drawn directly on the
 convergence plot below, precisely because they're the pass/fail lines a real
 solve is judged against.
 
-``subset.inspect()`` shows the solved template with its quality metrics
+``subset.inspect()`` shows the solved subset with its quality metrics
 annotated, and ``subset.convergence()`` plots ``history`` against both
 thresholds above. Following the axes convention from :doc:`00_introduction`'s
 *General approaches*, you can let either create its own figure, or hand it an
@@ -275,11 +280,12 @@ Selecting and solving a subset in the GUI
 
 1. Switch to the **Subsets** tab and click **New**.
 2. Name the subset, and pick reference/target images from the dropdowns.
-3. Choose a template shape (circle/square) and size, and a solver
-   configuration (ICGN/FAGN, order 1/2, max norm, max iterations, ZNCC
-   tolerance), and **Masking: Uniform/Adaptive**. After an adaptive solve the
-   results list the action taken, any move and any flags, and the viewer draws
-   the cut line(s) in red with the masked side shaded grey.
+3. Choose the local mask's **Shape** (circle/square) and **Size** (radius or half
+   side, px), and the solver settings: **Solver** (ICGN/FAGN), **Subset order**
+   (1/2), **Max update norm**, **Max iterations**, **Min C_ZNCC**, **Subset
+   adaptivity** and **Rigid grains**. Hover over any label for what it sets. After
+   an adaptive solve the results list the action taken, any move and any flags,
+   and the viewer draws the cut line(s) in red with the masked side shaded grey.
 4. Click on the reference image in the viewer to place the subset centre.
 5. Click **Run** to solve.
 6. Once solved, switch between the **Displacement**, **Inspect**, and

@@ -29,8 +29,8 @@ class Uniform:
         """
         ...
     @property
-    def displacement_second_gradient(self) -> typing.Optional[list[list[list[float]]]]:
-        """``[i][j][k] = d2u_i / dx_j dx_k`` (symmetric in ``j``, ``k``).
+    def displacement_gradient(self) -> list[list[float]]:
+        """``[[du/dx, du/dy], [dv/dx, dv/dy]]``. Default zero.
         """
         ...
     @property
@@ -39,8 +39,8 @@ class Uniform:
         """
         ...
     @property
-    def displacement_gradient(self) -> list[list[float]]:
-        """``[[du/dx, du/dy], [dv/dx, dv/dy]]``. Default zero.
+    def displacement_second_gradient(self) -> typing.Optional[list[list[list[float]]]]:
+        """``[i][j][k] = d2u_i / dx_j dx_k`` (symmetric in ``j``, ``k``).
         """
         ...
 
@@ -51,13 +51,13 @@ class Rotation:
     """
     def __init__(self, angle, *, origin=...) -> None: ...
     @property
-    def angle(self) -> float:
-        """Rotation at the last image, rad.
+    def origin(self) -> typing.Optional[list[float]]:
+        """Centre of rotation, or ``None`` for the image centre.
         """
         ...
     @property
-    def origin(self) -> typing.Optional[list[float]]:
-        """Centre of rotation, or ``None`` for the image centre.
+    def angle(self) -> float:
+        """Rotation at the last image, rad.
         """
         ...
 
@@ -90,11 +90,6 @@ class ShearBand:
         """
         ...
     @property
-    def nominal_shear_strain(self) -> float:
-        """Offset across the band / ``width`` (``du/dy``), at the last image.
-        """
-        ...
-    @property
     def corner_length(self) -> typing.Optional[float]:
         """``"smooth"`` only: ``0 < corner_length <= width / 2``.
         """
@@ -102,6 +97,11 @@ class ShearBand:
     @property
     def origin(self) -> typing.Optional[list[float]]:
         """Band centre. Default: the image centre.
+        """
+        ...
+    @property
+    def nominal_shear_strain(self) -> float:
+        """Offset across the band / ``width`` (``du/dy``), at the last image.
         """
         ...
     @property
@@ -133,20 +133,18 @@ class CircularShear:
     """
     def __init__(self, angle, inner_radius, outer_radius, *, corner_length=..., origin=...) -> None: ...
     @property
-    def origin(self) -> typing.Optional[list[float]]:
-        """Centre. Default: the image centre.
-        """
-        ...
-    @property
-    def corner_length(self) -> typing.Optional[float]:
-        """Round the annulus's two corners over this length (px,
-        ``<= (outer_radius - inner_radius) / 2``); the core rotation and the
-        still far field stay exact. Default: hard corners.
-        """
-        ...
-    @property
     def outer_radius(self) -> float:
         """px, ``0 < inner_radius < outer_radius``.
+        """
+        ...
+    @property
+    def angle(self) -> float:
+        """Rotation of the inner disc at the last image, rad.
+        """
+        ...
+    @property
+    def origin(self) -> typing.Optional[list[float]]:
+        """Centre. Default: the image centre.
         """
         ...
     @property
@@ -155,7 +153,9 @@ class CircularShear:
         """
         ...
     @property
-    def angle(self) -> float:
-        """Rotation of the inner disc at the last image, rad.
+    def corner_length(self) -> typing.Optional[float]:
+        """Round the annulus's two corners over this length (px,
+        ``<= (outer_radius - inner_radius) / 2``); the core rotation and the
+        still far field stay exact. Default: hard corners.
         """
         ...

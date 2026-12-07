@@ -183,6 +183,24 @@ Save and reload
    field.save("data/field.pyv")
    field_loaded = gp.load("data/field.pyv")
 
+Solving a field in the GUI
+----------------------------
+
+.. note::
+   A short screen recording of this workflow will be added here.
+
+1. Switch to the **Fields** tab and click **New**, and pick the solved **Sequence**.
+2. The GUI places the particles on a grid (``initial_positions``) rather than at
+   the element centroids: draw a **Boundary ▶** and any **Exclusion ▶** on the
+   image, set **Spacing (px)**, and the number of **Particles** is shown, with a
+   warning for any outside the mesh. **Regenerate Grid** redraws it.
+3. Set the **Description**, **Depth**, **Strain method** and **Units**, and click
+   **Run**.
+4. Once solved, the plot panel adds **Contour** to the Particles tab's **History**,
+   **Trace** and **Inspect**: pick a quantity, strain measure and image range (or
+   one step), and draw at the reference or deformed positions. Click a particle and
+   **Show history** for its history.
+
 Key takeaways
 --------------
 
