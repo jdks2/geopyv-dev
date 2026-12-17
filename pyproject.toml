@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "geopyv_dev"
-version = "0.3.2"
+version = "0.3.3"
 description = "A PIV/DIC analysis package for geotechnics."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,7 +26,7 @@ classifiers = [
 geopyv-gui = "geopyv_dev.gui:main"
 
 [project.optional-dependencies]
-calibration = ["opencv-python"]
+calibration = ["opencv-python>=4.7"]
 docs = [
     "sphinx>=7.0",
     "pydata-sphinx-theme>=0.15",

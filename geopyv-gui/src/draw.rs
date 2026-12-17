@@ -558,12 +558,7 @@ impl DrawState {
                 }
 
                 if screen_pts.len() >= 3 {
-                    painter.add(egui::Shape::Path(egui::epaint::PathShape {
-                        points: screen_pts.clone(),
-                        closed: true,
-                        fill: fill_color,
-                        stroke: egui::Stroke::new(0.0_f32, egui::Color32::TRANSPARENT).into(),
-                    }));
+                    fill_polygon(painter, &screen_pts, fill_color);
                 }
 
                 for &pt in &screen_pts {
@@ -674,12 +669,81 @@ fn paint_polygon(
     if screen_pts.len() < 3 {
         return;
     }
-    painter.add(egui::Shape::Path(egui::epaint::PathShape {
-        points: screen_pts.clone(),
-        closed: true,
-        fill,
-        stroke: egui::Stroke::new(stroke_width, stroke_color).into(),
-    }));
+    // egui only fills convex paths correctly, so fill via triangles and
+    // draw the outline separately.
+    fill_polygon(painter, &screen_pts, fill);
+    painter.add(egui::Shape::closed_line(
+        screen_pts,
+        egui::Stroke::new(stroke_width, stroke_color),
+    ));
+}
+
+/// Fill a simple (possibly concave) polygon by ear-clipping it into
+/// triangles. `egui::epaint::PathShape` fills assume a convex outline and
+/// would otherwise paint across any notch.
+fn fill_polygon(painter: &egui::Painter, pts: &[egui::Pos2], fill: egui::Color32) {
+    if pts.len() < 3 || fill.a() == 0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    for &p in pts {
+        mesh.colored_vertex(p, fill);
+    }
+    for [a, b, c] in triangulate_polygon(pts) {
+        mesh.add_triangle(a, b, c);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Ear-clipping triangulation of a simple polygon given in either winding
+/// order. Returns index triples into `pts`. If no ear can be found (a
+/// self-intersecting or degenerate outline) the remainder is fanned so the
+/// call always terminates.
+fn triangulate_polygon(pts: &[egui::Pos2]) -> Vec<[u32; 3]> {
+    let n = pts.len();
+    let mut tris = Vec::with_capacity(n.saturating_sub(2));
+    if n < 3 {
+        return tris;
+    }
+    let area2: f32 = (0..n)
+        .map(|i| {
+            let (p, q) = (pts[i], pts[(i + 1) % n]);
+            p.x * q.y - q.x * p.y
+        })
+        .sum();
+    let sign = if area2 >= 0.0 { 1.0 } else { -1.0 };
+
+    let mut idx: Vec<usize> = (0..n).collect();
+    while idx.len() > 3 {
+        let m = idx.len();
+        let ear = (0..m).find(|&i| {
+            let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let (pa, pb, pc) = (pts[a], pts[b], pts[c]);
+            if sign * cross2d(pa, pb, pc) <= 0.0 {
+                return false; // reflex or collinear corner
+            }
+            !idx.iter().any(|&j| {
+                j != a && j != b && j != c && point_in_triangle(pts[j], pa, pb, pc, sign)
+            })
+        });
+        match ear {
+            Some(i) => {
+                let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+                tris.push([a as u32, b as u32, c as u32]);
+                idx.remove(i);
+            }
+            None => break,
+        }
+    }
+    for k in 1..idx.len().saturating_sub(1) {
+        tris.push([idx[0] as u32, idx[k] as u32, idx[k + 1] as u32]);
+    }
+    tris
+}
+
+/// Closed point-in-triangle test for a triangle wound with orientation `sign`.
+fn point_in_triangle(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2, sign: f32) -> bool {
+    sign * cross2d(a, b, p) >= 0.0 && sign * cross2d(b, c, p) >= 0.0 && sign * cross2d(c, a, p) >= 0.0
 }
 
 fn paint_crosshair_plus(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
@@ -802,4 +866,47 @@ fn segments_intersect(p1: egui::Pos2, p2: egui::Pos2, p3: egui::Pos2, p4: egui::
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tri_area(t: [u32; 3], p: &[egui::Pos2]) -> f32 {
+        0.5 * cross2d(p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]).abs()
+    }
+
+    /// A U-shaped region (square with a notch cut from the top edge): the
+    /// fill must cover the polygon's own area, not its convex hull, and no
+    /// triangle may lie in the notch.
+    #[test]
+    fn concave_fill_excludes_notch() {
+        let u: Vec<egui::Pos2> = [
+            (0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (3.0, 4.0),
+            (3.0, 1.0), (1.0, 1.0), (1.0, 4.0), (0.0, 4.0),
+        ]
+        .iter()
+        .map(|&(x, y)| egui::pos2(x, y))
+        .collect();
+        for pts in [u.clone(), u.iter().rev().copied().collect::<Vec<_>>()] {
+            let tris = triangulate_polygon(&pts);
+            assert_eq!(tris.len(), pts.len() - 2);
+            let area: f32 = tris.iter().map(|&t| tri_area(t, &pts)).sum();
+            assert!((area - 10.0).abs() < 1e-4, "area {area}, hull would be 16");
+            for t in &tris {
+                let c = (pts[t[0] as usize].to_vec2() + pts[t[1] as usize].to_vec2() + pts[t[2] as usize].to_vec2()) / 3.0;
+                assert!(point_in_polygon(c.to_pos2(), &pts), "triangle outside polygon");
+            }
+        }
+    }
+
+    /// A self-intersecting outline (bow-tie) must still terminate.
+    #[test]
+    fn degenerate_outline_terminates() {
+        let bow: Vec<egui::Pos2> = [(0.0, 0.0), (2.0, 2.0), (2.0, 0.0), (0.0, 2.0)]
+            .iter()
+            .map(|&(x, y)| egui::pos2(x, y))
+            .collect();
+        assert_eq!(triangulate_polygon(&bow).len(), 2);
+    }
 }

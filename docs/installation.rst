@@ -65,7 +65,7 @@ Camera calibration (:doc:`tutorials/08_calibration`) also needs OpenCV:
 
 .. code-block:: bash
 
-   pip install "geopyv_dev[calibration]"   # or: pip install opencv-python
+   pip install "geopyv_dev[calibration]"   # or: pip install "opencv-python>=4.7"
 
 Installing from GitHub (source)
 -----------------------------------
